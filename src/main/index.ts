@@ -48,6 +48,8 @@ import { aiSystem } from './ai'
 import { registerAgentToolHandlers } from './ai/agent-tools'
 import { storeCredential } from './ai/credentials'
 import { contextService } from './context/service'
+import { openDocument, detectDocumentType } from './documents'
+import { search as ariadneSearch } from './search-engine'
 import { downloadManager, type DownloadRecord } from './downloads'
 import {
   initPermissions,
@@ -86,6 +88,7 @@ interface AppSettings {
   doNotTrack: boolean
   clearOnExit: boolean
   dnsOverHttps: boolean
+  dnsProvider: 'google' | 'cloudflare' | 'quad9' | 'system'
   // Security
   safeBrowsing: 'enhanced' | 'standard' | 'none'
   httpsOnly: boolean
@@ -128,6 +131,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   doNotTrack: true,
   clearOnExit: false,
   dnsOverHttps: true,
+  dnsProvider: 'google',
   safeBrowsing: 'standard',
   httpsOnly: false,
   warnInsecure: true,
@@ -1258,6 +1262,20 @@ function registerIpc(): void {
     return { success: true, toolCallId, approved }
   })
 
+  // Documents ---------------------------------------------------------------
+  handle('document:open', async (_event, filePath: string) => {
+    return openDocument(filePath);
+  });
+
+  handle('document:detect-type', async (_event, filePath: string) => {
+    return detectDocumentType(filePath);
+  });
+
+  // Ariadne Search Engine -----------------------------------------------
+  handle('search:ariadne', async (_event, query: string) => {
+    return ariadneSearch(query);
+  });
+
   // Memory budget & tab discarding ------------------------------------------
   handle('memory:config:get', async () => getMemoryBudgetConfig())
   handle('memory:config:set', async (_event, patch: Partial<MemoryBudgetConfig>) => setMemoryBudgetConfig(patch))
@@ -1369,9 +1387,16 @@ if (!hasLock) {
   app.whenReady().then(async () => {
     // Enable DNS-over-HTTPS via command line switches (must be set early)
     if (getSettings().dnsOverHttps) {
+      const provider = getSettings().dnsProvider || 'google'
+      const dohServers: Record<string, string> = {
+        google: 'https://dns.google/dns-query',
+        cloudflare: 'https://cloudflare-dns.com/dns-query',
+        quad9: 'https://dns.quad9.net/dns-query',
+      }
+      const server = dohServers[provider] || dohServers.google
       app.commandLine.appendSwitch('enable-features', 'DnsOverHttps<DoHTrial')
       app.commandLine.appendSwitch('force-fieldtrials', 'DoHTrial/Enabled')
-      app.commandLine.appendSwitch('force-fieldtrial-params', 'DoHTrial.Enabled:server/https://dns.google/dns-query')
+      app.commandLine.appendSwitch('force-fieldtrial-params', `DoHTrial.Enabled:server/${server}`)
     }
 
     initPermissions()

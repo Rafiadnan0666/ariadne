@@ -173,8 +173,16 @@ const memory = {
   onStats: (callback: (stats: any) => void) => on('memory-stats', callback),
 }
 
+const document = {
+  open: (filePath: string) => invoke<any>('document:open', filePath),
+  detectType: (filePath: string) => invoke<string>('document:detect-type', filePath),
+}
+
+const searchEngine = {
+  search: (query: string) => invoke<any>('search:ariadne', query),
+}
+
 const context = {
-  getState: () => invoke<any>('context:get-state'),
   extract: (selection: any, options?: any) => invoke<any>('context:extract', selection, options),
   preview: (question: string, tabIds?: string[], maxChunks?: number) =>
     invoke<any>('context:preview', question, tabIds, maxChunks),
@@ -222,6 +230,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   memory,
   context,
   security,
+  document,
+  searchEngine,
   app: appApi,
 
   // Backwards-compatible flat aliases used by older components.

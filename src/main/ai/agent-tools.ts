@@ -274,7 +274,6 @@ async function navigateTo(wc: Electron.WebContents, url: string): Promise<ToolRe
     await withTimeout(wc.loadURL(url), NAV_TIMEOUT_MS, 'Navigation');
   } catch (error) {
     const message = describeError(error);
-    // Redirects and aborted loads can reject even though the page loaded.
     if (!/ERR_ABORTED|ERR_FAILED \(-3\)/.test(message) && !wc.getURL()) {
       return { success: false, error: `Navigation failed: ${message}` };
     }
@@ -312,7 +311,54 @@ async function extractPage(context: AgentToolContext, selector?: string, maxChar
 
   const page = await pageExtractor.extractPage(context.tabId);
   if (!page) {
-    return { success: false, error: 'Page extraction failed (tab not registered or private)' };
+    // Fallback: extract directly from webContents if tab not registered
+    const wc = getContents(context);
+    if (!wc) return { success: false, error: 'WebContents not available' };
+    try {
+      const output = await runScript(
+        wc,
+        `
+        const title = document.title || '';
+        const text = (document.body?.innerText || document.body?.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, ${maxChars});
+        const headings = Array.from(document.querySelectorAll('h1,h2,h3')).map((h) => ({ level: parseInt(h.tagName[1]), text: h.textContent.trim().slice(0, 200) })).slice(0, 25);
+        const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 25).map((a) => ({ url: a.href, text: a.textContent.trim().slice(0, 100) }));
+        return { url: window.location.href, title, text, headings, links };
+        `
+      );
+      const data = output as { __error?: string; url?: string; title?: string; text?: string; headings?: unknown; links?: unknown };
+      if (data && data.__error) return { success: false, error: data.__error };
+      const interactive = await runScript(
+        wc,
+        `
+        const describe = (el) => {
+          const id = el.id ? '#' + el.id : '';
+          const name = el.getAttribute('name');
+          const type = el.getAttribute('type');
+          const tag = el.tagName.toLowerCase();
+          let selector = tag + id;
+          if (!id && name) selector = tag + '[name="' + name + '"]';
+          return { selector, tag, type: type || undefined, name: name || undefined, placeholder: el.getAttribute('placeholder') || undefined, text: (el.innerText || el.value || '').trim().slice(0, 80) || undefined };
+        };
+        const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"]), textarea, select')).slice(0, 15);
+        const buttons = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"], a[href]')).slice(0, 25);
+        return { inputs: inputs.map(describe), clickable: buttons.map(describe) };
+        `
+      );
+      return {
+        success: true,
+        result: {
+          url: data?.url ?? wc.getURL(),
+          title: data?.title ?? wc.getTitle(),
+          text: data?.text ?? '',
+          truncated: false,
+          headings: Array.isArray(data?.headings) ? data.headings : [],
+          links: Array.isArray(data?.links) ? data.links : [],
+          interactive: interactive || [],
+        },
+      };
+    } catch (error) {
+      return { success: false, error: `Direct extraction failed: ${String(error)}` };
+    }
   }
   const text = (page.readableText || '').slice(0, maxChars);
   const headings = Array.isArray(page.headings) ? page.headings.slice(0, 25) : [];

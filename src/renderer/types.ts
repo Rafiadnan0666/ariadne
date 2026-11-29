@@ -61,6 +61,7 @@ export interface AppSettingsDTO {
   doNotTrack: boolean
   clearOnExit: boolean
   dnsOverHttps: boolean
+  dnsProvider: 'google' | 'cloudflare' | 'quad9' | 'system'
   // Security
   safeBrowsing: 'enhanced' | 'standard' | 'none'
   httpsOnly: boolean

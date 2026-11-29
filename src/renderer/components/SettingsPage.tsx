@@ -307,7 +307,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <label className="toggle-row">
                   <span>
                     <strong>DNS over HTTPS (DoH)</strong>
-                    <small>Encrypt DNS queries via Google DNS (dns.google). Prevents ISP snooping on domains you visit.</small>
+                    <small>Encrypt DNS queries via your chosen DNS provider. Prevents ISP snooping on domains you visit.</small>
                   </span>
                   <input
                     type="checkbox"
@@ -315,6 +315,23 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     onChange={(event) => patch({ dnsOverHttps: event.target.checked })}
                   />
                 </label>
+                {draft.dnsOverHttps && (
+                  <label className="toggle-row">
+                    <span>
+                      <strong>DNS Provider</strong>
+                      <small>Select the DNS resolver for DoH. Restart required to apply.</small>
+                    </span>
+                    <select
+                      value={draft.dnsProvider || 'google'}
+                      onChange={(event) => patch({ dnsProvider: event.target.value as 'google' | 'cloudflare' | 'quad9' | 'system' })}
+                    >
+                      <option value="google">Google (8.8.8.8)</option>
+                      <option value="cloudflare">Cloudflare (1.1.1.1)</option>
+                      <option value="quad9">Quad9 (9.9.9.9)</option>
+                      <option value="system">System DNS (no DoH)</option>
+                    </select>
+                  </label>
+                )}
                 <label className="toggle-row">
                   <span>
                     <strong>Clear browsing data on exit</strong>

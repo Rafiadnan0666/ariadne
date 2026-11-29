@@ -179,7 +179,13 @@ declare global {
         } | null>
         markTabPrivate: (tabId: string, isPrivate: boolean) => Promise<PickerState>
       }
-      app: {
+      document: {
+    open: (filePath: string) => Promise<any>
+    detectType: (filePath: string) => Promise<string>
+  }
+  searchEngine: {
+    search: (query: string) => Promise<any>
+  }
         getInfo: () => Promise<AppInfoDTO>
         openExternal: (url: string) => Promise<void>
         clearBrowsingData: (options?: {
