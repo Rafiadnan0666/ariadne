@@ -143,13 +143,14 @@ export async function runDemo(frameDirectory: string, getWindow: () => BrowserWi
     await run(window, `document.querySelector('.ai-settings') && (document.querySelector('.ai-settings').scrollTop = 420)`)
     await delay(900)
 
-    // Add a local provider without an API key.
+    // Add a local Ollama provider (no API key needed).
     await clickText(window, '+ Add provider')
     await delay(700)
-    await selectLabel(window, 'Type', 'lmstudio')
+    await selectLabel(window, 'Type', 'custom')
     await delay(400)
-    await fillLabel(window, 'Model ID', 'llama-3.1-8b-instruct')
-    await fillLabel(window, 'Model label', 'Llama 3.1 8B (local)')
+    await fillLabel(window, 'Base URL', 'http://localhost:11434/v1')
+    await fillLabel(window, 'Model ID', 'qwen3.5:4b')
+    await fillLabel(window, 'Model label', 'Qwen 3.5 4B (local)')
     await delay(500)
     await clickText(window, 'Add provider')
     await delay(1800)
