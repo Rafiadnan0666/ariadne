@@ -644,14 +644,16 @@ export async function executeAgentTool(
           fs.mkdirSync(dir, { recursive: true });
           const file = path.join(dir, `shot-${Date.now()}.png`);
           fs.writeFileSync(file, image.toPNG());
-          return { success: true, result: { path: file, width: image.getSize().width, height: image.getSize().height } };
+          const base64 = image.toPNG().toString('base64');
+          return { success: true, result: { path: file, width: image.getSize().width, height: image.getSize().height, dataUrl: `data:image/png;base64,${base64}` } };
         }
         const image = await withTimeout(target.capturePage(), 10000, 'Screenshot');
         const dir = path.join(app.getPath('userData'), 'agent-screenshots');
         fs.mkdirSync(dir, { recursive: true });
         const file = path.join(dir, `shot-${Date.now()}.png`);
         fs.writeFileSync(file, image.toPNG());
-        return { success: true, result: { path: file, width: image.getSize().width, height: image.getSize().height } };
+        const base64 = image.toPNG().toString('base64');
+        return { success: true, result: { path: file, width: image.getSize().width, height: image.getSize().height, dataUrl: `data:image/png;base64,${base64}` } };
       }
 
       case 'wait': {

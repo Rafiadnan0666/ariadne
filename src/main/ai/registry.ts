@@ -691,12 +691,19 @@ Be concise. If a tool requires approval, wait for user confirmation before proce
           onToolCall(toolCall, toolResult);
           
           // Add tool result to conversation
+          const hasImage = toolResult.success && toolResult.result && (toolResult.result as any).dataUrl;
+          const toolContent = toolResult.success
+            ? (hasImage
+              ? [
+                  { type: 'text', text: JSON.stringify({ ...(toolResult.result as any), dataUrl: undefined }) },
+                  { type: 'image_url', image_url: { url: (toolResult.result as any).dataUrl, detail: 'low' } },
+                ]
+              : JSON.stringify(toolResult.result))
+            : 'Error: ' + toolResult.error;
           messages.push({
             role: 'tool',
             toolCallId: toolCall.id,
-            content: toolResult.success 
-              ? JSON.stringify(toolResult.result) 
-              : `Error: ${toolResult.error}`,
+            content: toolContent as any,
           });
           
           onStep({ type: 'observe', content: toolResult.success 
