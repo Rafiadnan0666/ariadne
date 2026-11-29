@@ -74,8 +74,9 @@ Built for Windows 11. No other OS supported at this time.
 
 ### Packaging
 
-- Windows NSIS installer: `Ariadne Browser Setup 0.3.0.exe` (~150 MB)
-- Built with `electron-builder`; code signing not configured (self-signed by default)
+- **Windows Portable**: `Ariadne Browser 0.3.0.exe` (~139 MB) — single file, no install
+- **Windows NSIS Installer**: `Ariadne Browser Setup 0.3.0.exe` (~158 MB) — installs to `%LOCALAPPDATA%\Programs\Ariadne Browser\`
+- Built with `electron-builder`; code signing not configured (shows "Unknown publisher")
 
 ---
 
@@ -116,7 +117,8 @@ Built for Windows 11. No other OS supported at this time.
 - `electron-store` in `%APPDATA%/ariadne-browser/`; no migration path for schema changes
 - AI config separate (`ai-providers.json`)
 - Windows 11 only; macOS/Linux untested
-- `electron-updater` integration added — auto-updater checks on startup, downloads updates in background
+- Auto-updater disabled until GitHub releases configured
+- App size ~139 MB portable / ~158 MB installer (Electron + Chromium baseline)
 
 ---
 
@@ -264,10 +266,9 @@ npm start
 
 ### Using the Prebuilt Installer
 
-1. Download `Ariadne Browser Setup 0.3.0.exe` from the release page
-2. Run the installer (default settings — installs to `C:\Program Files\Ariadne Browser\`)
-3. Launch "Ariadne Browser" from Start Menu
-4. Open Settings → AI, add your preferred provider (LM Studio for local, Ollama for on-device)
+1. Download `Ariadne Browser 0.3.0.exe` (portable, ~139 MB) from the release page
+2. Run directly — no installation needed
+3. Open Settings → AI, add your preferred provider (LM Studio for local, Ollama for on-device)
 
 ---
 
