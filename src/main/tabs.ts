@@ -24,7 +24,6 @@ export interface TabState {
   canGoForward?: boolean
   crashed?: boolean
   audioPlaying?: boolean
-  /** Stable ordering inside a window; survives drag reorder. */
   order: number
 }
 

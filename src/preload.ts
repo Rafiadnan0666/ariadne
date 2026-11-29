@@ -167,6 +167,18 @@ const ai = {
   approveTool: (toolCallId: string, approved: boolean) => invoke<any>('ai:agent:approve', toolCallId, approved),
   onAgentStep: (callback: (step: any) => void) => on('ai:agent:step', callback),
   onAgentToolCall: (callback: (payload: { toolCall: any; preview: string; requiresApproval: boolean }) => void) => on('ai:agent:tool-call', callback),
+  // Agent session persistence
+  createAgentSession: (modelId: string, request: string, messages: any[], maxSteps: number, tabId: string, windowId: number) =>
+    invoke<any>('ai:agent:session:create', modelId, request, messages, maxSteps, tabId, windowId),
+  updateAgentSession: (sessionId: string, updates: any) => invoke<any>('ai:agent:session:update', sessionId, updates),
+  getAgentSession: (sessionId: string) => invoke<any>('ai:agent:session:get', sessionId),
+  getLastAgentSession: () => invoke<any>('ai:agent:session:last'),
+  getAgentSessionsForTab: (tabId: string) => invoke<any[]>('ai:agent:session:for-tab', tabId),
+  completeAgentSession: (sessionId: string, status: 'completed' | 'failed') => invoke<any>('ai:agent:session:complete', sessionId, status),
+  pauseAgentSession: (sessionId: string) => invoke<any>('ai:agent:session:pause', sessionId),
+  resumeAgentSession: (sessionId: string) => invoke<any>('ai:agent:session:resume', sessionId),
+  deleteAgentSession: (sessionId: string) => invoke<any>('ai:agent:session:delete', sessionId),
+  detectModelCapabilities: () => invoke<any>('ai:models:detect-capabilities'),
 }
 
 const memory = {

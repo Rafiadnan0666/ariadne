@@ -91,6 +91,20 @@ if (process.env.ARIADNE_USER_DATA) {
   }
 }
 
+// Use a custom disk cache directory to avoid Windows permission issues
+// ("Access is denied" when Chromium tries to move the default cache directory)
+if (process.env.ARIADNE_CACHE_DIR) {
+  try {
+    app.setPath('cache', process.env.ARIADNE_CACHE_DIR)
+  } catch (error) {
+    console.error('[Ariadne] Could not set cache path:', error)
+  }
+}
+
+// Disable GPU cache to avoid "Gpu Cache Creation failed" on some Windows setups
+app.commandLine.appendSwitch('disable-gpu-shader-disk-cache')
+app.commandLine.appendSwitch('disable-gpu-program-cache')
+
 interface AppSettings {
   theme: 'dark' | 'light' | 'system'
   accentColor: string
@@ -605,6 +619,19 @@ function ensureTabView(tab: TabState): WebContentsView | null {
   aiSystem.registerTab(tab.id, contents.id, tab.url, tab.title, tab.isPrivate === true)
   attachTabEvents(tab.id, contents)
   wireTabContents(tab.id, view)
+
+  // Handle certificate errors - allow user to proceed for known issues
+  contents.on('certificate-error', (event, url, error, certificate, callback) => {
+    console.warn(`[certificate-error] ${url}: ${error}`)
+    // For self-signed or common name mismatch, allow user to proceed via permission prompt
+    // For now, allow common name mismatch (some search engines redirect through CDN)
+    if (error === 'ERR_CERT_COMMON_NAME_INVALID') {
+      event.preventDefault()
+      callback(true)
+    } else {
+      callback(false)
+    }
+  })
 
   if (!isNewTabUrl(tab.url)) {
     contents.loadURL(tab.url).catch((error) => {
@@ -1737,17 +1764,24 @@ if (!hasLock) {
     initSafeBrowsing()
     createBrowserWindow()
     // Auto-updater (checks for updates on startup)
-    if (app.isPackaged) {
-      autoUpdater.checkForUpdatesAndNotify().catch((err) => {
-        console.error('[AutoUpdater] Check failed:', err)
-      })
-      autoUpdater.on('update-available', () => {
-        console.log('[AutoUpdater] Update available, downloading...')
-      })
-      autoUpdater.on('update-downloaded', () => {
-        console.log('[AutoUpdater] Update downloaded, will install on quit')
-      })
-    }
+    // Disabled until GitHub releases are configured
+    // if (app.isPackaged) {
+    //   autoUpdater.autoDownload = true
+    //   autoUpdater.autoInstallOnAppQuit = true
+    //   autoUpdater.checkForUpdatesAndNotify().catch((err) => {
+    //     if (err?.code === 'ERR_UPDATER_NO_PUBLISHED_VERSIONS' || err?.message?.includes('No published versions')) {
+    //       console.log('[AutoUpdater] No published releases yet, skipping update check')
+    //     } else {
+    //       console.error('[AutoUpdater] Check failed:', err)
+    //     }
+    //   })
+    //   autoUpdater.on('update-available', () => {
+    //     console.log('[AutoUpdater] Update available, downloading...')
+    //   })
+    //   autoUpdater.on('update-downloaded', () => {
+    //     console.log('[AutoUpdater] Update downloaded, will install on quit')
+    //   })
+    // }
 
     const captureDir = process.env.ARIADNE_CAPTURE_DIR
     const demoDir = process.env.ARIADNE_DEMO_DIR

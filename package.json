@@ -26,6 +26,7 @@
     "openai": "^7.62.0",
     "react-dnd": "^16.0.1",
     "react-dnd-html5-backend": "^16.0.1",
+    "sqlite3": "^6.0.1",
     "tiktoken": "^1.0.22",
     "uuid": "^14.0.3"
   },
@@ -46,7 +47,6 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "sharp": "^0.35.5",
-    "sqlite3": "^6.0.1",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.74.0",
@@ -68,6 +68,10 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
-    }
+    },
+    "asarUnpack": [
+      "node_modules/sqlite3/build/Release/node_sqlite3.node",
+      "node_modules/keytar/build/Release/keytar.node"
+    ]
   }
 }
