@@ -2,12 +2,15 @@ import { autoUpdater } from 'electron-updater'
 import {
   app,
   BrowserWindow,
+  clipboard,
   ipcMain,
   IpcMainInvokeEvent,
+  Menu,
   session,
   Session,
   shell,
   webContents,
+  WebContentsView,
 } from 'electron'
 import * as path from 'path'
 import Store from 'electron-store'
@@ -42,6 +45,7 @@ import {
   printTab,
   reorderTab,
   closeTabsForWindow,
+  type CreateTabOptions,
   type TabState,
 } from './tabs'
 import { aiSystem } from './ai'
@@ -76,6 +80,16 @@ getAdBlockAllowlist,
   removeAdBlockAllowlistSite,
   downloadAndParseLists,
 } from './security'
+
+// Tests and portable runs can point at an isolated profile. This must happen
+// before electron-store (and Chromium) resolve the userData directory.
+if (process.env.ARIADNE_USER_DATA) {
+  try {
+    app.setPath('userData', path.resolve(process.env.ARIADNE_USER_DATA))
+  } catch (error) {
+    console.error('[Ariadne] Could not set userData path:', error)
+  }
+}
 
 interface AppSettings {
   theme: 'dark' | 'light' | 'system'
@@ -146,6 +160,11 @@ const DEFAULT_SETTINGS: AppSettings = {
 const windows = new Map<number, WindowState>()
 const configuredSessions = new Set<string>()
 const tabContents = new Map<number, string>()
+const tabViews = new Map<string, WebContentsView>()
+const windowViewBounds = new Map<number, Electron.Rectangle>()
+const windowViewHidden = new Set<number>()
+const agentTabs = new Set<string>()
+const htmlFullscreenBounds = new Map<string, Electron.Rectangle>()
 const privatePartitions = new Set<string>()
 let quitting = false
 
@@ -358,35 +377,12 @@ function configureSession(ses: Session, isPrivate: boolean, partition: string): 
   applyHttpsOnly(ses, cfg.httpsOnly)
   applyInsecureWarnings(ses, cfg.warnInsecure, false)
   initAdBlocker(ses).catch(console.error)
+
+  // Security headers. We deliberately do not inject a CSP, X-Frame-Options
+  // or Permissions-Policy into pages: those are the site's responsibility,
+  // and overriding them breaks legitimate embedded frames (Google sign-in,
+  // YouTube, payment widgets) and site functionality.
   applySecurityHeaders(ses)
-
-  // Content Security Policy
-  const csp = [
-    "default-src 'self' file: data: blob:;",
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval' file: data:;",
-    "style-src 'self' 'unsafe-inline' data:;",
-    "img-src 'self' file: data: blob: https:;",
-    "font-src 'self' file: data:;",
-    "connect-src 'self' https: wss: ws: data:;",
-    "media-src 'self' file: data: blob: https:;",
-    "frame-src 'self' file: data: https: http:;",
-    "worker-src 'self' file: data: blob:;",
-    "object-src 'none';",
-    "base-uri 'self';",
-    "form-action 'self';",
-    "frame-ancestors 'none';",
-  ].join(' ')
-
-  ses.webRequest.onHeadersReceived((details, callback) => {
-    const responseHeaders = details.responseHeaders || {}
-    responseHeaders['Content-Security-Policy'] = [csp]
-    responseHeaders['X-Content-Type-Options'] = ['nosiff']
-    responseHeaders['X-Frame-Options'] = ['DENY']
-    responseHeaders['X-XSS-Protection'] = ['1; mode=block']
-    responseHeaders['Referrer-Policy'] = ['strict-origin-when-cross-origin']
-    responseHeaders['Permissions-Policy'] = ['accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()']
-    callback({ responseHeaders })
-  })
 }
 
 function serializeTab(tab: TabState): Record<string, unknown> {
@@ -466,18 +462,212 @@ function contentsForTab(tabId: string): Electron.WebContents | null {
   return contents
 }
 
+function isNewTabUrl(url: string | undefined): boolean {
+  return !url || url === 'about:blank' || url === 'ariadne://newtab'
+}
+
+function getTabView(tabId: string): WebContentsView | null {
+  const view = tabViews.get(tabId)
+  if (!view || view.webContents.isDestroyed()) return null
+  return view
+}
+
+function defaultViewBounds(windowId: number): Electron.Rectangle {
+  const state = windows.get(windowId)
+  if (!state) return { x: 0, y: 0, width: 1, height: 1 }
+  const [width, height] = state.window.getContentSize()
+  return { x: 0, y: 92, width: Math.max(1, width), height: Math.max(1, height - 116) }
+}
+
+function currentViewBounds(windowId: number): Electron.Rectangle {
+  return windowViewBounds.get(windowId) ?? defaultViewBounds(windowId)
+}
+
+function updateAllViewVisibility(windowId: number): void {
+  if (!windows.has(windowId)) return
+  const tabs = getTabs(windowId)
+  const active = tabs.find((tab) => tab.active)
+  const hidden = windowViewHidden.has(windowId)
+  const bounds = currentViewBounds(windowId)
+  for (const tab of tabs) {
+    const view = getTabView(tab.id)
+    if (!view) continue
+    const visible = !hidden && tab.id === active?.id && !isNewTabUrl(tab.url)
+    try {
+      if (visible) view.setBounds(bounds)
+      view.setVisible(visible)
+    } catch {
+      // The window or view can disappear between the state read and this call.
+    }
+  }
+}
+
+function setViewBoundsForWindow(windowId: number, bounds: Electron.Rectangle): void {
+  const state = windows.get(windowId)
+  if (!state) return
+  const [maxWidth, maxHeight] = state.window.getContentSize()
+  const x = Math.max(0, Math.min(Math.round(bounds.x), Math.max(0, maxWidth - 1)))
+  const y = Math.max(0, Math.min(Math.round(bounds.y), Math.max(0, maxHeight - 1)))
+  const width = Math.max(1, Math.min(Math.round(bounds.width), maxWidth - x))
+  const height = Math.max(1, Math.min(Math.round(bounds.height), maxHeight - y))
+  windowViewBounds.set(windowId, { x, y, width, height })
+  updateAllViewVisibility(windowId)
+}
+
+function destroyTabView(tabId: string): void {
+  const view = tabViews.get(tabId)
+  if (!view) return
+  tabViews.delete(tabId)
+  htmlFullscreenBounds.delete(tabId)
+  const tab = getTabById(tabId)
+  const state = tab?.windowId !== undefined ? windows.get(tab.windowId) : undefined
+  try {
+    state?.window.contentView.removeChildView(view)
+  } catch {
+    // Window already destroyed.
+  }
+  try {
+    if (!view.webContents.isDestroyed()) view.webContents.close()
+  } catch {
+    // Contents already destroyed.
+  }
+}
+
+function wireTabContents(tabId: string, view: WebContentsView): void {
+  const contents = view.webContents
+
+  contents.setWindowOpenHandler(({ url }) => {
+    if (!isAllowedGuestUrl(url)) {
+      if (/^(mailto|tel):/i.test(url)) void shell.openExternal(url)
+      return { action: 'deny' }
+    }
+    // While the agent is driving a tab, popups stay in that tab. Opening a
+    // second tab mid-research loses the agent's context and surprises users.
+    if (agentTabs.has(tabId)) {
+      void contents.loadURL(url).catch(() => undefined)
+      return { action: 'deny' }
+    }
+    openUrlInNewTab(contents, url)
+    return { action: 'deny' }
+  })
+
+  contents.on('will-navigate', (event, url) => {
+    if (!isAllowedGuestUrl(url)) event.preventDefault()
+  })
+  contents.on('will-redirect', (event, url) => {
+    if (!isAllowedGuestUrl(url)) event.preventDefault()
+  })
+
+  contents.on('enter-html-full-screen', () => {
+    const tab = getTabById(tabId)
+    if (!tab?.windowId) return
+    htmlFullscreenBounds.set(tabId, view.getBounds())
+    const state = windows.get(tab.windowId)
+    if (!state) return
+    const [width, height] = state.window.getContentSize()
+    view.setBounds({ x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, height) })
+    view.setVisible(true)
+  })
+
+  contents.on('leave-html-full-screen', () => {
+    const tab = getTabById(tabId)
+    htmlFullscreenBounds.delete(tabId)
+    if (tab?.windowId) updateAllViewVisibility(tab.windowId)
+  })
+}
+
+function ensureTabView(tab: TabState): WebContentsView | null {
+  const existing = getTabView(tab.id)
+  if (existing) return existing
+  if (tab.windowId === undefined) return null
+  const state = windows.get(tab.windowId)
+  if (!state || state.window.isDestroyed()) return null
+
+  const view = new WebContentsView({
+    webPreferences: {
+      partition: state.partition,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      spellcheck: true,
+    },
+  })
+
+  tabViews.set(tab.id, view)
+  state.window.contentView.addChildView(view)
+  view.setBounds(currentViewBounds(state.id))
+  view.setVisible(false)
+
+  const contents = view.webContents
+  setTabWebContents(tab.id, contents.id)
+  aiSystem.registerTab(tab.id, contents.id, tab.url, tab.title, tab.isPrivate === true)
+  attachTabEvents(tab.id, contents)
+  wireTabContents(tab.id, view)
+
+  if (!isNewTabUrl(tab.url)) {
+    contents.loadURL(tab.url).catch((error) => {
+      console.error(`[tabs] Failed to load ${tab.url}:`, error)
+    })
+  }
+
+  updateAllViewVisibility(state.id)
+  return view
+}
+
+async function createTabWithView(url: string | undefined, options: CreateTabOptions): Promise<string> {
+  const id = await createTab(url, options)
+  const tab = getTabById(id)
+  if (tab) ensureTabView(tab)
+  return id
+}
+
+async function closeTabAndView(id: string, windowId: number): Promise<string | null> {
+  const tab = getTabById(id)
+  if (!tab || tab.windowId !== windowId) return null
+  aiSystem.unregisterTab(id)
+  contextService.removeTab(id)
+  destroyTabView(id)
+  const next = await closeTab(id, windowId)
+  sendTabs(windowId)
+  updateAllViewVisibility(windowId)
+  return next
+}
+
+async function duplicateTabWithView(id: string): Promise<string | null> {
+  const newId = await duplicateTab(id)
+  const tab = newId ? getTabById(newId) : undefined
+  if (tab) ensureTabView(tab)
+  return newId
+}
+
+async function reopenClosedTabWithView(windowId: number): Promise<string | null> {
+  const newId = await reopenClosedTab(windowId)
+  const tab = newId ? getTabById(newId) : undefined
+  if (tab) ensureTabView(tab)
+  return newId
+}
+
 function isAllowedGuestUrl(raw: string): boolean {
   if (raw === 'about:blank') return true
   try {
     const url = new URL(raw)
-    return url.protocol === 'http:' || url.protocol === 'https:'
+    if (url.protocol === 'http:' || url.protocol === 'https:') return true
+    // The view-source command creates a data:text/plain tab.
+    return url.protocol === 'data:' && raw.startsWith('data:text/plain')
   } catch {
     return false
   }
 }
 
 function updateNavigationState(tabId: string, contents: Electron.WebContents): void {
-  setTabNavState(tabId, contents.canGoBack(), contents.canGoForward())
+  const history = (contents as unknown as {
+    navigationHistory?: { canGoBack(): boolean; canGoForward(): boolean }
+  }).navigationHistory
+  const canGoBack = history?.canGoBack ? history.canGoBack() : contents.canGoBack()
+  const canGoForward = history?.canGoForward ? history.canGoForward() : contents.canGoForward()
+  setTabNavState(tabId, canGoBack, canGoForward)
 }
 
 function recordNavigation(tab: TabState): void {
@@ -576,13 +766,18 @@ function openUrlInNewTab(contents: Electron.WebContents, url: string): void {
     if (/^(mailto|tel):/i.test(url)) void shell.openExternal(url)
     return
   }
-  const host = contents.hostWebContents
-  const window = host ? BrowserWindow.fromWebContents(host) : null
-  const state = window ? windows.get(window.id) : undefined
+  const sourceTabId = tabContents.get(contents.id)
+  const sourceTab = sourceTabId ? getTabById(sourceTabId) : undefined
+  let state = sourceTab?.windowId !== undefined ? windows.get(sourceTab.windowId) : undefined
+  if (!state) {
+    const host = contents.hostWebContents
+    const window = host ? BrowserWindow.fromWebContents(host) : null
+    state = window ? windows.get(window.id) : undefined
+  }
   if (!state) return
-  void createTab(url, { windowId: state.id, isPrivate: state.isPrivate }).then(() => {
-    sendTabs(state.id)
-    state.window.focus()
+  void createTabWithView(url, { windowId: state.id, isPrivate: state.isPrivate }).then(() => {
+    sendTabs(state!.id)
+    state!.window.focus()
   })
 }
 
@@ -635,7 +830,6 @@ function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      webviewTag: true,
       partition,
       spellcheck: true,
     },
@@ -667,29 +861,20 @@ function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}
   window.webContents.on('will-navigate', (event, url) => {
     if (!url.startsWith('file://')) event.preventDefault()
   })
-  window.webContents.on('will-attach-webview', (event, webPreferences, params) => {
-    delete (webPreferences as { preload?: string }).preload
-    webPreferences.nodeIntegration = false
-    webPreferences.contextIsolation = true
-    webPreferences.sandbox = true
-    webPreferences.webSecurity = true
-    webPreferences.allowRunningInsecureContent = false
-    webPreferences.webviewTag = false
-    if (params.partition !== partition) {
-      event.preventDefault()
-      return
-    }
-    if (params.src && !isAllowedGuestUrl(params.src)) event.preventDefault()
-  })
 
   window.once('ready-to-show', () => {
     if (!window.isDestroyed()) {
       window.show()
       sendTabs(window.id)
+      updateAllViewVisibility(window.id)
     }
   })
 
-  void createTab(options.url || 'about:blank', { windowId: window.id, isPrivate })
+  window.on('resize', () => {
+    if (!window.isDestroyed()) updateAllViewVisibility(window.id)
+  })
+
+  void createTabWithView(options.url || 'about:blank', { windowId: window.id, isPrivate })
   } catch (e) {
     console.error('[createBrowserWindow] BrowserWindow creation failed:', e)
     throw e
@@ -701,10 +886,13 @@ function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}
     for (const tabId of tabIds) {
       aiSystem.unregisterTab(tabId)
       contextService.removeTab(tabId)
+      destroyTabView(tabId)
       tabContents.forEach((mappedTabId, contentsId) => {
         if (mappedTabId === tabId) tabContents.delete(contentsId)
       })
     }
+    windowViewBounds.delete(window.id)
+    windowViewHidden.delete(window.id)
     windows.delete(window.id)
     if (isPrivate) {
       void ses.clearStorageData().catch(() => undefined)
@@ -785,31 +973,37 @@ function registerIpc(): void {
   })
 
   // Tabs ------------------------------------------------------------------
+  const activeContents = (event: IpcMainInvokeEvent): Electron.WebContents | null => {
+    const state = ownerWindow(event)
+    const active = getTabs(state.id).find((tab) => tab.active)
+    return active ? contentsForTab(active.id) : null
+  }
+
   handle('tab:create', async (event, url?: string) => {
     const state = ownerWindow(event)
-    const id = await createTab(url, { windowId: state.id, isPrivate: state.isPrivate })
+    const id = await createTabWithView(url, { windowId: state.id, isPrivate: state.isPrivate })
     sendTabs(state.id)
+    updateAllViewVisibility(state.id)
     return id
   })
 
   handle('tab:close', async (event, id: string) => {
     const state = ownerWindow(event)
-    const tab = getTabById(id)
-    if (!tab || tab.windowId !== state.id) return null
-    aiSystem.unregisterTab(id)
-    contextService.removeTab(id)
-    const next = await closeTab(id, state.id)
-    sendTabs(state.id)
-    return next
+    return closeTabAndView(id, state.id)
   })
 
   handle('tab:set-active', async (event, id: string) => {
     const state = ownerWindow(event)
-    // Restore discarded tab if needed
-    if (isTabDiscarded(id)) {
-      await restoreDiscardedTab(id)
-    }
+    if (isTabDiscarded(id)) await restoreDiscardedTab(id)
+    const tab = getTabById(id)
+    if (!tab || tab.windowId !== state.id) return
+    ensureTabView(tab)
     await setActiveTab(id, state.id)
+    updateAllViewVisibility(state.id)
+    const view = getTabView(id)
+    if (view && !isNewTabUrl(tab.url) && !windowViewHidden.has(state.id)) {
+      view.webContents.focus()
+    }
     sendTabs(state.id)
   })
 
@@ -817,60 +1011,140 @@ function registerIpc(): void {
 
   handle('tab:navigate', async (event, id: string, url: string) => {
     const tab = tabForEvent(event, id)
-    if (!isAllowedGuestUrl(url)) throw new Error('Only http(s) and about:blank navigation is allowed')
+    if (!isAllowedGuestUrl(url)) throw new Error('Only http(s), about:blank and view-source data URLs are allowed')
     setUrl(id, url)
     updateTab(id, { crashed: false })
-    const contents = contentsForTab(id)
-    if (contents) {
-      await contents.loadURL(url)
-    } else {
+    const view = ensureTabView(tab)
+    if (!view) {
       sendTab(tab)
+      return
+    }
+    if (tab.windowId !== undefined) updateAllViewVisibility(tab.windowId)
+    if (url === 'about:blank') {
+      await view.webContents.loadURL('about:blank').catch(() => undefined)
+    } else {
+      await view.webContents.loadURL(url)
+      view.webContents.focus()
     }
   })
 
-  handle('tab:set-web-contents', async (event, id: string, webContentsId: number) => {
-    const tab = tabForEvent(event, id)
-    const contents = webContents.fromId(webContentsId)
-    if (!contents || contents.isDestroyed() || contents.getType() !== 'webview') {
-      throw new Error('Invalid webview contents')
-    }
-    if (contents.hostWebContents !== event.sender) {
-      throw new Error('Webview does not belong to this window')
-    }
-    setTabWebContents(id, webContentsId)
-    aiSystem.registerTab(id, webContentsId, tab.url, tab.title, tab.isPrivate === true)
-    attachTabEvents(id, contents)
-
-    // The webview may finish navigating before its contents id reaches the
-    // main process, so events like did-navigate can fire before we attach.
-    // Sync the live state once at registration to cover that gap.
-    const current = getTabById(id)
-    if (current) {
-      const liveTitle = contents.getTitle()
-      const liveUrl = contents.getURL()
-      if (liveTitle) current.title = liveTitle
-      if (liveUrl && liveUrl !== 'about:blank') current.url = liveUrl
-      current.loading = contents.isLoading()
-      current.canGoBack = contents.canGoBack()
-      current.canGoForward = contents.canGoForward()
-      aiSystem.updateTab(id, current.url, current.title)
-      sendTab(current)
-    }
-  })
-
-  const activeContents = (event: IpcMainInvokeEvent): Electron.WebContents | null => {
+  handle('tab:set-bounds', async (event, bounds: Electron.Rectangle) => {
     const state = ownerWindow(event)
-    const active = getTabs(state.id).find((tab) => tab.active)
-    return active ? contentsForTab(active.id) : null
-  }
+    if (!bounds || typeof bounds !== 'object') return
+    setViewBoundsForWindow(state.id, bounds)
+  })
+
+  handle('tab:set-overlay', async (event, hidden: boolean) => {
+    const state = ownerWindow(event)
+    if (hidden) windowViewHidden.add(state.id)
+    else windowViewHidden.delete(state.id)
+    updateAllViewVisibility(state.id)
+  })
+
+  handle('tab:focus', async (event) => {
+    activeContents(event)?.focus()
+  })
+
+  handle('tab:get-selection', async (event) => {
+    const contents = activeContents(event)
+    if (!contents) return ''
+    try {
+      const text = await contents.executeJavaScript(
+        'window.getSelection() ? window.getSelection().toString() : ""',
+        true
+      )
+      return typeof text === 'string' ? text : ''
+    } catch {
+      return ''
+    }
+  })
+
+  handle('tab:context-menu', async (event, id: string, x: number, y: number) => {
+    const state = ownerWindow(event)
+    const tab = getTabById(id)
+    if (!tab || tab.windowId !== state.id) return
+    const contents = contentsForTab(id)
+    const menu = Menu.buildFromTemplate([
+      { label: tab.title || tab.url || 'Tab', enabled: false },
+      { type: 'separator' },
+      { label: 'Reload', click: () => contents?.reload() },
+      {
+        label: 'Duplicate tab',
+        click: () => {
+          void duplicateTabWithView(id).then(() => {
+            sendTabs(state.id)
+            updateAllViewVisibility(state.id)
+          })
+        },
+      },
+      {
+        label: tab.pinned ? 'Unpin tab' : 'Pin tab',
+        click: () => {
+          pinTab(id)
+          const updated = getTabById(id)
+          if (updated) sendTab(updated)
+        },
+      },
+      {
+        label: tab.muted ? 'Unmute tab' : 'Mute tab',
+        click: () => {
+          const muted = muteTab(id)
+          contents?.setAudioMuted(muted)
+          const updated = getTabById(id)
+          if (updated) sendTab(updated)
+        },
+      },
+      { label: 'Copy link', click: () => clipboard.writeText(tab.url) },
+      { type: 'separator' },
+      {
+        label: 'Inspect element',
+        click: () => {
+          if (!contents) return
+          if (contents.isDevToolsOpened()) contents.closeDevTools()
+          else contents.openDevTools({ mode: 'detach' })
+        },
+      },
+      {
+        label: 'Close tab',
+        click: () => {
+          void closeTabAndView(id, state.id)
+        },
+      },
+      {
+        label: 'Close other tabs',
+        click: () => {
+          void (async () => {
+            for (const candidate of getTabs(state.id)) {
+              if (candidate.id !== id) await closeTabAndView(candidate.id, state.id)
+            }
+          })()
+        },
+      },
+    ])
+    menu.popup({ window: state.window, x: Math.round(x), y: Math.round(y) })
+  })
 
   handle('tab:back', async (event) => {
     const contents = activeContents(event)
-    if (contents?.canGoBack()) contents.goBack()
+    if (!contents) return
+    const history = (contents as unknown as {
+      navigationHistory?: { canGoBack(): boolean; goBack(): void }
+    }).navigationHistory
+    if (history?.canGoBack ? history.canGoBack() : contents.canGoBack()) {
+      if (history?.goBack) history.goBack()
+      else contents.goBack()
+    }
   })
   handle('tab:forward', async (event) => {
     const contents = activeContents(event)
-    if (contents?.canGoForward()) contents.goForward()
+    if (!contents) return
+    const history = (contents as unknown as {
+      navigationHistory?: { canGoForward(): boolean; goForward(): void }
+    }).navigationHistory
+    if (history?.canGoForward ? history.canGoForward() : contents.canGoForward()) {
+      if (history?.goForward) history.goForward()
+      else contents.goForward()
+    }
   })
   handle('tab:reload', async (event) => {
     activeContents(event)?.reload()
@@ -891,8 +1165,10 @@ function registerIpc(): void {
 
   handle('tab:duplicate', async (event, id: string) => {
     tabForEvent(event, id)
-    const newId = await duplicateTab(id)
-    sendTabs(ownerWindow(event).id)
+    const newId = await duplicateTabWithView(id)
+    const state = ownerWindow(event)
+    sendTabs(state.id)
+    updateAllViewVisibility(state.id)
     return newId
   })
 
@@ -922,8 +1198,9 @@ function registerIpc(): void {
 
   handle('tab:reopen-closed', async (event) => {
     const state = ownerWindow(event)
-    const id = await reopenClosedTab(state.id)
+    const id = await reopenClosedTabWithView(state.id)
     sendTabs(state.id)
+    updateAllViewVisibility(state.id)
     return id
   })
 
@@ -971,8 +1248,9 @@ function registerIpc(): void {
     const source = await contents.executeJavaScript('document.documentElement.outerHTML', true)
     const dataUrl = `data:text/plain;charset=utf-8,${encodeURIComponent(String(source))}`
     const state = ownerWindow(event)
-    const newId = await createTab(dataUrl, { windowId: state.id, isPrivate: state.isPrivate })
+    const newId = await createTabWithView(dataUrl, { windowId: state.id, isPrivate: state.isPrivate })
     sendTabs(state.id)
+    updateAllViewVisibility(state.id)
     return newId
   })
 
@@ -1150,6 +1428,10 @@ function registerIpc(): void {
   handle('ai:model-slot:get-model', async (_event, slot) => aiSystem.getModelForSlot(slot))
   handle('ai:provider-types', async () => aiSystem.getProviderTypes())
   handle('ai:models:discover', async (_event, type: string, baseUrl: string, apiKey?: string) => aiSystem.discoverModels(type as any, baseUrl, apiKey))
+  handle('ai:models:detect-capabilities', async () => {
+    await aiSystem.getRegistry().detectModelCapabilities();
+    return { success: true };
+  })
   handle('ai:provider:add-auto', async (_event, { type, name, baseUrl, apiKey }: { type: string; name: string; baseUrl: string; apiKey?: string }) => {
     const id = `${type}-${Date.now()}`
     const providerType = type as any
@@ -1207,13 +1489,24 @@ function registerIpc(): void {
   handle('ai:agent:run', async (event, request, context) => {
     const winState = ownerWindow(event)
     if (!winState) throw new Error('No window')
-    const tab = getTabs(winState.id).find(t => t.id === context.tabId)
-    if (!tab || !tab.webContentsId) throw new Error('Tab not found')
+    const tab = getTabById(context.tabId)
+    if (!tab || tab.windowId !== winState.id) throw new Error('Tab not found')
+    ensureTabView(tab)
+    if (!tab.webContentsId) throw new Error('Tab has no web contents')
 
-    const autoApprove = process.env.ARIADNE_AUTO_APPROVE === '1'
+    // The agent should drive the tab the user is looking at.
+    if (!tab.active) {
+      await setActiveTab(tab.id, winState.id)
+      updateAllViewVisibility(winState.id)
+      sendTabs(winState.id)
+    }
+
+    const autoApprove =
+      process.env.ARIADNE_AUTO_APPROVE === '1' || context?.autoApprove === true
+    agentTabs.add(tab.id)
 
     const toolContext = {
-      tabId: context.tabId,
+      tabId: tab.id,
       webContentsId: tab.webContentsId,
       window: winState.window,
       requestApproval: (toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } }, preview: string) => {
@@ -1237,20 +1530,24 @@ function registerIpc(): void {
       },
     }
 
-    return aiSystem.getRegistry().runAgentLoop(
-      request,
-      toolContext,
-      (toolCall, result) => {
-        if (!winState.window.webContents.isDestroyed()) {
-          winState.window.webContents.send('ai:agent:tool-result', { toolCall, result })
+    try {
+      return await aiSystem.getRegistry().runAgentLoop(
+        request,
+        toolContext,
+        (toolCall, result) => {
+          if (!winState.window.webContents.isDestroyed()) {
+            winState.window.webContents.send('ai:agent:tool-result', { toolCall, result })
+          }
+        },
+        (step) => {
+          if (!winState.window.webContents.isDestroyed()) {
+            winState.window.webContents.send('ai:agent:step', step)
+          }
         }
-      },
-      (step) => {
-        if (!winState.window.webContents.isDestroyed()) {
-          winState.window.webContents.send('ai:agent:step', step)
-        }
-      }
-    )
+      )
+    } finally {
+      agentTabs.delete(tab.id)
+    }
   })
 
   handle('ai:agent:approve', async (_event, toolCallId: string, approved: boolean) => {
@@ -1260,6 +1557,38 @@ function registerIpc(): void {
       resolve(approved === true)
     }
     return { success: true, toolCallId, approved }
+  })
+
+  // Agent state persistence ---------------------------------------------------
+  handle('ai:agent:session:create', async (_event, modelId: string, request: string, messages: any[], maxSteps: number, tabId: string, windowId: number) => {
+    return aiSystem.createAgentSession(modelId, request, messages, maxSteps, tabId, windowId);
+  })
+  handle('ai:agent:session:update', async (_event, sessionId: string, updates: any) => {
+    return aiSystem.updateAgentSession(sessionId, updates);
+  })
+  handle('ai:agent:session:get', async (_event, sessionId: string) => {
+    return aiSystem.getAgentSession(sessionId);
+  })
+  handle('ai:agent:session:last', async () => {
+    return aiSystem.getLastAgentSession();
+  })
+  handle('ai:agent:session:for-tab', async (_event, tabId: string) => {
+    return aiSystem.getAgentSessionsForTab(tabId);
+  })
+  handle('ai:agent:session:complete', async (_event, sessionId: string, status: 'completed' | 'failed') => {
+    aiSystem.completeAgentSession(sessionId, status);
+    return { success: true };
+  })
+  handle('ai:agent:session:pause', async (_event, sessionId: string) => {
+    aiSystem.pauseAgentSession(sessionId);
+    return { success: true };
+  })
+  handle('ai:agent:session:resume', async (_event, sessionId: string) => {
+    return aiSystem.resumeAgentSession(sessionId);
+  })
+  handle('ai:agent:session:delete', async (_event, sessionId: string) => {
+    aiSystem.deleteAgentSession(sessionId);
+    return { success: true };
   })
 
   // Documents ---------------------------------------------------------------

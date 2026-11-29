@@ -184,6 +184,34 @@ export class AnthropicProvider extends BaseProvider {
         choices: [{ index: 0, delta: { content: c.delta.text }, finishReason: null }],
       };
     }
+    if (c.type === 'content_block_delta' && c.delta?.type === 'input_json_delta') {
+      return {
+        id: '',
+        model: '',
+        choices: [{ index: 0, delta: { toolCalls: [{ id: '', type: 'function' as const, function: { name: '', arguments: c.delta.partial_json } }] }, finishReason: null }],
+      };
+    }
+    if (c.type === 'content_block_start' && c.content_block?.type === 'tool_use') {
+      return {
+        id: '',
+        model: '',
+        choices: [
+          {
+            index: 0,
+            delta: {
+              toolCalls: [
+                {
+                  id: c.content_block.id,
+                  type: 'function' as const,
+                  function: { name: c.content_block.name, arguments: '' },
+                },
+              ],
+            },
+            finishReason: null,
+          },
+        ],
+      };
+    }
     return null;
   }
 
@@ -201,35 +229,21 @@ export class AnthropicProvider extends BaseProvider {
   }
 
   async chatCompletion(request: ChatCompletionRequest): Promise<ChatCompletionResponse> {
-    const url = `${this.getBaseUrl()}/messages`;
-    const body = this.transformRequest({ ...request, stream: false });
-    const timeout = this.config.timeout ?? 60000;
-
-    const response = await this.fetchWithTimeout(url, {
-      method: 'POST',
-      headers: this.getAuthHeaders(),
-      body: JSON.stringify(body),
-    }, timeout);
-
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Anthropic API error: ${response.status} ${error}`);
-    }
-
-    const data = await response.json();
-    return this.transformResponse(data);
+    const body = this.transformRequest({ ...request, stream: false }) as unknown as Anthropic.Messages.MessageCreateParamsNonStreaming;
+    const response = await this.client.messages.create(body);
+    return this.transformResponse(response);
   }
 
   async chatCompletionStream(request: ChatCompletionRequest, onChunk: StreamCallback): Promise<void> {
-    const url = `${this.getBaseUrl()}/messages`;
-    const body = this.transformRequest({ ...request, stream: true });
-    const timeout = this.config.timeout ?? 60000;
+    const body = this.transformRequest({ ...request, stream: true }) as unknown as Anthropic.Messages.MessageCreateParamsStreaming;
+    const stream = this.client.messages.stream(body);
 
-    await this.fetchStream(url, {
-      method: 'POST',
-      headers: this.getAuthHeaders(),
-      body: JSON.stringify(body),
-    }, onChunk, timeout);
+    for await (const event of stream) {
+      const chunk = this.transformStreamChunk(event);
+      if (chunk) {
+        onChunk(chunk);
+      }
+    }
   }
 
   async listModels(): Promise<ModelMetadata[]> {
@@ -239,17 +253,13 @@ export class AnthropicProvider extends BaseProvider {
   async healthCheck(): Promise<ProviderHealth> {
     const start = Date.now();
     try {
-      const response = await this.fetchWithTimeout(
-        `${this.getBaseUrl()}/messages`,
-        {
-          method: 'POST',
-          headers: this.getAuthHeaders(),
-          body: JSON.stringify({ model: 'claude-3-haiku-20240307', max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }),
-        },
-        5000
-      );
+      await this.client.messages.create({
+        model: 'claude-3-haiku-20240307',
+        max_tokens: 1,
+        messages: [{ role: 'user', content: 'hi' }],
+      });
       const latency = Date.now() - start;
-      return { healthy: response.ok || response.status === 400, latencyMs: latency, lastChecked: Date.now() };
+      return { healthy: true, latencyMs: latency, lastChecked: Date.now() };
     } catch (error) {
       return { healthy: false, error: String(error), lastChecked: Date.now() };
     }

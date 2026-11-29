@@ -5,6 +5,7 @@ import {
   ChatCompletionChunk,
   ModelMetadata,
   ProviderHealth,
+  ChatMessage,
 } from '../types';
 import { BaseProvider, StreamCallback } from '../provider';
 
@@ -16,6 +17,8 @@ export interface CustomAdapterConfig {
   streamChunkTransform?: (chunk: unknown) => ChatCompletionChunk | null;
   authHeaderBuilder?: (apiKey: string | null) => Record<string, string>;
   healthCheckPath?: string;
+  /** If true, use Ollama native API format instead of OpenAI-compatible */
+  ollamaNative?: boolean;
 }
 
 export class CustomProvider extends BaseProvider {
@@ -34,6 +37,7 @@ export class CustomProvider extends BaseProvider {
 
   protected requiresApiKey(): boolean {
     // Generic OpenAI-compatible endpoints are often self-hosted and keyless.
+    // Ollama native also typically doesn't require a key.
     return false;
   }
 
@@ -49,10 +53,49 @@ export class CustomProvider extends BaseProvider {
     return this.rotateApiKey();
   }
 
+  private convertToOllamaMessages(messages: ChatMessage[]): any[] {
+    return messages.map((m) => {
+      const out: Record<string, unknown> = { role: m.role };
+      if (typeof m.content === 'string') {
+        out.content = m.content;
+      } else {
+        // Ollama supports images in content array
+        out.content = m.content.map((part) =>
+          part.type === 'text'
+            ? { type: 'text', text: part.text }
+            : { type: 'image_url', image_url: part.image_url }
+        );
+        // Also add images at top level for some Ollama versions
+        const images = m.content.filter(p => p.type === 'image_url').map(p => p.image_url.url);
+        if (images.length > 0) out.images = images;
+      }
+      if (m.toolCalls && m.toolCalls.length > 0) out.tool_calls = m.toolCalls;
+      if (m.toolCallId) out.tool_call_id = m.toolCallId;
+      return out;
+    });
+  }
+
   protected transformRequest(request: ChatCompletionRequest): Record<string, unknown> {
     if (this.customConfig.requestTransform) {
       return this.customConfig.requestTransform(request);
     }
+
+    if (this.customConfig.ollamaNative) {
+      // Ollama native API format
+      const body: Record<string, unknown> = {
+        model: request.model,
+        messages: this.convertToOllamaMessages(request.messages),
+        stream: request.stream,
+        options: {
+          temperature: request.temperature ?? 0.7,
+          num_predict: request.maxTokens,
+        },
+      };
+      // Ollama doesn't use tools in the same way; skip for now
+      return body;
+    }
+
+    // OpenAI-compatible format
     const messages = request.messages.map((m) => {
       const out: Record<string, unknown> = { role: m.role };
       if (typeof m.content === 'string') {
@@ -85,6 +128,38 @@ export class CustomProvider extends BaseProvider {
       return this.customConfig.responseTransform(response);
     }
     const r = response as any;
+
+    if (this.customConfig.ollamaNative) {
+      // Ollama native response format: { model, created_at, message: { role, content }, done, ... }
+      const msg = r.message || {};
+      return {
+        id: r.id || `ollama-${Date.now()}`,
+        model: r.model || this.config.defaultModel || 'unknown',
+        choices: [{
+          index: 0,
+          message: {
+            role: msg.role || 'assistant',
+            content: msg.content || '',
+            toolCalls: msg.tool_calls || msg.toolCalls,
+          },
+          finishReason: r.done ? 'stop' : 'length',
+        }],
+        usage: r.usage
+          ? {
+              promptTokens: r.usage.prompt_tokens ?? r.usage.promptTokens ?? 0,
+              completionTokens: r.usage.completion_tokens ?? r.usage.completionTokens ?? 0,
+              totalTokens: r.usage.total_tokens ?? r.usage.totalTokens ?? 0,
+            }
+          : (r.prompt_eval_count || r.eval_count) ? {
+              promptTokens: r.prompt_eval_count || 0,
+              completionTokens: r.eval_count || 0,
+              totalTokens: (r.prompt_eval_count || 0) + (r.eval_count || 0),
+            }
+          : undefined,
+      };
+    }
+
+    // OpenAI-compatible format
     // DEBUG: log raw response from Ollama
     console.log('[CustomProvider] Raw response:', JSON.stringify(r, null, 2).slice(0, 2000));
     return {
@@ -93,15 +168,15 @@ export class CustomProvider extends BaseProvider {
       choices: (r.choices || []).map((c: any, i: number) => {
         const msg = c.message || {};
         // Reasoning models (e.g. qwen3) may return the answer in `reasoning`
-        // or leave `content` as empty string. Normalize so the agent loop never 
+        // or leave `content` as empty string. Normalize so the agent loop never
         // sees empty content and the UI never falls back to "Agent completed."
         const rawContent = msg.content;
         const content = (rawContent !== undefined && rawContent !== '' ? rawContent : undefined) ?? c.text ?? c.reasoning ?? msg.reasoning ?? '';
         return {
         index: c.index ?? i,
-        message: { 
-          ...msg, 
-          role: msg.role || 'assistant', 
+        message: {
+          ...msg,
+          role: msg.role || 'assistant',
           content,
           // Ollama uses snake_case tool_calls; normalize to camelCase for agent loop
           toolCalls: msg.tool_calls || msg.toolCalls,
@@ -124,6 +199,27 @@ export class CustomProvider extends BaseProvider {
       return this.customConfig.streamChunkTransform(chunk);
     }
     const c = chunk as any;
+
+    if (this.customConfig.ollamaNative) {
+      // Ollama native streaming: each chunk is a full response object
+      // { model, created_at, message: { role, content }, done, ... }
+      if (c.message && typeof c.message.content === 'string') {
+        return {
+          id: c.id || '',
+          model: c.model || '',
+          choices: [
+            {
+              index: 0,
+              delta: { content: c.message.content },
+              finishReason: c.done ? 'stop' : null,
+            },
+          ],
+        };
+      }
+      return null;
+    }
+
+    // OpenAI-compatible streaming
     if (c.choices && c.choices.length > 0) {
       const choice = c.choices[0];
       // Reasoning models may put content in reasoning (in delta or top-level)
@@ -188,11 +284,20 @@ export class CustomProvider extends BaseProvider {
     }
 
     const data: any = await response.json();
-    const models = (data.data || data.models || data).map((m: any) => {
+    let models: any[] = [];
+
+    if (this.customConfig.ollamaNative) {
+      // Ollama native: { models: [{ name, model, modified_at, size, ... }] }
+      models = data.models || [];
+    } else {
+      models = data.data || data.models || data;
+    }
+
+    const result = models.map((m: any) => {
       const caps = m.capabilities || {};
       return {
-        id: String(m.id || m.name || ''),
-        name: String(m.name || m.id || ''),
+        id: String(m.id || m.name || m.model || ''),
+        name: String(m.name || m.id || m.model || ''),
         provider: this.config.id,
         capabilities: {
           contextWindow: Number(m.context_window || m.contextWindow || 4096),
@@ -202,7 +307,7 @@ export class CustomProvider extends BaseProvider {
         },
       };
     });
-    return models.length > 0 ? models : this.getDefaultModels();
+    return result.length > 0 ? result : this.getDefaultModels();
   }
 
   async healthCheck(): Promise<ProviderHealth> {

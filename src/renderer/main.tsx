@@ -35,6 +35,7 @@ const DEFAULT_SETTINGS: AppSettingsDTO = {
   doNotTrack: true,
   clearOnExit: false,
   dnsOverHttps: true,
+  dnsProvider: 'cloudflare',
   safeBrowsing: 'standard',
   httpsOnly: true,
   warnInsecure: true,
@@ -44,14 +45,6 @@ const DEFAULT_SETTINGS: AppSettingsDTO = {
   downloadScanning: true,
   downloadPath: '',
   aiSidebarOpen: false,
-}
-
-interface WebviewElement extends HTMLElement {
-  getWebContentsId(): number
-  executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>
-  setAudioMuted(muted: boolean): void
-  setZoomFactor(factor: number): void
-  focus(): void
 }
 
 function isNewTab(url: string | undefined): boolean {
@@ -70,90 +63,6 @@ function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message
   return String(error)
 }
-
-const WebviewPane = React.memo(function WebviewPane({
-  tab,
-  partition,
-  active,
-  register,
-  isNewTabPage,
-  ntpProps,
-}: {
-  tab: TabDTO
-  partition: string
-  active: boolean
-  register: (id: string, element: WebviewElement | null) => void
-  isNewTabPage: boolean
-  ntpProps?: {
-    onSubmit: (raw: string) => void
-    onNavigate: (url: string) => void
-    topSites: Array<{ url: string; title: string; favicon?: string; visitCount: number }>
-    recentlyClosed: Array<{ id: string; url: string; title: string }>
-    searchEngineName: string
-    isPrivate: boolean
-  }
-}) {
-  const [src, setSrc] = useState<string | null>(() => (isNewTab(tab.url) ? null : tab.url))
-
-  useEffect(() => {
-    if (src === null && !isNewTab(tab.url)) setSrc(tab.url)
-  }, [src, tab.url])
-
-  useEffect(() => {
-    if (tab.muted) {
-      const element = document.getElementById(`webview-${tab.id}`) as WebviewElement | null
-      try {
-        element?.setAudioMuted?.(true)
-      } catch {
-        /* not attached yet */
-      }
-    }
-  }, [tab.muted, tab.id])
-
-  const attach = useCallback(
-    (element: WebviewElement | null) => {
-      register(tab.id, element)
-      if (!element) return
-      const registerContents = () => {
-        try {
-          const id = element.getWebContentsId()
-          if (id) void window.electronAPI.tab.setWebContents(tab.id, id)
-          element.setZoomFactor?.(tab.zoomFactor || 1)
-          element.setAudioMuted?.(tab.muted === true)
-        } catch {
-          /* webview not ready */
-        }
-      }
-      element.addEventListener('dom-ready', registerContents)
-      element.addEventListener('did-finish-load', registerContents)
-    },
-    // Register once per tab; the parent stores the element.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [tab.id]
-  )
-
-  if (isNewTabPage && active && ntpProps) {
-    return (
-      <div className="tab-view active" aria-hidden={false}>
-        <NewTabPage {...ntpProps} />
-      </div>
-    )
-  }
-
-  return (
-    <div className={`tab-view ${active ? 'active' : ''}`} aria-hidden={!active}>
-      {src && (
-        <webview
-          id={`webview-${tab.id}`}
-          ref={attach}
-          src={src}
-          partition={partition}
-          className="webview"
-        />
-      )}
-    </div>
-  )
-})
 
 export default function App() {
   const [tabs, setTabs] = useState<TabDTO[]>([])
@@ -185,12 +94,12 @@ export default function App() {
   const [findQuery, setFindQuery] = useState('')
   const [findResult, setFindResult] = useState({ matches: 0, activeMatchOrdinal: 0 })
   const [loadError, setLoadError] = useState<{ tabId: string; url: string; errorDescription: string } | null>(null)
-  const [tabMenu, setTabMenu] = useState<{ id: string; x: number; y: number } | null>(null)
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false)
   const [permission, setPermission] = useState<{ id: string; origin: string; permission: string } | null>(null)
   const [toast, setToast] = useState<{ text: string; kind: 'info' | 'error' | 'success' | 'warning' } | null>(null)
   const [memoryStats, setMemoryStats] = useState<{ totalMB: number; budgetMB: number; heapUsedMB: number } | null>(null)
 
-  const webviews = useRef<Record<string, WebviewElement | null>>({})
+  const viewStackRef = useRef<HTMLDivElement | null>(null)
   const activeIdRef = useRef<string | null>(null)
   const aiWidthRef = useRef(aiWidth)
   const shortcutRef = useRef<(action: string) => void>(() => undefined)
@@ -340,14 +249,42 @@ export default function App() {
     const tab = tabs.find((entry) => entry.id === activeId)
     if (tab && !isNewTab(tab.url)) {
       window.setTimeout(() => {
-        try {
-          webviews.current[activeId]?.focus()
-        } catch {
-          /* not ready */
-        }
+        void window.electronAPI.tab.focus().catch(() => undefined)
       }, 40)
     }
   }, [activeId, tabs])
+
+  // Native page views are positioned by the main process. Report the
+  // rectangle the page should occupy whenever the chrome layout changes
+  // (window resize, AI sidebar toggle/resize, bookmarks bar visibility).
+  useEffect(() => {
+    const element = viewStackRef.current
+    if (!element) return
+    const sendBounds = () => {
+      const rect = element.getBoundingClientRect()
+      if (rect.width < 1 || rect.height < 1) return
+      void window.electronAPI.tab
+        .setBounds({ x: rect.left, y: rect.top, width: rect.width, height: rect.height })
+        .catch(() => undefined)
+    }
+    sendBounds()
+    const observer = new ResizeObserver(sendBounds)
+    observer.observe(element)
+    window.addEventListener('resize', sendBounds)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', sendBounds)
+    }
+  }, [ready])
+
+  // HTML overlays cannot paint above a WebContentsView, so hide the native
+  // view while a modal, menu or suggestion dropdown needs the content area.
+  const overlayOpen =
+    settingsOpen || historyOpen || downloadsOpen || contextOpen || suggestionsOpen || permission !== null
+  useEffect(() => {
+    if (!ready) return
+    void window.electronAPI.tab.setOverlay(overlayOpen).catch(() => undefined)
+  }, [overlayOpen, ready])
 
   // Ensure there is always a tab ----------------------------------------
   useEffect(() => {
@@ -687,8 +624,7 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (tabMenu) setTabMenu(null)
-        else if (permission) setPermission(null)
+        if (permission) setPermission(null)
         else if (findOpen) closeFind()
         else if (contextOpen) setContextOpen(false)
         else if (downloadsOpen) setDownloadsOpen(false)
@@ -702,19 +638,7 @@ export default function App() {
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [tabMenu, permission, findOpen, closeFind, contextOpen, downloadsOpen, historyOpen, settingsOpen])
-
-  // Tab context menu dismiss ---------------------------------------------
-  useEffect(() => {
-    if (!tabMenu) return
-    const dismiss = () => setTabMenu(null)
-    window.addEventListener('mousedown', dismiss)
-    window.addEventListener('blur', dismiss)
-    return () => {
-      window.removeEventListener('mousedown', dismiss)
-      window.removeEventListener('blur', dismiss)
-    }
-  }, [tabMenu])
+  }, [permission, findOpen, closeFind, contextOpen, downloadsOpen, historyOpen, settingsOpen])
 
   // AI sidebar resize ----------------------------------------------------
   const beginResize = useCallback((event: React.PointerEvent) => {
@@ -737,23 +661,12 @@ export default function App() {
   }, [])
 
   const getActiveSelection = useCallback(async (): Promise<string | undefined> => {
-    const id = activeIdRef.current
-    const element = id ? webviews.current[id] : null
-    if (!element) return undefined
     try {
-      const text = await element.executeJavaScript(
-        'window.getSelection() ? window.getSelection().toString() : ""',
-        true
-      )
+      const text = await window.electronAPI.tab.getSelection()
       return typeof text === 'string' && text.trim() ? text.trim() : undefined
     } catch {
       return undefined
     }
-  }, [])
-
-  const registerWebview = useCallback((id: string, element: WebviewElement | null) => {
-    if (element) webviews.current[id] = element
-    else delete webviews.current[id]
   }, [])
 
   // Bookmarks ------------------------------------------------------------
@@ -896,45 +809,10 @@ export default function App() {
   const openTabMenu = useCallback((id: string, event: React.MouseEvent) => {
     event.preventDefault()
     event.stopPropagation()
-    setTabMenu({ id, x: Math.min(event.clientX, window.innerWidth - 220), y: Math.min(event.clientY, window.innerHeight - 300) })
-  }, [])
-
-  const menuTab = tabMenu ? tabs.find((tab) => tab.id === tabMenu.id) : null
-
-  const runMenuAction = useCallback(
-    (action: string) => {
-      const tab = menuTab
-      setTabMenu(null)
-      if (!tab) return
-      switch (action) {
-        case 'reload':
-          void window.electronAPI.tab.navigate(tab.id, tab.url).catch((error) => notify(errorMessage(error), 'error'))
-          break
-        case 'duplicate':
-          void window.electronAPI.tab.duplicate(tab.id).catch((error) => notify(errorMessage(error), 'error'))
-          break
-        case 'pin':
-          void window.electronAPI.tab.pin(tab.id).catch((error) => notify(errorMessage(error), 'error'))
-          break
-        case 'mute':
-          void window.electronAPI.tab.mute(tab.id).catch((error) => notify(errorMessage(error), 'error'))
-          break
-        case 'copy':
-          void navigator.clipboard.writeText(tab.url).then(() => notify('Link copied', 'success')).catch(() => undefined)
-          break
-        case 'close':
-          void closeTab(tab.id)
-          break
-        case 'close-others':
-          void closeOtherTabs(tab.id)
-          break
-        case 'devtools':
-          void switchTab(tab.id).then(() => window.electronAPI.tab.devtools()).catch(() => undefined)
-          break
-      }
-    },
-    [menuTab, notify, closeTab, closeOtherTabs, switchTab]
-  )
+    void window.electronAPI.tab
+      .showContextMenu(id, event.clientX, event.clientY)
+      .catch((error) => notify(errorMessage(error), 'error'))
+  }, [notify])
 
   const isPrivate = windowInfo?.isPrivate === true
   const activeDownloadCount = downloads.filter((entry) => entry.state === 'progressing').length
@@ -995,6 +873,7 @@ export default function App() {
             }}
             onFocus={() => void refreshHistory()}
             onBlur={() => setAddressQuery('')}
+            onSuggestionsOpenChange={setSuggestionsOpen}
             onBack={() => void window.electronAPI.tab.back().catch(() => undefined)}
             onForward={() => void window.electronAPI.tab.forward().catch(() => undefined)}
             onReload={() => void window.electronAPI.tab.reload().catch(() => undefined)}
@@ -1116,29 +995,19 @@ export default function App() {
         )}
 
         <div className="workspace">
-          <div className="view-stack">
-            {windowInfo &&
-              tabs.map((tab, index) => {
-                const isActive = activeId ? tab.id === activeId : index === 0
-                return (
-                  <WebviewPane
-                    key={tab.id}
-                    tab={tab}
-                    partition={windowInfo.partition}
-                    active={isActive}
-                    register={registerWebview}
-                    isNewTabPage={isNewTab(tab.url)}
-                    ntpProps={isActive && isNewTab(tab.url) ? {
-                      onSubmit: navigate,
-                      onNavigate: navigate,
-                      topSites,
-                      recentlyClosed: closedTabs,
-                      searchEngineName: activeEngine.name,
-                      isPrivate,
-                    } : undefined}
-                  />
-                )
-              })}
+          <div className="view-stack" ref={viewStackRef}>
+            {activeTab && isNewTab(activeTab.url) && (
+              <div className="ntp-layer">
+                <NewTabPage
+                  onSubmit={navigate}
+                  onNavigate={navigate}
+                  topSites={topSites}
+                  recentlyClosed={closedTabs}
+                  searchEngineName={activeEngine.name}
+                  isPrivate={isPrivate}
+                />
+              </div>
+            )}
             {!activeTab && (
               <div className="empty-workspace">
                 <p>No tabs are open.</p>
@@ -1256,44 +1125,6 @@ export default function App() {
             setAiOpen(true)
           }}
         />
-      )}
-
-      {tabMenu && menuTab && (
-        <div className="menu-scrim" onMouseDown={() => setTabMenu(null)}>
-          <div
-            className="context-menu"
-            style={{ left: tabMenu.x, top: tabMenu.y }}
-            onMouseDown={(event) => event.stopPropagation()}
-            role="menu"
-          >
-            <div className="context-menu-title">{menuTab.title || hostOf(menuTab.url)}</div>
-            <button onClick={() => runMenuAction('reload')} role="menuitem">
-              <Icon name="reload" size={14} /> Reload
-            </button>
-            <button onClick={() => runMenuAction('duplicate')} role="menuitem">
-              <Icon name="copy" size={14} /> Duplicate tab
-            </button>
-            <button onClick={() => runMenuAction('pin')} role="menuitem">
-              <Icon name="pin" size={14} /> {menuTab.pinned ? 'Unpin tab' : 'Pin tab'}
-            </button>
-            <button onClick={() => runMenuAction('mute')} role="menuitem">
-              <Icon name={menuTab.muted ? 'volume' : 'mute'} size={14} /> {menuTab.muted ? 'Unmute tab' : 'Mute tab'}
-            </button>
-            <button onClick={() => runMenuAction('copy')} role="menuitem">
-              <Icon name="external" size={14} /> Copy link
-            </button>
-            <div className="context-menu-sep" />
-            <button onClick={() => runMenuAction('devtools')} role="menuitem">
-              <Icon name="settings" size={14} /> Inspect element
-            </button>
-            <button onClick={() => runMenuAction('close')} role="menuitem" className="danger">
-              <Icon name="close" size={14} /> Close tab
-            </button>
-            <button onClick={() => runMenuAction('close-others')} role="menuitem">
-              <Icon name="close" size={14} /> Close other tabs
-            </button>
-          </div>
-        </div>
       )}
 
       {permission && (

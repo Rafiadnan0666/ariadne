@@ -5,6 +5,8 @@ import { storeCredential, getCredential, maskApiKey } from './credentials';
 import { pageExtractor, PageExtractor } from './context/PageExtractor';
 import { embeddingStore, EmbeddingStore } from './context/EmbeddingStore';
 import { sessionContext, SessionContext, RetrievalResult } from './context/SessionContext';
+import { agentStateManager, AgentSession } from './agent-state';
+import { ChatMessage } from './types';
 
 const store = new Store({ name: 'ai-config' }) as any;
 
@@ -65,6 +67,8 @@ export class AISystem {
     this.config = this.loadConfig();
     this.initializeProviders();
     this.initializeContext();
+    // Initialize agent state manager
+    agentStateManager.initialize().catch(console.error);
   }
 
   private loadConfig(): AIConfig {
@@ -100,6 +104,8 @@ export class AISystem {
         this.registry.setModelSlot(slot as ModelSlot, modelId);
       }
     }
+    // Detect model capabilities (context window, vision, tools, etc.)
+    await this.registry.detectModelCapabilities();
   }
 
   private initializeContext(): void {
@@ -334,6 +340,57 @@ export class AISystem {
 
   cancelChat(): void {
     this.registry.cancelActiveRequests();
+  }
+
+  // Agent state persistence
+  getAgentStateManager() {
+    return agentStateManager;
+  }
+
+  async createAgentSession(
+    modelId: string,
+    request: string,
+    messages: ChatMessage[],
+    maxSteps: number,
+    tabId: string,
+    windowId: number
+  ): Promise<AgentSession> {
+    return agentStateManager.createSession(modelId, request, messages, maxSteps, tabId, windowId);
+  }
+
+  updateAgentSession(
+    sessionId: string,
+    updates: Partial<Pick<AgentSession, 'messages' | 'steps' | 'toolCalls' | 'currentStep' | 'status' | 'updatedAt'>>
+  ): AgentSession | null {
+    return agentStateManager.updateSession(sessionId, updates);
+  }
+
+  getAgentSession(sessionId: string): AgentSession | undefined {
+    return agentStateManager.getSession(sessionId);
+  }
+
+  getLastAgentSession(): AgentSession | undefined {
+    return agentStateManager.getLastSession();
+  }
+
+  getAgentSessionsForTab(tabId: string): AgentSession[] {
+    return agentStateManager.getSessionsForTab(tabId);
+  }
+
+  completeAgentSession(sessionId: string, status: 'completed' | 'failed' = 'completed'): void {
+    agentStateManager.completeSession(sessionId, status);
+  }
+
+  pauseAgentSession(sessionId: string): void {
+    agentStateManager.pauseSession(sessionId);
+  }
+
+  resumeAgentSession(sessionId: string): AgentSession | null {
+    return agentStateManager.resumeSession(sessionId);
+  }
+
+  deleteAgentSession(sessionId: string): void {
+    agentStateManager.deleteSession(sessionId);
   }
 }
 

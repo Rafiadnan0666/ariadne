@@ -5,7 +5,6 @@ import type {
   PreviewResult,
   QAAnswer,
 } from '../context/types'
-import type React from 'react'
 import type {
   AppInfoDTO,
   AppSettingsDTO,
@@ -30,7 +29,11 @@ declare global {
         setActive: (id: string) => Promise<void>
         getAll: () => Promise<TabDTO[]>
         navigate: (id: string, url: string) => Promise<void>
-        setWebContents: (id: string, webContentsId: number) => Promise<void>
+        setBounds: (bounds: { x: number; y: number; width: number; height: number }) => Promise<void>
+        setOverlay: (hidden: boolean) => Promise<void>
+        focus: () => Promise<void>
+        getSelection: () => Promise<string>
+        showContextMenu: (id: string, x: number, y: number) => Promise<void>
         back: () => Promise<void>
         forward: () => Promise<void>
         reload: () => Promise<void>
@@ -179,13 +182,7 @@ declare global {
         } | null>
         markTabPrivate: (tabId: string, isPrivate: boolean) => Promise<PickerState>
       }
-      document: {
-    open: (filePath: string) => Promise<any>
-    detectType: (filePath: string) => Promise<string>
-  }
-  searchEngine: {
-    search: (query: string) => Promise<any>
-  }
+      app: {
         getInfo: () => Promise<AppInfoDTO>
         openExternal: (url: string) => Promise<void>
         clearBrowsingData: (options?: {
@@ -194,6 +191,13 @@ declare global {
           cache?: boolean
           permissions?: boolean
         }) => Promise<boolean>
+      }
+      document: {
+        open: (filePath: string) => Promise<any>
+        detectType: (filePath: string) => Promise<string>
+      }
+      searchEngine: {
+        search: (query: string) => Promise<any>
       }
       security: {
         checkUrl: (url: string) => Promise<{ safe: boolean; threatType?: string }>
@@ -208,17 +212,6 @@ declare global {
       }
       on: (channel: string, callback: (...args: any[]) => void) => () => void
       ready: () => Promise<unknown>
-    }
-  }
-
-  namespace JSX {
-    interface IntrinsicElements {
-      webview: React.DetailedHTMLProps<React.HTMLAttributes<HTMLElement>, HTMLElement> & {
-        src?: string
-        partition?: string
-        allowpopups?: string
-        useragent?: string
-      }
     }
   }
 }

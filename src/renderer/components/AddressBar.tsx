@@ -14,6 +14,7 @@ interface AddressBarProps {
   onSelectSuggestion: (suggestion: AddressSuggestion) => void
   onFocus: () => void
   onBlur: () => void
+  onSuggestionsOpenChange?: (open: boolean) => void
   onBack: () => void
   onForward: () => void
   onReload: () => void
@@ -64,6 +65,7 @@ export const AddressBar: React.FC<AddressBarProps> = ({
   onSelectSuggestion,
   onFocus,
   onBlur,
+  onSuggestionsOpenChange,
   onBack,
   onForward,
   onReload,
@@ -82,6 +84,16 @@ export const AddressBar: React.FC<AddressBarProps> = ({
   useEffect(() => {
     setSelectedIndex(-1)
   }, [suggestions])
+
+  const suggestionsVisible = focused && suggestions.length > 0
+
+  useEffect(() => {
+    onSuggestionsOpenChange?.(suggestionsVisible)
+  }, [suggestionsVisible, onSuggestionsOpenChange])
+
+  useEffect(() => {
+    return () => onSuggestionsOpenChange?.(false)
+  }, [onSuggestionsOpenChange])
 
   useEffect(() => {
     if (focusToken > 0 && inputRef.current) {
@@ -218,7 +230,7 @@ export const AddressBar: React.FC<AddressBarProps> = ({
         </div>
       </div>
 
-      {focused && suggestions.length > 0 && (
+      {suggestionsVisible && (
         <div className="address-suggestions" id="address-suggestions" role="listbox" aria-label="Suggestions">
           {suggestions.map((suggestion, index) => (
             <button

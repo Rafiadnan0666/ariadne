@@ -18,6 +18,8 @@
     var MAX_HEADINGS = 200;
     var MAX_LINKS = 150;
     var MAX_METADATA_VALUE = 1000;
+    var SCROLL_MAX_ATTEMPTS = 10;
+    var SCROLL_WAIT_MS = 300;
 
     var BLOCKED_SELECTOR = [
       'script', 'style', 'noscript', 'iframe', 'frame', 'svg', 'canvas',
@@ -29,6 +31,31 @@
     var SENSITIVE_HINT = /password|passwd|pwd|credit|card|cvv|cvc|ssn|social.?security|secret|token|api.?key|iban|routing|account.?number|one.?time|otp/i;
 
     var styleCache = new WeakMap();
+
+    function scrollToBottomIfNeeded() {
+      var attempts = 0;
+      var lastHeight = 0;
+      var maxAttempts = SCROLL_MAX_ATTEMPTS;
+
+      function doScroll() {
+        return new Promise(function(resolve) {
+          var checkHeight = function() {
+            var currentHeight = document.body.scrollHeight;
+            if (currentHeight !== lastHeight && attempts < maxAttempts) {
+              lastHeight = currentHeight;
+              window.scrollTo(0, currentHeight);
+              attempts++;
+              setTimeout(checkHeight, SCROLL_WAIT_MS);
+            } else {
+              resolve();
+            }
+          };
+          checkHeight();
+        });
+      }
+
+      return doScroll();
+    }
 
     function getAllElements(root) {
       var elements = [];
@@ -276,32 +303,36 @@
       };
     }
 
-    var root = pickRoot();
-    var headings = getHeadings();
-    var selectedText = getSelectedText();
-    var metadata = getMetadata();
-    var title = (document.title || '').trim();
-    if (!title) {
-      var ogTitle = metadata['og:title'] || metadata['twitter:title'];
-      title = ogTitle || (headings[0] && headings[0].text) || window.location.href;
-    }
+    // Scroll to bottom for infinite scroll pages before extracting, then return result
+    return scrollToBottomIfNeeded().then(function() {
+      var root = pickRoot();
+      var headings = getHeadings();
+      var selectedText = getSelectedText();
+      var metadata = getMetadata();
+      var title = (document.title || '').trim();
+      if (!title) {
+        var ogTitle = metadata['og:title'] || metadata['twitter:title'];
+        title = ogTitle || (headings[0] && headings[0].text) || window.location.href;
+      }
 
-    var result = {
-      url: window.location.href,
-      title: title.slice(0, 500),
-      readableText: getReadableText(root),
-      selectedText: selectedText,
-      headings: headings,
-      metadata: metadata,
-      links: getLinks(),
-      accessibility: getAccessibility(headings, selectedText),
-      timestamp: Date.now(),
-      readyState: document.readyState
-    };
+      var result = {
+        url: window.location.href,
+        title: title.slice(0, 500),
+        readableText: getReadableText(root),
+        selectedText: selectedText,
+        headings: headings,
+        metadata: metadata,
+        links: getLinks(),
+        accessibility: getAccessibility(headings, selectedText),
+        timestamp: Date.now(),
+        readyState: document.readyState
+      };
 
-    return JSON.stringify(result);
+      return JSON.stringify(result);
+    });
+
   } catch (error) {
-    return JSON.stringify({
+    return Promise.resolve(JSON.stringify({
       url: (typeof window !== 'undefined' && window.location) ? window.location.href : '',
       title: (typeof document !== 'undefined' && document.title) ? document.title : '',
       readableText: '',
@@ -311,6 +342,6 @@
       accessibility: {},
       timestamp: Date.now(),
       error: String(error && error.message ? error.message : error)
-    });
+    }));
   }
 })();

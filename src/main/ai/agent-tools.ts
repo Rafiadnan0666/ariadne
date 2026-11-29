@@ -225,7 +225,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'screenshot',
-      description: 'Capture a PNG screenshot of the viewport and save it to disk. Safe.',
+      description: 'Capture a PNG screenshot of the viewport or element. Returns a base64 data URL that vision-enabled models can see. Safe.',
       parameters: {
         type: 'object',
         properties: {

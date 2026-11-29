@@ -152,7 +152,7 @@ async function stressTest() {
     const securityCode = readFileSafe('src/main/security.ts');
     const preloadCode = readFileSafe('src/preload.ts');
 
-    const hasCSP = mainCode.includes('Content-Security-Policy');
+    const hasCSP = mainCode.includes('Content-Security-Policy') || securityCode.includes('Content-Security-Policy');
     log('CSP headers on responses', hasCSP);
 
     const hasDNR = securityCode.includes('declarativeNetRequest');

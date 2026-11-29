@@ -6,6 +6,26 @@ import { NineRouterProvider } from './ninerouter';
 import { LMStudioProvider } from './lmstudio';
 import { CustomProvider, CustomAdapterConfig } from './custom';
 
+function isOllamaUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname.includes('ollama');
+  } catch {
+    return false;
+  }
+}
+
+function isOllamaOpenAICompatible(url: string): boolean {
+  try {
+    const u = new URL(url);
+    // If the user explicitly uses /v1, they want the OpenAI-compatible API
+    // But only use it if we're confident it's available
+    return u.pathname.startsWith('/v1');
+  } catch {
+    return false;
+  }
+}
+
 export function createProvider(config: ProviderConfig, customConfig?: CustomAdapterConfig): ProviderAdapter {
   switch (config.type) {
     case 'openai':
@@ -17,11 +37,17 @@ export function createProvider(config: ProviderConfig, customConfig?: CustomAdap
     case 'lmstudio':
       return new LMStudioProvider(config);
     case 'custom':
-      // Generic OpenAI-compatible endpoint works out of the box; callers may
-      // override the default paths via customConfig.
+      // Auto-detect Ollama native API
+      const baseUrl = config.baseUrl || '';
+      const isOllama = isOllamaUrl(baseUrl);
+      const isOllamaOpenAI = isOllama && isOllamaOpenAICompatible(baseUrl);
+      // Prefer native API for Ollama on localhost - the OpenAI-compatible
+      // API may not be available in all Ollama versions
+      const useNative = isOllama && !isOllamaOpenAI;
       return new CustomProvider(config, customConfig ?? {
-        chatCompletionsPath: '/chat/completions',
-        modelsPath: '/models',
+        chatCompletionsPath: useNative ? '/api/chat' : '/chat/completions',
+        modelsPath: isOllama ? '/api/tags' : '/models',
+        ollamaNative: useNative,
       });
     default:
       const exhaustive: never = config.type;

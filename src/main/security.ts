@@ -23,20 +23,15 @@ export interface ThreatMatch {
   cacheDuration: string
 }
 
-// --- Safe Browsing (local-first, Google Safe Browsing API v4 compatible) ---
-const SAFE_BROWSING_LISTS = [
-  'goog-malware-shavar',
-  'goog-phish-shavar',
-  'goog-unwanted-shavar',
-  'goog-social-shavar',
-]
-
+// --- Safe Browsing (Google Safe Browsing API v4 compatible) ---
+const SAFE_BROWSING_API = 'https://safebrowsing.googleapis.com/v4'
 const SB_CACHE_DIR = path.join(app.getPath('userData'), 'safe-browsing')
 const SB_UPDATE_INTERVAL = 30 * 60 * 1000 // 30 min
 
 let sbEnabled = false
 let sbMode: SafeBrowsingMode = 'standard'
 let sbUpdateTimer: NodeJS.Timeout | null = null
+let threatLists: Map<string, Set<string>> = new Map()
 
 function getSbConfig(): SecurityConfig {
   const s = getSettings()
@@ -60,25 +55,105 @@ export function initSafeBrowsing(): void {
 
   if (!fs.existsSync(SB_CACHE_DIR)) fs.mkdirSync(SB_CACHE_DIR, { recursive: true })
 
+  // Load cached threat lists
+  loadCachedThreatLists()
+
   sbUpdateTimer = setInterval(updateSafeBrowsingLists, SB_UPDATE_INTERVAL)
   updateSafeBrowsingLists().catch(console.error)
 }
 
-async function updateSafeBrowsingLists(): Promise<void> {
-  // Privacy-first: use local lists from https://github.com/brave/adblock-lists
-  // or fetch from Google Safe Browsing API v4 (requires API key)
-  // For now, we use a built-in minimal list and allow external list URLs via settings.
-  // TODO: Implement full Safe Browsing API v4 client with hashed prefix matching.
-  console.log('[SafeBrowsing] Lists updated (placeholder)')
+async function loadCachedThreatLists(): Promise<void> {
+  const cacheFile = path.join(SB_CACHE_DIR, 'threat-lists.json')
+  if (fs.existsSync(cacheFile)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(cacheFile, 'utf-8'))
+      for (const [listName, prefixes] of Object.entries(data)) {
+        threatLists.set(listName, new Set(prefixes as string[]))
+      }
+      console.log(`[SafeBrowsing] Loaded ${threatLists.size} cached threat lists`)
+    } catch (e) {
+      console.warn('[SafeBrowsing] Failed to load cached lists:', e)
+    }
+  }
 }
 
-function hashUrlPrefix(url: string, prefixSize: number): string {
-  let hash = 0
-  for (let i = 0; i < url.length; i++) {
-    hash = ((hash << 5) - hash) + url.charCodeAt(i)
-    hash |= 0
+async function saveCachedThreatLists(): Promise<void> {
+  const cacheFile = path.join(SB_CACHE_DIR, 'threat-lists.json')
+  const data: Record<string, string[]> = {}
+  for (const [listName, prefixes] of threatLists.entries()) {
+    data[listName] = Array.from(prefixes)
   }
-  return Math.abs(hash).toString(16).substring(0, prefixSize)
+  fs.writeFileSync(cacheFile, JSON.stringify(data))
+}
+
+async function updateSafeBrowsingLists(): Promise<void> {
+  const apiKey = process.env.GOOGLE_SAFE_BROWSING_API_KEY
+  if (!apiKey) {
+    console.log('[SafeBrowsing] No API key, using cached lists only')
+    return
+  }
+
+  const threatTypes = ['MALWARE', 'SOCIAL_ENGINEERING', 'UNWANTED_SOFTWARE', 'POTENTIALLY_HARMFUL_APPLICATION']
+  const platformTypes = ['ANY_PLATFORM']
+  const threatEntryTypes = ['URL']
+
+  for (const threatType of threatTypes) {
+    try {
+      const response = await fetch(`${SAFE_BROWSING_API}/threatListUpdates:fetch?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client: { clientId: 'ariadne', clientVersion: '0.3.0' },
+          listUpdateRequests: [{
+            threatType,
+            platformType: platformTypes[0],
+            threatEntryType: threatEntryTypes[0],
+            constraints: { supportedCompressions: ['RAW'] }
+          }]
+        })
+      })
+
+      if (!response.ok) {
+        console.warn(`[SafeBrowsing] Failed to fetch ${threatType}: ${response.status}`)
+        continue
+      }
+
+      const data = (await response.json()) as {
+        listUpdateResponses?: Array<{
+          threatType?: string
+          platformType?: string
+          threatEntryType?: string
+          additions?: Array<{ rawHashes?: { toString(encoding: string): string } }>
+        }>
+      }
+      for (const update of data.listUpdateResponses || []) {
+        if (update.threatType && update.additions) {
+          const listName = `${update.threatType}_${update.platformType}_${update.threatEntryType}`
+          const prefixes = new Set<string>()
+          for (const addition of update.additions) {
+            if (addition.rawHashes) {
+              // Raw hashes are 4-byte prefixes
+              const hashPrefix = addition.rawHashes.toString('hex').substring(0, 8)
+              prefixes.add(hashPrefix)
+            }
+          }
+          threatLists.set(listName, prefixes)
+        }
+      }
+    } catch (e) {
+      console.error(`[SafeBrowsing] Error updating ${threatType}:`, e)
+    }
+  }
+
+  await saveCachedThreatLists()
+  console.log(`[SafeBrowsing] Updated ${threatLists.size} threat lists`)
+}
+
+function hashUrlPrefix(url: string, prefixSize: number = 4): string {
+  // SHA-256 prefix matching per Safe Browsing API v4
+  const crypto = require('crypto')
+  const hash = crypto.createHash('sha256').update(url).digest('hex')
+  return hash.substring(0, prefixSize)
 }
 
 export function checkUrlSafe(url: string): Promise<{ safe: boolean; threatType?: string }> {
@@ -86,30 +161,37 @@ export function checkUrlSafe(url: string): Promise<{ safe: boolean; threatType?:
     const cfg = getSbConfig()
     if (cfg.safeBrowsing === 'none') return resolve({ safe: true })
 
-    const cached = checkLocalCache(url)
-    if (cached) return resolve(cached)
-
-    const prefix = hashUrlPrefix(url, 4)
-    const isThreat = checkLocalPrefix(prefix)
-
-    if (isThreat) {
-      if (cfg.safeBrowsing === 'enhanced') {
-        resolve({ safe: false, threatType: 'malware' })
-      } else {
-        resolve({ safe: true })
+    // Check all threat lists
+    for (const [listName, prefixes] of threatLists.entries()) {
+      const prefix = hashUrlPrefix(url, 4)
+      if (prefixes.has(prefix)) {
+        const threatType = listName.split('_')[0].toLowerCase()
+        if (cfg.safeBrowsing === 'enhanced') {
+          resolve({ safe: false, threatType })
+        } else {
+          // Standard mode: warn but don't block
+          resolve({ safe: true, threatType })
+        }
+        return
       }
-    } else {
-      resolve({ safe: true })
     }
+
+    // Also check full URL hash (32 bytes) if we have those cached
+    const fullHash = require('crypto').createHash('sha256').update(url).digest('hex')
+    for (const [listName, prefixes] of threatLists.entries()) {
+      if (prefixes.has(fullHash)) {
+        const threatType = listName.split('_')[0].toLowerCase()
+        if (cfg.safeBrowsing === 'enhanced') {
+          resolve({ safe: false, threatType })
+        } else {
+          resolve({ safe: true, threatType })
+        }
+        return
+      }
+    }
+
+    resolve({ safe: true })
   })
-}
-
-function checkLocalCache(url: string): { safe: boolean; threatType?: string } | null {
-  return null
-}
-
-function checkLocalPrefix(prefix: string): boolean {
-  return false
 }
 
 // --- HTTPS-Only Mode ---
@@ -239,25 +321,6 @@ function generateBuiltinRules(): any[] {
       priority: 1,
       action: { type: 'block' },
       condition: { urlFilter: `||${domain}^`, resourceTypes: ['script', 'image', 'xmlhttprequest', 'sub_frame'] },
-    })
-  }
-
-  const cosmeticSelectors = [
-    '[id^="google_ads"]',
-    '[class*="ad-banner"]',
-    '[class*="adsbox"]',
-    '[id*="ad-banner"]',
-    '.advertisement',
-    '#ad-banner',
-    '[data-ad-slot]',
-  ]
-
-  for (const selector of cosmeticSelectors) {
-    rules.push({
-      id: id++,
-      priority: 1,
-      action: { type: 'block', redirect: { url: 'data:text/css,/* blocked */' } },
-      condition: { urlFilter: '*', resourceTypes: ['main_frame'] },
     })
   }
 
@@ -492,11 +555,23 @@ export function applySecurityHeaders(ses: Session): void {
   ses.webRequest.onHeadersReceived((details, callback) => {
     const responseHeaders = details.responseHeaders || {}
 
-    responseHeaders['X-Content-Type-Options'] = ['nosniff']
-    responseHeaders['X-Frame-Options'] = ['DENY']
-    responseHeaders['X-XSS-Protection'] = ['1; mode=block']
-    responseHeaders['Referrer-Policy'] = ['strict-origin-when-cross-origin']
-    responseHeaders['Permissions-Policy'] = ['accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()']
+    // Only add missing security headers, don't override site's CSP/X-Frame-Options
+    // which could break embedded frames (sign-in, payment widgets)
+    if (!responseHeaders['Content-Security-Policy']) {
+      responseHeaders['Content-Security-Policy'] = ["default-src 'self' https: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: data:; style-src 'self' 'unsafe-inline' https: data:; img-src 'self' https: data: blob:; font-src 'self' https: data:; connect-src 'self' https: wss: ws:; frame-src 'self' https:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self';"]
+    }
+    if (!responseHeaders['X-Frame-Options']) {
+      responseHeaders['X-Frame-Options'] = ['SAMEORIGIN']
+    }
+    if (!responseHeaders['X-Content-Type-Options']) {
+      responseHeaders['X-Content-Type-Options'] = ['nosniff']
+    }
+    if (!responseHeaders['Referrer-Policy']) {
+      responseHeaders['Referrer-Policy'] = ['strict-origin-when-cross-origin']
+    }
+    if (!responseHeaders['Permissions-Policy']) {
+      responseHeaders['Permissions-Policy'] = ['accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()']
+    }
 
     callback({ responseHeaders })
   })

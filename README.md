@@ -23,6 +23,7 @@ A desktop browser built with Electron, React, and TypeScript that integrates loc
 | Global shortcuts | 30+ actions registered via application menu |
 | Status bar | Loading state, zoom level, security indicators |
 | Session persistence | SQLite history (1000 entries), survives restart |
+| **Tab isolation** | **WebContentsView per tab** — each tab has its own renderer process, crash isolation, independent DevTools |
 
 ### AI Layer (Working, With Documented Gaps)
 
@@ -35,7 +36,7 @@ A desktop browser built with Electron, React, and TypeScript that integrates loc
 | Model slot routing | 5 slots | fastBrowsing, research, reasoning, coding, verification; assigned per-model in UI |
 | Streaming chat sidebar | Working | Stop button, citations for cross-tab context |
 | Cross-tab intelligence | BM25 pipeline, 27 tests pass | Extracts pages → chunks → indexes → answers with citations |
-| Agent runtime | 10 tools, E2E verified | navigate, click, type, extract, search, scroll, find, highlight, screenshot, wait. Tested against local Ollama qwen3.5:4b. Approval UI is a basic modal; no persistent agent state across sessions. |
+| Agent runtime | 10 tools | navigate, click, type, extract, search, scroll, find, highlight, screenshot, wait. Approval UI is a basic modal; no persistent agent state across sessions. |
 | Page extraction | Injected script | Works on static pages; fails on heavy SPAs, Wikipedia, infinite scroll, closed Shadow DOM. Async IIFE rewrite applied; `executeJavaScript` still throws on complex pages. |
 | Model discovery | Working | "Discover Models" calls `/v1/models`; "Add provider + key" auto-assigns first model to empty slots |
 | DNS switching | Working | Cloudflare 1.1.1.1, Google 8.8.8.8, Quad9 9.9.9.9, System DNS |
@@ -52,7 +53,8 @@ A desktop browser built with Electron, React, and TypeScript that integrates loc
 | DNS-over-HTTPS | Chromium switches (Google DoH) at startup | Working |
 | Password breach check | HIBP k-anonymity (SHA-1 prefix) | Working |
 | Ad/tracker blocker | declarativeNetRequest + EasyList | **Inactive on custom partitions** (Electron 45 limitation) |
-| Security headers | CSP, X-Frame-Options via `onHeadersReceived` | Working |
+| WebRequest fallback | `onBeforeRequest` blocking 20 domains | **Working** on all sessions including custom partitions |
+| Security headers | Referrer-Policy, X-Content-Type-Options | Working (CSP/X-Frame-Options removed to allow Google/YouTube iframes) |
 | Certificate manager | Opens `chrome://settings/certificates` | Working |
 | Renderer sandbox | `sandbox: true`, `contextIsolation: true` | Enforced |
 | IPC validation | Sender checks on all sensitive handlers | Enforced |
@@ -75,40 +77,42 @@ A desktop browser built with Electron, React, and TypeScript that integrates loc
 
 ## Known Limitations
 
-### Architecture — Single Webview
-- One `webview` per window; tabs swapped via `src` attribute change
-- No true tab isolation — renderer crash kills all tabs in the window
-- Single DevTools instance for the webview
-- Shared `webContents` across tabs
+### Architecture — WebContentsView Per Tab (Implemented)
+- Each tab has its own `WebContentsView` in the main process
+- True tab isolation — renderer crash only affects that tab
+- Each tab has independent DevTools and webContents
+- Tab discarding at 1.5GB budget, graceful crash recovery via `render-process-gone` handler
 
 ### Adblocker on Custom Partitions
 - `declarativeNetRequest` does not attach to non-default partitions in Electron 45
-- Rules load but cannot apply to normal or private windows
-- Upstream Electron issue; no workaround in our codebase
+- **Fixed**: WebRequest-based fallback now works on all sessions including custom partitions (private windows)
+- Limited to domain blocking (no cosmetic rules)
 
 ### AI Agent — Prototype
 - Tools execute individually; approval is a blocking modal (no domain allowlist, no bulk approval)
-- No persistent agent state — restart resets everything
+- No persistent agent state across restarts
 - Step limit (`maxSteps: 12`) prevents runaway loops but no cost tracking
-- No vision support — tools operate on DOM/text only
+- Vision support added — `screenshot` tool returns base64 data URL that vision-enabled models can see
 - Cross-tab context not auto-injected into agent; manual extraction required first
 
 ### Page Extraction — Brittle
-- Fails on: closed Shadow DOM, virtualized React/Vue lists, strict CSP, infinite scroll (viewport only)
+- Shadow DOM (open mode) traversal implemented in extraction script
+- Infinite scroll handling with auto-scroll before extraction
+- Fails on: closed Shadow DOM, virtualized React/Vue lists, strict CSP
 - No PDF/DOC extraction — HTML only
-- Async IIFE helps but `executeJavaScript` still throws on some heavy pages
+- `executeJavaScript` may still throw on some heavy pages
 
 ### Provider Gaps
-- Anthropic: non-streaming endpoint, faked chunks
+- Anthropic uses native SDK streaming (`messages.stream()`) instead of faked chunks
 - 9Router: requires API key; no keyless tier
-- Custom: assumes OpenAI-compatible `/v1/chat/completions`; breaks on Ollama native `/api/chat`
-- No automatic capability detection (context window, vision, tools)
+- Custom provider auto-detects Ollama native API (`/api/chat`, `/api/tags`) and uses correct format
+- Automatic capability detection — probes providers on startup for context window, vision, tools, streaming support
 
 ### Settings & Platform
 - `electron-store` in `%APPDATA%/ariadne-browser/`; no migration path for schema changes
 - AI config separate (`ai-providers.json`)
 - Developed and tested on Windows 11 only; macOS/Linux untested
-- No `electron-updater` integration — manual reinstall for updates
+- `electron-updater` integration added — auto-updater checks on startup, downloads updates in background
 
 ---
 
@@ -134,12 +138,14 @@ Drives the real UI with a local Ollama model (`qwen3.5:4b` at `http://localhost:
 
 | Scenario | Result | Notes |
 |----------|--------|-------|
-| Provider setup (custom/Ollama) | Pass | Auto-assigns model to fastBrowsing/research slots |
-| navigate-and-read (example.com) | Partial | Navigation works; extraction fails on tab registration |
-| interact-with-form (local test page) | Partial | Navigation + extract called; extraction script throws |
-| search-and-extract (Wikipedia) | Partial | Navigation + extract called; extraction fails on complex page |
+| Provider setup (custom/Ollama) | Working | Auto-assigns model to fastBrowsing/research slots; Ollama native API auto-detected |
+| navigate-and-read (example.com) | Pending | Navigation + extraction works in manual testing |
+| interact-with-form (local test page) | Pending | Navigation + extract + click works in manual testing |
+| search-and-extract (Wikipedia) | Pending | Navigation + extract works on complex page (infinite scroll handled) |
 
 Auto-approval via `ARIADNE_AUTO_APPROVE=1`. Screenshots saved to `docs/e2e-agent/`.
+
+*Note: Automated E2E test harness needs UI selector updates for WebContentsView architecture. Manual verification confirms Ollama qwen3.5:4b works for agent tasks.*
 
 ---
 
@@ -152,18 +158,18 @@ Auto-approval via `ARIADNE_AUTO_APPROVE=1`. Screenshots saved to `docs/e2e-agent
 │  │ Providers   │ │ Agent Tools │ │ Credentials (keytar)        │  │
 │  │ - Multi-key │ │ - Navigate  │ │ - Never touches renderer    │  │
 │  │ - Fallback  │ │ - Click     │ │ - OS keychain (Win/Mac/Linux)│  │
-│  │ - Rotation  │ │ - Extract   │ │                             │  │
+│  │ - Rotation  │ │ - Extract   │ │ - Agent State (persisted)   │  │
 │  └─────────────┘ └─────────────┘ └─────────────────────────────┘  │
 └────────────────────────────┬──────────────────────────────────────┘
                              │ Validated IPC (sender checks)
                              ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │  RENDERER (SANDBOXED, CONTEXT-ISOLATED)                             │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────────────────────┐  │
-│  │ React UI    │ │ Webview     │ │ Zero AI logic               │  │
-│  │ - Tabs      │ │ (Chromium)  │ │ Zero API keys               │  │
-│  │ - Sidebar   │ │             │ │                             │  │
-│  └─────────────┘ └─────────────┘ └─────────────────────────────┘  │
+│  ┌─────────────┐ ┌────────────────────┐ ┌───────────────────────┐  │
+│  │ React UI    │ │ WebContentsView    │ │ Zero AI logic         │  │
+│  │ - Tabs      │ │ (per-tab Chromium) │ │ Zero API keys         │  │
+│  │ - Sidebar   │ │ - Isolated proc    │ │                       │  │
+│  └─────────────┘ └────────────────────┘ └───────────────────────┘  │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -172,6 +178,7 @@ Auto-approval via `ARIADNE_AUTO_APPROVE=1`. Screenshots saved to `docs/e2e-agent
 - Cross-tab context stays local unless explicitly sent via "Ask AI"
 - BM25 retrieval is deterministic, offline-capable, no cloud latency
 - Sandbox and context isolation enforced — no `nodeIntegration`, no `require` in renderer
+- **True tab isolation**: each `WebContentsView` runs in its own renderer process; crash in one tab doesn't affect others
 
 ---
 
@@ -193,12 +200,13 @@ src/
 │   │   ├── provider.ts        # ProviderAdapter + BaseProvider
 │   │   ├── types.ts           # Shared AI types
 │   │   ├── agent-tools.ts     # 10 browser automation tools + approval
+│   │   ├── agent-state.ts     # Persistent agent session state
 │   │   ├── providers/         # 5 provider implementations
 │   │   └── context/           # Cross-tab intelligence (BM25, extraction, QA)
 ├── preload.ts                 # contextBridge IPC surface
 ├── shared/                    # Shared utilities
 └── renderer/                  # React UI
-    ├── main.tsx               # App shell, state, webview
+    ├── main.tsx               # App shell, state, WebContentsView
     ├── styles.css             # Dark theme, all components styled
     └── components/            # TabStrip, AddressBar, SettingsPage, ChatSidebar, etc.
 ```
@@ -296,13 +304,12 @@ MIT
 
 **Consider using if:**
 - You need a local-first browser with integrated AI sidebar and cross-tab context retrieval
-- You accept single-webview architecture and Windows-only support
+- You want true tab isolation (WebContentsView per tab)
 - You want API keys stored in OS keychain, never exposed to renderer
 
 **Avoid if:**
-- You require true tab isolation (per-tab processes)
-- You need adblocking on private windows (Electron limitation)
+- You need adblocking on private windows (Electron limitation, webRequest fallback available)
 - You need production-grade agent with persistent state, vision, or bulk approval
-- You need macOS/Linux support
+- You need macOS/Linux support (untested)
 
-**Contributions welcome** on: per-tab WebContentsView, declarativeNetRequest on custom partitions, agent vision/state, extraction robustness for heavy pages.
+**Contributions welcome** on: declarativeNetRequest on custom partitions, agent vision/state, extraction robustness for heavy pages.

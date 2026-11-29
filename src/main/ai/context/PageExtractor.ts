@@ -294,7 +294,8 @@ export class PageExtractor {
   ): Promise<ExtractedPage | null> {
     if (contents.isDestroyed()) return null;
     const script = this.getExtractionScript();
-    const raw = await contents.executeJavaScript(script, true);
+    // The extraction script now returns a Promise, so we need to handle it
+    const raw = await contents.executeJavaScript(`(${script})()`, true);
     const parsed = this.parseRaw(raw);
     if (!parsed) return null;
 

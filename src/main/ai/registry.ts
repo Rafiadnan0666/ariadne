@@ -633,7 +633,7 @@ export class ProviderRegistry {
     // Add system prompt for agent
     const agentSystemPrompt: ChatMessage = {
       role: 'system',
-      content: `You are an AI browser agent. You can use tools to interact with web pages.
+      content: `You are an AI browser agent with VISION capability. You can use tools to interact with web pages.
 Available tools: ${AGENT_TOOLS.map(t => t.function.name).join(', ')}
 Tool usage guide:
 - navigate / search: Go to a URL or search the web. REQUIRES APPROVAL.
@@ -642,12 +642,13 @@ Tool usage guide:
 - scroll: Scroll the page. SAFE.
 - find: Find text on page. SAFE.
 - highlight: Highlight elements. SAFE.
-- screenshot: Capture page image. SAFE.
+- screenshot: Capture page image. Returns a BASE64 DATA URL that YOU CAN SEE (vision). Use to visually understand pages. SAFE.
 - wait: Wait for element/navigation. SAFE.
 
 WORKFLOW: After navigate/search, ALWAYS call extract to read the page. Do not guess content.
 When task asks for specific text on a page: navigate → extract → answer.
 When task asks to interact: navigate → extract (to find selectors) → click/type → extract → answer.
+When visual understanding needed: screenshot → the model SEES the image directly.
 Be concise. If a tool requires approval, wait for user confirmation before proceeding.`
     };
     
@@ -859,6 +860,34 @@ Be concise. If a tool requires approval, wait for user confirmation before proce
 
   getProviderTypes(): ProviderType[] {
     return PROVIDER_TYPES;
+  }
+
+  /** Probe all enabled providers for their actual model capabilities. */
+  async detectModelCapabilities(): Promise<void> {
+    for (const [providerId, provider] of this.providers) {
+      const config = this.configs.get(providerId);
+      if (!config || !config.enabled) continue;
+
+      try {
+        const models = await provider.listModels();
+        // Update config with detected capabilities
+        for (const model of models) {
+          const existing = config.models.find(m => m.id === model.id);
+          if (existing) {
+            existing.capabilities = {
+              ...existing.capabilities,
+              ...model.capabilities,
+            };
+          } else {
+            config.models.push({ ...model, provider: providerId });
+          }
+        }
+        console.log(`[Registry] Detected capabilities for ${providerId}: ${models.length} models`);
+      } catch (error) {
+        console.warn(`[Registry] Capability detection failed for ${providerId}:`, error);
+      }
+    }
+    await this.saveConfigs();
   }
 
   async shutdown(): Promise<void> {
