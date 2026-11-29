@@ -38,6 +38,9 @@ A desktop browser built with Electron, React, and TypeScript that integrates loc
 | Agent runtime | 10 tools, E2E verified | navigate, click, type, extract, search, scroll, find, highlight, screenshot, wait. Tested against local Ollama qwen3.5:4b. Approval UI is a basic modal; no persistent agent state across sessions. |
 | Page extraction | Injected script | Works on static pages; fails on heavy SPAs, Wikipedia, infinite scroll, closed Shadow DOM. Async IIFE rewrite applied; `executeJavaScript` still throws on complex pages. |
 | Model discovery | Working | "Discover Models" calls `/v1/models`; "Add provider + key" auto-assigns first model to empty slots |
+| DNS switching | Working | Cloudflare 1.1.1.1, Google 8.8.8.8, Quad9 9.9.9.9, System DNS |
+| Document viewing | Working | PDF (webview), DOCX (text extraction), XLSX (table rendering), text files |
+| Ariadne Search | Working | Privacy-focused aggregator combining DuckDuckGo + Brave results |
 
 ### Security Features
 
@@ -59,6 +62,9 @@ A desktop browser built with Electron, React, and TypeScript that integrates loc
 - Tab discarding at 1.5 GB budget (configurable), lazy restore on activation
 - Memory stats in status bar (RSS/heap), updated every 10 seconds
 - Bounded context cache, extraction timeouts, lazy module loading
+- DNS-over-HTTPS with provider selection (Google, Cloudflare 1.1.1.1, Quad9)
+- Document viewing (PDF via webview, DOCX/XLSX text extraction)
+- Ariadne Search Engine (privacy-focused aggregator)
 
 ### Packaging
 
