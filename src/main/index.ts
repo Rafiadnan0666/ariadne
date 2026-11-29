@@ -1,4 +1,4 @@
-import './profile'
+import { autoUpdater } from 'electron-updater'
 import {
   app,
   BrowserWindow,
@@ -1407,7 +1407,18 @@ if (!hasLock) {
     registerIpc()
     initSafeBrowsing()
     createBrowserWindow()
-    restartMemoryMonitor()
+    // Auto-updater (checks for updates on startup)
+    if (app.isPackaged) {
+      autoUpdater.checkForUpdatesAndNotify().catch((err) => {
+        console.error('[AutoUpdater] Check failed:', err)
+      })
+      autoUpdater.on('update-available', () => {
+        console.log('[AutoUpdater] Update available, downloading...')
+      })
+      autoUpdater.on('update-downloaded', () => {
+        console.log('[AutoUpdater] Update downloaded, will install on quit')
+      })
+    }
 
     const captureDir = process.env.ARIADNE_CAPTURE_DIR
     const demoDir = process.env.ARIADNE_DEMO_DIR

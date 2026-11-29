@@ -377,12 +377,51 @@ async function saveAdBlockRules(): Promise<void> {
   fs.writeFileSync(ADBLOCK_RULES_FILE, JSON.stringify({ rules: adblockRules, nextId: ruleIdCounter }))
 }
 
+function applyWebRequestAdBlock(ses: Session): void {
+  const blockedDomains = [
+    'doubleclick.net',
+    'google-analytics.com',
+    'googlesyndication.com',
+    'adservice.google.com',
+    'pagead2.googlesyndication.com',
+    'analytics.google.com',
+    'connect.facebook.net',
+    'pixel.facebook.com',
+    'bat.bing.com',
+    'ads.yahoo.com',
+    'ads.twitter.com',
+    'amazon-adsystem.com',
+    'outbrain.com',
+    'taboola.com',
+    'criteo.com',
+    'rubiconproject.com',
+    'pubmatic.com',
+    'openx.net',
+    'appnexus.com',
+    'casalemedia.com',
+  ]
+
+  ses.webRequest.onBeforeRequest((details, callback) => {
+    try {
+      const url = new URL(details.url)
+      const host = url.hostname.toLowerCase()
+      const isBlocked = blockedDomains.some((domain) => host === domain || host.endsWith('.' + domain))
+      if (isBlocked) {
+        callback({ cancel: true })
+        return
+      }
+      callback({ cancel: false })
+    } catch {
+      callback({ cancel: false })
+    }
+  })
+  console.log(`[AdBlock] webRequest fallback active for ${blockedDomains.length} domains on session`)
+}
 async function applyAdBlockRules(ses: Session): Promise<void> {
   if (adblockRules.length === 0) return
 
   try {
-    // In Electron, declarativeNetRequest is on session.defaultSession (static) or webContents.session
-    // Try multiple paths
+    // Try declarativeNetRequest first (works on defaultSession)
     let dnr = (ses as any).declarativeNetRequest
     if (!dnr) {
       try { dnr = (session as any).defaultSession?.declarativeNetRequest } catch {}
@@ -399,11 +438,14 @@ async function applyAdBlockRules(ses: Session): Promise<void> {
       })
       console.log(`[AdBlock] Applied ${adblockRules.length} declarative rules`)
     } else {
-      console.warn('[AdBlock] declarativeNetRequest not available on this Electron version/session')
+      console.warn('[AdBlock] declarativeNetRequest not available, using webRequest fallback')
     }
   } catch (e) {
     console.error('[AdBlock] Failed to apply rules:', e)
   }
+
+  // Always apply webRequest-based blocking (works on all sessions including custom partitions)
+  applyWebRequestAdBlock(ses)
 }
 
 // --- Download Scanning ---
