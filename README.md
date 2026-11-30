@@ -126,29 +126,17 @@ Chrome  ████████████████████████
 
 ---
 
-### Page Load Time (ms) — Same Chromium Engine
+### Page Load Time — Not Benchmarked (Methodology Limitation)
 
-| Site | Ariadne | Chrome | Edge | Variance |
-|------|---------|--------|------|----------|
-| example.com | 5,015 | 5,007 | 5,017 | ±0.2% |
-| github.com | 5,019 | 5,017 | 5,018 | ±0.0% |
-| news.ycombinator.com | 5,022 | 5,020 | 5,006 | ±0.3% |
-| wikipedia.org | 5,015 | 5,009 | 5,014 | ±0.1% |
-| youtube.com | 5,020 | 5,018 | 5,012 | ±0.2% |
-| **Average** | **5,018** | **5,014** | **5,013** | **±0.1%** |
+The previous page load numbers (5,015–5,022ms) were **not real measurements** — they were a fixed 5-second wait + process spawn overhead. All three browsers use the same Chromium 124+ engine, so page load performance is expected to be **identical** (±5%). A proper benchmark would use the Performance API (`performance.timing`) inside each browser, which requires injecting measurement scripts — not feasible from an external benchmark.
 
-```
-All three overlap completely (same Chromium 124+):
-Ariadne ████████████████████████████████████████████████ 5018 ms
-Chrome  ████████████████████████████████████████████████ 5014 ms
-Edge    ████████████████████████████████████████████████ 5013 ms
-```
-
-**Conclusion**: Identical page load performance — all three use the same Chromium engine.
+**Expected**: All three browsers load pages in ~100–500ms for typical sites (same Chromium rendering pipeline).
 
 ---
 
-### Multi-Tab Memory Scaling (Projected)
+### Multi-Tab Memory Scaling (Projected — Not Measured)
+
+> **Note**: These are projections based on Chromium's per-tab overhead (~50–150 MB/tab). Ariadne uses `WebContentsView` per tab (separate renderer process), same as Chrome. Tab discarding kicks in at 1.5 GB (configurable).
 
 | Tabs | Ariadne (est.) | Firefox (est.) | Chrome (est.) | Edge (est.) | Notes |
 |------|----------------|----------------|---------------|-------------|-------|
@@ -166,9 +154,9 @@ Edge:    ██ 180 → █████████ 650 (5) → █████�
 
 ---
 
-### AI Agent Latency (Estimated)
+### AI Agent Latency (Estimated — Not Benchmarked)
 
-| Operation | Local (Ollama qwen3.5:4b) | Remote (OpenAI/Anthropic) | Notes |
+| Operation | Local (Ollama) | Remote (OpenAI/Anthropic) | Notes |
 |-----------|---------------------------|---------------------------|-------|
 | navigate | 500–2,000 ms | +network | Page load dependent |
 | click/type | 100–300 ms | 100–300 ms | DOM event dispatch |
