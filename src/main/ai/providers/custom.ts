@@ -81,7 +81,7 @@ export class CustomProvider extends BaseProvider {
     }
 
     if (this.customConfig.ollamaNative) {
-      // Ollama native API format
+      // Ollama native API format (supports tools since 0.3+)
       const body: Record<string, unknown> = {
         model: request.model,
         messages: this.convertToOllamaMessages(request.messages),
@@ -91,7 +91,11 @@ export class CustomProvider extends BaseProvider {
           num_predict: request.maxTokens,
         },
       };
-      // Ollama doesn't use tools in the same way; skip for now
+      // Pass tools through (Ollama supports OpenAI-style tool definitions)
+      if (request.tools && request.tools.length > 0) {
+        body.tools = request.tools;
+      }
+      if (request.toolChoice) body.tool_choice = request.toolChoice;
       return body;
     }
 
@@ -202,15 +206,20 @@ export class CustomProvider extends BaseProvider {
 
     if (this.customConfig.ollamaNative) {
       // Ollama native streaming: each chunk is a full response object
-      // { model, created_at, message: { role, content }, done, ... }
-      if (c.message && typeof c.message.content === 'string') {
+      // { model, created_at, message: { role, content, tool_calls }, done, ... }
+      if (c.message) {
+        const msg = c.message;
+        const delta: any = {};
+        if (typeof msg.content === 'string' && msg.content) delta.content = msg.content;
+        if (msg.tool_calls && msg.tool_calls.length > 0) delta.tool_calls = msg.tool_calls;
+        if (Object.keys(delta).length === 0 && !c.done) return null;
         return {
           id: c.id || '',
           model: c.model || '',
           choices: [
             {
               index: 0,
-              delta: { content: c.message.content },
+              delta,
               finishReason: c.done ? 'stop' : null,
             },
           ],

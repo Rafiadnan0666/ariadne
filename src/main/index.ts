@@ -143,6 +143,29 @@ const settingsStore = new Store({ name: 'settings' }) as unknown as {
   get(key: string): unknown
   set(key: string, value: unknown): void
 }
+
+// Enable DNS-over-HTTPS via command line switches (must be set BEFORE app is ready)
+try {
+  const stored = settingsStore.get('settings') as { dnsOverHttps?: boolean; dnsProvider?: string } | undefined
+  const dnsOverHttps = stored?.dnsOverHttps ?? true
+  const dnsProvider = stored?.dnsProvider ?? 'google'
+  if (dnsOverHttps) {
+    const dohServers: Record<string, string> = {
+      google: 'https://dns.google/dns-query',
+      cloudflare: 'https://cloudflare-dns.com/dns-query',
+      quad9: 'https://dns.quad9.net/dns-query',
+    }
+    const server = dohServers[dnsProvider] || dohServers.google
+    app.commandLine.appendSwitch('enable-features', 'DnsOverHttps<DoHTrial')
+    app.commandLine.appendSwitch('force-fieldtrials', 'DoHTrial/Enabled')
+    app.commandLine.appendSwitch('force-fieldtrial-params', `DoHTrial.Enabled:server/${server}`)
+    console.log(`[DNS] DoH enabled: ${dnsProvider} (${server})`)
+  } else {
+    console.log('[DNS] DoH disabled, using system DNS')
+  }
+} catch (e) {
+  console.warn('[DNS] Could not read settings, using system DNS:', e)
+}
 const bookmarksStore = new Store({ name: 'bookmarks' }) as unknown as {
   get(key: string): unknown
   set(key: string, value: unknown): void
@@ -769,10 +792,25 @@ function attachTabEvents(tabId: string, contents: Electron.WebContents): void {
     })
   })
 
-  contents.on('render-process-gone', () => {
+  contents.on('render-process-gone', (_event, details) => {
+    console.warn(`[crash] Tab ${tabId} renderer gone:`, details?.reason)
     updateTab(tabId, { crashed: true, loading: false })
     const tab = getTabById(tabId)
     if (tab) sendTab(tab)
+    // Auto-recover: reload the tab after a short delay
+    setTimeout(() => {
+      const t = getTabById(tabId)
+      if (t && t.crashed) {
+        const view = getTabView(tabId)
+        if (view && !view.webContents.isDestroyed()) {
+          console.log(`[crash] Auto-recovering tab ${tabId}`)
+          view.webContents.reload()
+          updateTab(tabId, { crashed: false, loading: true })
+          const updated = getTabById(tabId)
+          if (updated) sendTab(updated)
+        }
+      }
+    }, 2000)
   })
 
   contents.on('audio-state-changed', () => {
@@ -983,6 +1021,34 @@ function registerIpc(): void {
   // Settings --------------------------------------------------------------
   handle('settings:get', async () => ({ ...getSettings(), searchEngines: SEARCH_ENGINES }))
   handle('settings:set', async (_event, patch: Partial<AppSettings>) => saveSettings(patch))
+
+  // Chrome extensions ---------------------------------------------------------
+  handle('extension:load', async (_event, path: string) => {
+    try {
+      const ext = await session.defaultSession.loadExtension(path)
+      console.log(`[Extensions] Loaded: ${ext.name} (${ext.id})`)
+      return { success: true, id: ext.id, name: ext.name }
+    } catch (e) {
+      console.error('[Extensions] Failed to load:', e)
+      return { success: false, error: String(e) }
+    }
+  })
+  handle('extension:unload', async (_event, id: string) => {
+    try {
+      await session.defaultSession.removeExtension(id)
+      return { success: true }
+    } catch (e) {
+      return { success: false, error: String(e) }
+    }
+  })
+  handle('extension:list', async () => {
+    try {
+      const exts = session.defaultSession.getAllExtensions()
+      return Object.values(exts).map((e: any) => ({ id: e.id, name: e.name, version: e.version, enabled: e.enabled }))
+    } catch {
+      return []
+    }
+  })
 
   handle('privacy:clear-data', async (event, options?: { history?: boolean; cookies?: boolean; cache?: boolean; permissions?: boolean }) => {
     const state = ownerWindow(event)
@@ -1741,20 +1807,6 @@ if (!hasLock) {
   })
 
   app.whenReady().then(async () => {
-    // Enable DNS-over-HTTPS via command line switches (must be set early)
-    if (getSettings().dnsOverHttps) {
-      const provider = getSettings().dnsProvider || 'google'
-      const dohServers: Record<string, string> = {
-        google: 'https://dns.google/dns-query',
-        cloudflare: 'https://cloudflare-dns.com/dns-query',
-        quad9: 'https://dns.quad9.net/dns-query',
-      }
-      const server = dohServers[provider] || dohServers.google
-      app.commandLine.appendSwitch('enable-features', 'DnsOverHttps<DoHTrial')
-      app.commandLine.appendSwitch('force-fieldtrials', 'DoHTrial/Enabled')
-      app.commandLine.appendSwitch('force-fieldtrial-params', `DoHTrial.Enabled:server/${server}`)
-    }
-
     initPermissions()
     await initTabs()
     await aiSystem.getRegistry().initialize()

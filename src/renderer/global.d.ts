@@ -75,6 +75,11 @@ declare global {
         get: () => Promise<AppSettingsDTO & { searchEngines: SearchEngineDTO[] }>
         set: (patch: Partial<AppSettingsDTO>) => Promise<AppSettingsDTO>
       }
+      extensions: {
+        load: (path: string) => Promise<{ success: boolean; id?: string; name?: string; error?: string }>
+        unload: (id: string) => Promise<{ success: boolean; error?: string }>
+        list: () => Promise<Array<{ id: string; name: string; version: string; enabled: boolean }>>
+      }
       history: {
         get: () => Promise<HistoryEntryDTO[]>
         add: (url: string, title: string) => Promise<void>

@@ -41,12 +41,11 @@ export function createProvider(config: ProviderConfig, customConfig?: CustomAdap
       const baseUrl = config.baseUrl || '';
       const isOllama = isOllamaUrl(baseUrl);
       const isOllamaOpenAI = isOllama && isOllamaOpenAICompatible(baseUrl);
-      // Prefer native API for Ollama on localhost - the OpenAI-compatible
-      // API may not be available in all Ollama versions
+      // Use native API only when user didn't specify /v1
       const useNative = isOllama && !isOllamaOpenAI;
       return new CustomProvider(config, customConfig ?? {
         chatCompletionsPath: useNative ? '/api/chat' : '/chat/completions',
-        modelsPath: isOllama ? '/api/tags' : '/models',
+        modelsPath: useNative ? '/api/tags' : '/models',
         ollamaNative: useNative,
       });
     default:

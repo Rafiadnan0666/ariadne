@@ -88,6 +88,12 @@ const settings = {
   set: (patch: Record<string, unknown>) => invoke<any>('settings:set', patch),
 }
 
+const extensions = {
+  load: (path: string) => invoke<{ success: boolean; id?: string; name?: string; error?: string }>('extension:load', path),
+  unload: (id: string) => invoke<{ success: boolean; error?: string }>('extension:unload', id),
+  list: () => invoke<Array<{ id: string; name: string; version: string; enabled: boolean }>>('extension:list'),
+}
+
 const history = {
   get: () => invoke<any[]>('history:get'),
   add: (url: string, title: string) => invoke<void>('history:add', url, title),
@@ -239,6 +245,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   tab,
   downloads,
   settings,
+  extensions,
   history,
   bookmarks,
   permissions,

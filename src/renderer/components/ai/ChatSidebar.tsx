@@ -666,6 +666,29 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
     }
     try {
       const apiKey = providerForm.apiKey.trim()
+      // Auto-discover models if we have a base URL but no model ID
+      if (!modelId && providerForm.baseUrl.trim()) {
+        try {
+          const models = await window.electronAPI.ai.discoverModels(
+            providerForm.type,
+            providerForm.baseUrl.trim(),
+            apiKey || undefined
+          )
+          if (models.length > 0) {
+            config.models = models.map((m: any) => ({
+              id: m.id,
+              name: m.name,
+              provider: id,
+              capabilities: m.capabilities || { contextWindow: 4096, supportsVision: false, supportsTools: true, supportsStreaming: true },
+            }))
+            config.defaultModel = models[0].id
+            setProviderForm((current) => ({ ...current, modelId: models[0].id, modelName: models[0].name }))
+          }
+        } catch (e) {
+          // Discovery failed, continue with manual model ID
+          console.warn('Auto-discovery failed:', e)
+        }
+      }
       await window.electronAPI.ai.addProvider(config, apiKey ? [apiKey] : undefined)
       await refreshAi()
       setProviderForm(EMPTY_PROVIDER_FORM)
