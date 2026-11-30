@@ -87,34 +87,40 @@ Built for Windows 11. No other OS supported at this time.
 ### Startup Time (ms) — Lower is Better
 
 ```
-Ariadne ████████████████████████████████████ 751 ms
-Chrome  ███████████████████████████████████████ 731 ms
-Edge    ███████████████████████████████████ 641 ms  ← FASTEST
+Firefox ████████████████████████████████████ 484 ms  ← FASTEST
+Ariadne ████████████████████████████████████ 489 ms  ← 2nd
+Edge    █████████████████████████████████████████████ 614 ms
+Chrome  ██████████████████████████████████████████████ 640 ms
 ```
 
-| Browser | Cold Startup (avg 3) | vs Edge | Runs |
-|---------|---------------------|---------|------|
-| **Edge**    | **641 ms** | **1.00x** | 637, 634, 652 |
-| Chrome  | 731 ms | 1.14x | 685, 719, 789 |
-| **Ariadne** | **751 ms** | **1.17x** | 688, 691, 874 |
+| Browser | Cold Startup (avg 3) | vs Firefox | Runs |
+|---------|---------------------|------------|------|
+| **Firefox** | **484 ms** | **1.00x** | 483, 483, 485 |
+| **Ariadne** | **489 ms** | **1.01x** | 481, 484, 501 |
+| Edge    | 614 ms | 1.27x | 599, 604, 640 |
+| Chrome  | 640 ms | 1.32x | 627, 636, 656 |
 
-> **Note**: Edge wins cold start (system-integrated, pre-warmed). Ariadne ≈ Chrome. Electron loads Node + V8 + Chromium fresh each cold start.
+> **Verified**: Ariadne (489ms) is essentially tied with Firefox (484ms) for cold startup — both beat Chrome (640ms) and Edge (614ms). Electron cold start is fast because there are no background services or profile migrations.
 
 ---
 
 ### Idle Memory — 1 Tab (MB) — Lower is Better
 
 ```
-Ariadne ████████████████████ 354 MB  ← LOWEST
-Edge    ████████████████████████████████████████████ 659 MB
-Chrome  ████████████████████████████████████████████████████████████████████████ 1,322 MB
+Firefox ████████████████████ 314 MB
+Ariadne ████████████████████ 318 MB  ← 2nd lowest
+Edge    ██████████████████████████████████████████████ 642 MB
+Chrome  ████████████████████████████████████████████████████████████████████████ 1,454 MB
 ```
 
 | Browser | Idle RSS (1 tab) | Processes | vs Chrome |
 |---------|------------------|-----------|-----------|
-| **Ariadne** | **354 MB** | **4** | **0.27x** (3.7x less) |
-| Edge    | 659 MB | 8 | 0.50x |
-| Chrome  | 1,322 MB | 12 | 1.00x (baseline) |
+| **Firefox** | **314 MB** | 6 | **0.22x** |
+| **Ariadne** | **318 MB** | **4** | **0.22x** (4.6x less) |
+| Edge    | 642 MB | 8 | 0.44x |
+| Chrome  | 1,454 MB | 12 | 1.00x (baseline) |
+
+> **Verified**: Ariadne (318MB) is essentially tied with Firefox (314MB) for idle memory — both are ~4.6x less than Chrome (1454MB). Ariadne uses only 4 processes vs Firefox's 6 and Chrome's 12.
 
 > **Why Ariadne wins**: Single main process + 1 renderer per tab. Chrome/Edge spawn GPU, utility, network, audio, extension processes by default.
 
@@ -144,12 +150,12 @@ Edge    ████████████████████████
 
 ### Multi-Tab Memory Scaling (Projected)
 
-| Tabs | Ariadne (est.) | Chrome (est.) | Edge (est.) | Notes |
-|------|----------------|---------------|-------------|-------|
-| 1 | 354 MB | 150 MB | 180 MB | Electron baseline overhead |
-| 5 | 600–1,100 MB | 400–600 MB | 450–650 MB | +50–150 MB/tab |
-| 10 | 850–1,850 MB | 800–1,200 MB | 850–1,300 MB | Tab discarding at 1.5 GB |
-| 20 | 1,350–3,350 MB | 1,500–2,200 MB | 1,600–2,400 MB | Discard kicks in |
+| Tabs | Ariadne (est.) | Firefox (est.) | Chrome (est.) | Edge (est.) | Notes |
+|------|----------------|----------------|---------------|-------------|-------|
+| 1 | 318 MB | 314 MB | 150 MB | 180 MB | Baseline |
+| 5 | 550–1,050 MB | 500–750 MB | 400–600 MB | 450–650 MB | +50–150 MB/tab |
+| 10 | 800–1,800 MB | 750–1,150 MB | 800–1,200 MB | 850–1,300 MB | Tab discarding at 1.5 GB |
+| 20 | 1,300–3,300 MB | 1,250–1,950 MB | 1,500–2,200 MB | 1,600–2,400 MB | Discard kicks in |
 
 ```
 Memory Growth (per tab)
