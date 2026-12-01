@@ -173,6 +173,21 @@ export class AISystem {
     if (existing) {
       throw new Error(`Provider ${config.id} already exists`);
     }
+
+    // Auto-fetch models from the provider when none were supplied. This makes
+    // "add provider" self-sufficient: the user only needs a base URL + key.
+    if ((!config.models || config.models.length === 0) && config.baseUrl) {
+      try {
+        const discovered = await this.discoverModels(config.type, config.baseUrl, apiKeys?.[0]);
+        if (discovered.length > 0) {
+          config.models = discovered.map((m) => ({ ...m, provider: config.id }));
+          if (!config.defaultModel) config.defaultModel = discovered[0].id;
+        }
+      } catch (e) {
+        console.warn('[AI] Auto model discovery failed:', e);
+      }
+    }
+
     this.config.providers.push(config);
     this.saveConfig(this.config);
     if (config.enabled) {

@@ -171,9 +171,9 @@ export class ProviderRegistry {
 
     const wasEnabled = existing.enabled;
     const mergedConfig = { 
+      ...getDefaultConfig(config.type),
       ...existing, 
       ...config, 
-      ...getDefaultConfig(config.type),
       apiKeyRefs: keyRefs,
     } as ProviderConfig;
     this.configs.set(config.id, mergedConfig);
@@ -296,7 +296,7 @@ export class ProviderRegistry {
   async testProvider(config: ProviderConfig, apiKey?: string): Promise<ProviderHealth> {
     const testConfig = { ...getDefaultConfig(config.type), ...config } as ProviderConfig;
     if (apiKey) {
-      await storeCredential('__test__', 'temp', apiKey);
+      await storeCredential(testConfig.id, 'temp', apiKey);
       testConfig.apiKeyRef = 'temp';
     }
     const provider = createProvider(testConfig);
@@ -306,7 +306,7 @@ export class ProviderRegistry {
     } finally {
       await provider.shutdown();
       if (apiKey) {
-        await deleteCredential('__test__', 'temp').catch(() => undefined);
+        await deleteCredential(testConfig.id, 'temp').catch(() => undefined);
       }
     }
   }
@@ -315,7 +315,7 @@ export class ProviderRegistry {
   async discoverModels(config: ProviderConfig, apiKey?: string): Promise<ModelMetadata[]> {
     const testConfig = { ...getDefaultConfig(config.type), ...config } as ProviderConfig;
     if (apiKey) {
-      await storeCredential('__test__', 'temp', apiKey);
+      await storeCredential(testConfig.id, 'temp', apiKey);
       testConfig.apiKeyRef = 'temp';
     }
     const provider = createProvider(testConfig);
@@ -328,7 +328,7 @@ export class ProviderRegistry {
     } finally {
       await provider.shutdown();
       if (apiKey) {
-        await deleteCredential('__test__', 'temp').catch(() => undefined);
+        await deleteCredential(testConfig.id, 'temp').catch(() => undefined);
       }
     }
   }

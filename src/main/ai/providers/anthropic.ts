@@ -86,16 +86,48 @@ export class AnthropicProvider extends BaseProvider {
   }
 
   private transformMessage(msg: ChatMessage): Record<string, unknown> {
-    if (typeof msg.content === 'string') {
-      return { role: msg.role === 'assistant' ? 'assistant' : 'user', content: msg.content };
+    const role = msg.role === 'assistant' ? 'assistant' : 'user';
+
+    // Tool result messages must be sent as tool_result blocks.
+    if (msg.role === 'tool') {
+      return {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: msg.toolCallId,
+            content: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? ''),
+          },
+        ],
+      };
     }
-    return {
-      role: msg.role === 'assistant' ? 'assistant' : 'user',
-      content: msg.content.map((part) => {
-        if (part.type === 'text') return { type: 'text', text: part.text };
-        return { type: 'image', source: { type: 'base64', media_type: 'image/png', data: part.image_url.url.split(',')[1] } };
-      }),
-    };
+
+    if (typeof msg.content === 'string') {
+      if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
+        const content: Array<Record<string, unknown>> = [];
+        if (msg.content) content.push({ type: 'text', text: msg.content });
+        for (const tc of msg.toolCalls) {
+          let input: unknown = {};
+          try { input = JSON.parse(tc.function.arguments || '{}'); } catch { input = {}; }
+          content.push({ type: 'tool_use', id: tc.id, name: tc.function.name, input });
+        }
+        return { role, content };
+      }
+      return { role, content: msg.content };
+    }
+
+    const content: Array<Record<string, unknown>> = msg.content.map((part) => {
+      if (part.type === 'text') return { type: 'text', text: part.text };
+      return { type: 'image', source: { type: 'base64', media_type: 'image/png', data: part.image_url.url.split(',')[1] } };
+    });
+    if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
+      for (const tc of msg.toolCalls) {
+        let input: unknown = {};
+        try { input = JSON.parse(tc.function.arguments || '{}'); } catch { input = {}; }
+        content.push({ type: 'tool_use', id: tc.id, name: tc.function.name, input });
+      }
+    }
+    return { role, content };
   }
 
   private transformTool(tool: any): Record<string, unknown> {
@@ -136,19 +168,20 @@ export class AnthropicProvider extends BaseProvider {
   }
 
   private transformResponseMessage(r: any): ChatMessage {
-    let content: string | any[] = '';
-    if (r.content && Array.isArray(r.content)) {
-      content = r.content.map((c: any) => (c.type === 'text' ? c.text : '')).join('');
-    } else if (typeof r.content === 'string') {
-      content = r.content;
-    }
+    const blocks = Array.isArray(r.content) ? r.content : [];
+    const text = blocks
+      .filter((c: any) => c && c.type === 'text')
+      .map((c: any) => c.text || '')
+      .join('');
+    const content = text || (typeof r.content === 'string' ? r.content : '');
 
     const message: ChatMessage = { role: 'assistant', content };
-    if (r.tool_use) {
-      message.toolCalls = r.tool_use.map((tu: any) => ({
+    const toolUses = blocks.filter((c: any) => c && c.type === 'tool_use');
+    if (toolUses.length > 0) {
+      message.toolCalls = toolUses.map((tu: any) => ({
         id: tu.id,
         type: 'function',
-        function: { name: tu.name, arguments: JSON.stringify(tu.input) },
+        function: { name: tu.name, arguments: JSON.stringify(tu.input ?? {}) },
       }));
     }
     return message;
@@ -254,7 +287,7 @@ export class AnthropicProvider extends BaseProvider {
     const start = Date.now();
     try {
       await this.client.messages.create({
-        model: 'claude-3-haiku-20240307',
+        model: this.config.defaultModel || this.config.models?.[0]?.id || 'claude-3-5-haiku-20241022',
         max_tokens: 1,
         messages: [{ role: 'user', content: 'hi' }],
       });

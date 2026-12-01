@@ -164,8 +164,6 @@ export class CustomProvider extends BaseProvider {
     }
 
     // OpenAI-compatible format
-    // DEBUG: log raw response from Ollama
-    console.log('[CustomProvider] Raw response:', JSON.stringify(r, null, 2).slice(0, 2000));
     return {
       id: r.id || `custom-${Date.now()}`,
       model: r.model || this.config.defaultModel || 'unknown',

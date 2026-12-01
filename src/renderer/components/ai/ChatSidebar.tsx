@@ -107,8 +107,19 @@ const EMPTY_PROVIDER_FORM: ProviderForm = {
 const TYPE_DEFAULTS: Record<string, { name: string; baseUrl: string }> = {
   openai: { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1' },
   anthropic: { name: 'Anthropic', baseUrl: 'https://api.anthropic.com/v1' },
+  mistral: { name: 'Mistral', baseUrl: 'https://api.mistral.ai/v1' },
+  openrouter: { name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1' },
+  groq: { name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1' },
+  together: { name: 'Together AI', baseUrl: 'https://api.together.xyz/v1' },
+  deepseek: { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1' },
+  xai: { name: 'xAI (Grok)', baseUrl: 'https://api.x.ai/v1' },
+  perplexity: { name: 'Perplexity', baseUrl: 'https://api.perplexity.ai' },
+  gemini: { name: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+  cohere: { name: 'Cohere', baseUrl: 'https://api.cohere.com/v2' },
   '9router': { name: '9Router', baseUrl: 'https://api.9router.com/v1' },
   lmstudio: { name: 'LM Studio (local)', baseUrl: 'http://localhost:1234/v1' },
+  ollama: { name: 'Ollama (local)', baseUrl: 'http://localhost:11434' },
+  custom: { name: 'Custom', baseUrl: '' },
 }
 
 function uid(): string {
@@ -630,11 +641,11 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   )
 
   const addProvider = useCallback(async () => {
-    if (!providerForm.modelId.trim()) {
-      setSettingsError('Enter the model ID exposed by the provider.')
+    if (!providerForm.modelId.trim() && !providerForm.baseUrl.trim()) {
+      setSettingsError('Enter a model ID or a base URL to discover models.')
       return
     }
-    const keylessTypes = ['lmstudio', 'custom']
+    const keylessTypes = ['lmstudio', 'ollama', 'custom']
     if (!keylessTypes.includes(providerForm.type) && !providerForm.apiKey.trim()) {
       setSettingsError('This provider requires an API key.')
       return
@@ -713,7 +724,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       const models = await window.electronAPI.ai.discoverModels(
         providerForm.type,
         providerForm.baseUrl.trim(),
-        providerForm.type !== 'lmstudio' ? providerForm.apiKey.trim() || undefined : undefined
+        ['lmstudio', 'ollama'].includes(providerForm.type) ? undefined : (providerForm.apiKey.trim() || undefined)
       )
       if (models.length > 0) {
         setDiscoveredModels(models)
@@ -730,7 +741,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   }, [providerForm, notify])
 
   const handleAutoConfig = useCallback(async () => {
-    if (!autoConfig.apiKey.trim() && autoConfig.type !== 'lmstudio') {
+    if (!autoConfig.apiKey.trim() && !['lmstudio', 'ollama'].includes(autoConfig.type)) {
       setSettingsError('Enter an API key (not required for LM Studio).')
       return
     }
@@ -1012,7 +1023,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                       )}
                       <button
                         className="mini-btn"
-                        disabled={discoverBusy || !providerForm.baseUrl.trim() || (providerForm.type !== 'lmstudio' && !providerForm.apiKey.trim())}
+                        disabled={discoverBusy || !providerForm.baseUrl.trim() || (!['lmstudio', 'ollama'].includes(providerForm.type) && !providerForm.apiKey.trim())}
                         onClick={() => void handleDiscoverModels()}
                         style={{ whiteSpace: 'nowrap', height: '32px' }}
                       >

@@ -1,4 +1,19 @@
-export type ProviderType = 'openai' | 'anthropic' | '9router' | 'lmstudio' | 'custom';
+export type ProviderType =
+  | 'openai'
+  | 'anthropic'
+  | '9router'
+  | 'lmstudio'
+  | 'custom'
+  | 'mistral'
+  | 'openrouter'
+  | 'groq'
+  | 'together'
+  | 'deepseek'
+  | 'xai'
+  | 'perplexity'
+  | 'gemini'
+  | 'cohere'
+  | 'ollama';
 
 export interface ModelCapability {
   contextWindow: number;

@@ -219,14 +219,22 @@ export class OpenAIProvider extends BaseProvider {
     }
 
     const data: any = await response.json();
-    return (data.data as any[])
-      .filter((m) => m.id.includes('gpt') || m.id.includes('o1'))
-      .map((m) => ({
-        id: m.id,
-        name: m.id,
-        provider: this.config.id,
-        capabilities: this.getCapabilitiesForModel(m.id),
-      }));
+    const items = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
+    return items
+      .filter((m: any) => m && (m.id || m.name))
+      .filter((m: any) => {
+        const id = String(m.id || m.name || '').toLowerCase();
+        return !/(embedding|whisper|tts|dall-e|moderation|audio|realtime|omni-moderation)/.test(id);
+      })
+      .map((m: any) => {
+        const id = String(m.id || m.name || m.model || '');
+        return {
+          id,
+          name: String(m.name || m.id || id),
+          provider: this.config.id,
+          capabilities: this.getCapabilitiesForModel(id),
+        };
+      });
   }
 
   async healthCheck(): Promise<ProviderHealth> {
@@ -305,11 +313,30 @@ export class OpenAIProvider extends BaseProvider {
   private getCapabilitiesForModel(modelId: string): ModelMetadata['capabilities'] {
     const defaults = this.getDefaultModels();
     const found = defaults.find((m) => m.id === modelId);
-    return found?.capabilities || {
-      contextWindow: 4096,
-      supportsVision: false,
-      supportsTools: false,
+    if (found?.capabilities) return found.capabilities;
+
+    const id = modelId.toLowerCase();
+    const contextWindow =
+      id.includes('gpt-4o') || id.includes('gpt-4-turbo') || id.includes('claude-3') ? 128000 :
+      id.includes('gpt-4') ? 8192 :
+      id.includes('gpt-3.5') ? 16385 :
+      id.includes('mistral-large') || id.includes('mistral-medium') ? 128000 :
+      id.includes('mixtral') ? 32768 :
+      id.includes('deepseek') ? 64000 :
+      id.includes('gemini') ? 1000000 :
+      4096;
+    const supportsVision =
+      id.includes('vision') || id.includes('gpt-4o') || id.includes('gpt-4-turbo') ||
+      id.includes('claude-3') || id.includes('gemini') || id.includes('pixtral');
+    const supportsTools =
+      !id.includes('o1-preview') && !id.includes('o1-mini');
+
+    return {
+      contextWindow,
+      supportsVision,
+      supportsTools,
       supportsStreaming: true,
+      maxOutputTokens: 4096,
     };
   }
 }

@@ -29,6 +29,15 @@ function isOllamaOpenAICompatible(url: string): boolean {
 export function createProvider(config: ProviderConfig, customConfig?: CustomAdapterConfig): ProviderAdapter {
   switch (config.type) {
     case 'openai':
+    case 'mistral':
+    case 'openrouter':
+    case 'groq':
+    case 'together':
+    case 'deepseek':
+    case 'xai':
+    case 'perplexity':
+    case 'gemini':
+    case 'cohere':
       return new OpenAIProvider(config);
     case 'anthropic':
       return new AnthropicProvider(config);
@@ -36,10 +45,11 @@ export function createProvider(config: ProviderConfig, customConfig?: CustomAdap
       return new NineRouterProvider(config);
     case 'lmstudio':
       return new LMStudioProvider(config);
-    case 'custom':
+    case 'ollama':
+    case 'custom': {
       // Auto-detect Ollama native API
       const baseUrl = config.baseUrl || '';
-      const isOllama = isOllamaUrl(baseUrl);
+      const isOllama = isOllamaUrl(baseUrl) || config.type === 'ollama';
       const isOllamaOpenAI = isOllama && isOllamaOpenAICompatible(baseUrl);
       // Use native API only when user didn't specify /v1
       const useNative = isOllama && !isOllamaOpenAI;
@@ -48,20 +58,47 @@ export function createProvider(config: ProviderConfig, customConfig?: CustomAdap
         modelsPath: useNative ? '/api/tags' : '/models',
         ollamaNative: useNative,
       });
+    }
     default:
       const exhaustive: never = config.type;
       throw new Error(`Unknown provider type: ${exhaustive}`);
   }
 }
 
-export const PROVIDER_TYPES: ProviderType[] = ['openai', 'anthropic', '9router', 'lmstudio', 'custom'];
+export const PROVIDER_TYPES: ProviderType[] = [
+  'openai',
+  'anthropic',
+  'mistral',
+  'openrouter',
+  'groq',
+  'together',
+  'deepseek',
+  'xai',
+  'perplexity',
+  'gemini',
+  'cohere',
+  '9router',
+  'lmstudio',
+  'ollama',
+  'custom',
+];
 
 export function getDefaultConfig(type: ProviderType): Partial<ProviderConfig> {
   const defaults: Record<ProviderType, Partial<ProviderConfig>> = {
     openai: { baseUrl: 'https://api.openai.com/v1', timeout: 60000 },
     anthropic: { baseUrl: 'https://api.anthropic.com/v1', timeout: 60000 },
+    mistral: { baseUrl: 'https://api.mistral.ai/v1', timeout: 60000 },
+    openrouter: { baseUrl: 'https://openrouter.ai/api/v1', timeout: 60000 },
+    groq: { baseUrl: 'https://api.groq.com/openai/v1', timeout: 60000 },
+    together: { baseUrl: 'https://api.together.xyz/v1', timeout: 60000 },
+    deepseek: { baseUrl: 'https://api.deepseek.com/v1', timeout: 60000 },
+    xai: { baseUrl: 'https://api.x.ai/v1', timeout: 60000 },
+    perplexity: { baseUrl: 'https://api.perplexity.ai', timeout: 60000 },
+    gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', timeout: 60000 },
+    cohere: { baseUrl: 'https://api.cohere.com/v2', timeout: 60000 },
     '9router': { baseUrl: 'https://api.9router.com/v1', timeout: 60000 },
     lmstudio: { baseUrl: 'http://localhost:1234/v1', timeout: 120000 },
+    ollama: { baseUrl: 'http://localhost:11434', timeout: 120000 },
     custom: { timeout: 60000 },
   };
   return defaults[type];

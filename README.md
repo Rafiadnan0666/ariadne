@@ -34,7 +34,7 @@ Built for Windows 11. No other OS supported at this time.
 
 | Feature             | Status  | Detail                                                        |
 |---------------------|---------|---------------------------------------------------------------|
-| Provider adapters   | 5       | OpenAI, Anthropic, 9Router, LM Studio, Custom (OpenAI-compatible) |
+| Provider adapters   | 14      | OpenAI, Anthropic, Mistral, OpenRouter, Groq, Together, DeepSeek, xAI, Perplexity, Gemini, Cohere, 9Router, LM Studio, Ollama/Custom |
 | Credential storage  | keytar  | Keys never touch renderer; stored in OS keychain              |
 | Multi-key per provider | Implemented | Unlimited keys per provider; round-robin with backoff     |
 | Auto-fallback       | Implemented | Key rotation → exponential backoff (1s–10s) → next provider |
@@ -371,7 +371,7 @@ src/
 │   │   ├── provider.ts        # ProviderAdapter + BaseProvider
 │   │   ├── types.ts           # Shared AI types
 │   │   ├── agent-tools.ts     # 10 browser automation tools + approval
-│   │   ├── providers/         # 5 provider implementations
+│   │   ├── providers/         # 14 provider implementations (OpenAI-compatible + Anthropic)
 │   │   └── context/           # Cross-tab intelligence (BM25, extraction, QA)
 ├── preload.ts                 # contextBridge IPC surface
 ├── shared/                    # Shared utilities
@@ -440,11 +440,21 @@ npm start
 
 | Provider | Type  | Base URL                          | API Key | Notes                                |
 |----------|-------|-----------------------------------|---------|--------------------------------------|
-| OpenAI   | `openai`   | `https://api.openai.com/v1`       | Required | GPT-4o, GPT-4o-mini, etc.            |
-| Anthropic | `anthropic` | `https://api.anthropic.com/v1`    | Required | Claude 3.5 Sonnet, Haiku, Opus       |
-| 9Router  | `9router`  | `https://api.9router.com/v1`      | Required | Multi-model router (free tier available) |
+| OpenAI   | `openai`   | `https://api.openai.com/v1`       | Required | GPT-4o, GPT-4o-mini, o1, etc.        |
+| Anthropic | `anthropic` | `https://api.anthropic.com/v1`    | Required | Claude 3.5/3.7 Sonnet, Haiku, Opus   |
+| Mistral  | `mistral`  | `https://api.mistral.ai/v1`       | Required | Mistral Large/Medium, Codestral       |
+| OpenRouter | `openrouter` | `https://openrouter.ai/api/v1`   | Required | 100+ models via one key               |
+| Groq     | `groq`     | `https://api.groq.com/openai/v1`  | Required | Ultra-fast Llama/Mixtral inference    |
+| Together AI | `together` | `https://api.together.xyz/v1`    | Required | Open models at scale                  |
+| DeepSeek | `deepseek` | `https://api.deepseek.com/v1`     | Required | DeepSeek V3 / R1 reasoning            |
+| xAI (Grok) | `xai`    | `https://api.x.ai/v1`             | Required | Grok models                           |
+| Perplexity | `perplexity` | `https://api.perplexity.ai`     | Required | Sonar search-grounded models          |
+| Google Gemini | `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | Required | Gemini 2.0/2.5 Flash/Pro |
+| Cohere   | `cohere`   | `https://api.cohere.com/v2`       | Required | Command R/R+                          |
+| 9Router  | `9router`  | `https://api.9router.com/v1`      | Required | Multi-model router                    |
 | LM Studio | `lmstudio` | `http://localhost:1234/v1`        | Optional | Local models via LM Studio server     |
-| Custom   | `custom`   | Any OpenAI-compatible endpoint    | Optional | Ollama, vLLM, TGI, LocalAI, etc.      |
+| Ollama   | `ollama`   | `http://localhost:11434`          | Optional | Native or OpenAI-compatible local     |
+| Custom   | `custom`   | Any OpenAI-compatible endpoint    | Optional | vLLM, TGI, LocalAI, etc.              |
 
 **Multi-key behavior:** Each provider stores multiple keys in the OS keychain. On 429/401/403 the registry rotates to the next key with exponential backoff (1s, 2s, 4s, 8s, 10s cap). If all keys exhaust, it falls back to the next enabled provider while preserving the conversation context.
 
