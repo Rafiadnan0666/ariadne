@@ -414,7 +414,7 @@ function configureSession(ses: Session, isPrivate: boolean, partition: string): 
   const cfg = getSettings()
   applyHttpsOnly(ses, cfg.httpsOnly)
   applyInsecureWarnings(ses, cfg.warnInsecure, false)
-  initAdBlocker(ses).catch(console.error)
+  initAdBlocker(ses).catch(log.error)
 
   // Security headers. We deliberately do not inject a CSP, X-Frame-Options
   // or Permissions-Policy into pages: those are the site's responsibility,

@@ -69,7 +69,7 @@ export class AISystem {
     this.initializeProviders();
     this.initializeContext();
     // Initialize agent state manager
-    agentStateManager.initialize().catch(console.error);
+    agentStateManager.initialize().catch(log.error);
   }
 
   private loadConfig(): AIConfig {
