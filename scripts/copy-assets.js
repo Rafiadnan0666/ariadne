@@ -5,6 +5,7 @@ const path = require('path');
 const root = path.join(__dirname, '..');
 const assets = [
   ['src/main/ai/context/extraction-script.js', 'dist/main/ai/context/extraction-script.js'],
+  ['build/icon.ico', 'dist/icon.ico'],
 ];
 
 for (const [from, to] of assets) {

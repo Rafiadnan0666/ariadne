@@ -882,6 +882,14 @@ function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}
 
   let window: BrowserWindow
   try {
+    // Resolve app icon path (works in dev and packaged)
+    const iconPath = (() => {
+      if (process.env.NODE_ENV === 'development' || !app.isPackaged) {
+        return path.join(__dirname, '../../build/icon.ico');
+      }
+      return path.join(process.resourcesPath, 'icon.ico');
+    })();
+
     window = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -890,6 +898,7 @@ function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}
     show: false,
     backgroundColor: '#101215',
     autoHideMenuBar: true,
+    icon: iconPath,
     webPreferences: {
       preload: path.join(__dirname, '../preload.js'),
       contextIsolation: true,
