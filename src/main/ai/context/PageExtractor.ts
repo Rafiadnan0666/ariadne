@@ -2,6 +2,7 @@ import { BrowserWindow, session, webContents } from 'electron';
 import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { log } from '../../safe-logger';
 
 function isExtractableUrl(raw: string): boolean {
   try {
@@ -178,18 +179,18 @@ export class PageExtractor {
   async extractPage(tabId: string): Promise<ExtractedPage | null> {
     const tab = this.tabMap.get(tabId);
     if (!tab) {
-      console.warn(`[PageExtractor] Tab ${tabId} not found`);
+      log.warn(`[PageExtractor] Tab ${tabId} not found`);
       return null;
     }
 
     if (tab.isPrivate) {
-      console.log(`[PageExtractor] Skipping private live tab ${tabId}`);
+      log.log(`[PageExtractor] Skipping private live tab ${tabId}`);
       return null;
     }
 
     const contents = webContents.fromId(tab.webContentsId);
     if (!contents || contents.isDestroyed()) {
-      console.warn(`[PageExtractor] WebContents for tab ${tabId} not found or destroyed`);
+      log.warn(`[PageExtractor] WebContents for tab ${tabId} not found or destroyed`);
       return null;
     }
 
@@ -199,7 +200,7 @@ export class PageExtractor {
       if (page) page.extractionMs = Date.now() - started;
       return page;
     } catch (error) {
-      console.error(`[PageExtractor] Failed to extract page for tab ${tabId}:`, error);
+      log.error(`[PageExtractor] Failed to extract page for tab ${tabId}:`, error);
       return null;
     }
   }
@@ -219,7 +220,7 @@ export class PageExtractor {
    */
   async extractFromUrl(rawUrl: string, options: ExtractOptions = {}): Promise<ExtractedPage | null> {
     if (!isExtractableUrl(rawUrl)) {
-      console.warn(`[PageExtractor] Refusing non-http(s) URL: ${rawUrl}`);
+      log.warn(`[PageExtractor] Refusing non-http(s) URL: ${rawUrl}`);
       return null;
     }
     const url = sanitizeUrl(rawUrl);
@@ -230,7 +231,7 @@ export class PageExtractor {
       return null;
     }
     if (options.excludedHosts && isExcludedHost(host, options.excludedHosts)) {
-      console.log(`[PageExtractor] Host excluded by user: ${host}`);
+      log.log(`[PageExtractor] Host excluded by user: ${host}`);
       return null;
     }
 
@@ -300,7 +301,7 @@ export class PageExtractor {
     if (!parsed) return null;
 
     if (parsed.error) {
-      console.warn(`[PageExtractor] Page script error: ${parsed.error}`);
+      log.warn(`[PageExtractor] Page script error: ${parsed.error}`);
     }
 
     const readableText = redactText(parsed.readableText, MAX_TEXT_LENGTH);
@@ -309,7 +310,7 @@ export class PageExtractor {
       : undefined;
 
     if (readableText.length < 100 && !selectedText) {
-      console.log(`[PageExtractor] Insufficient readable content (${readableText.length} chars)`);
+      log.log(`[PageExtractor] Insufficient readable content (${readableText.length} chars)`);
       return null;
     }
 
@@ -494,7 +495,7 @@ export class PageExtractor {
           await privateSession.clearStorageData();
           await privateSession.clearCache();
         } catch (error) {
-          console.warn('[PageExtractor] Failed to clear private session:', error);
+          log.warn('[PageExtractor] Failed to clear private session:', error);
         }
       }
       this.release();

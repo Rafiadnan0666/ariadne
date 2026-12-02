@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { app } from 'electron';
+import { log } from '../../safe-logger';
 
 // Simple vector storage using cosine similarity
 // Note: For production, use a proper vector DB. This is a lightweight implementation.
@@ -45,7 +46,7 @@ export class EmbeddingStore {
         this.nextId = Math.max(...this.chunks.keys(), 0) + 1;
       }
     } catch (error) {
-      console.error('[EmbeddingStore] Failed to load:', error);
+      log.error('[EmbeddingStore] Failed to load:', error);
     }
   }
 
@@ -56,7 +57,7 @@ export class EmbeddingStore {
       };
       fs.writeFileSync(this.dbPath, JSON.stringify(data, null, 2));
     } catch (error) {
-      console.error('[EmbeddingStore] Failed to save:', error);
+      log.error('[EmbeddingStore] Failed to save:', error);
     }
   }
 

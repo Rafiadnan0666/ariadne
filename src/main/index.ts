@@ -1,4 +1,5 @@
 import { autoUpdater } from 'electron-updater'
+import { log } from './safe-logger'
 import {
   app,
   BrowserWindow,
@@ -87,7 +88,7 @@ if (process.env.ARIADNE_USER_DATA) {
   try {
     app.setPath('userData', path.resolve(process.env.ARIADNE_USER_DATA))
   } catch (error) {
-    console.error('[Ariadne] Could not set userData path:', error)
+    log.error('[Ariadne] Could not set userData path:', error)
   }
 }
 
@@ -97,7 +98,7 @@ if (process.env.ARIADNE_CACHE_DIR) {
   try {
     app.setPath('cache', process.env.ARIADNE_CACHE_DIR)
   } catch (error) {
-    console.error('[Ariadne] Could not set cache path:', error)
+    log.error('[Ariadne] Could not set cache path:', error)
   }
 }
 
@@ -159,12 +160,12 @@ try {
     app.commandLine.appendSwitch('enable-features', 'DnsOverHttps<DoHTrial')
     app.commandLine.appendSwitch('force-fieldtrials', 'DoHTrial/Enabled')
     app.commandLine.appendSwitch('force-fieldtrial-params', `DoHTrial.Enabled:server/${server}`)
-    console.log(`[DNS] DoH enabled: ${dnsProvider} (${server})`)
+    log.log(`[DNS] DoH enabled: ${dnsProvider} (${server})`)
   } else {
-    console.log('[DNS] DoH disabled, using system DNS')
+    log.log('[DNS] DoH disabled, using system DNS')
   }
 } catch (e) {
-  console.warn('[DNS] Could not read settings, using system DNS:', e)
+  log.warn('[DNS] Could not read settings, using system DNS:', e)
 }
 const bookmarksStore = new Store({ name: 'bookmarks' }) as unknown as {
   get(key: string): unknown
@@ -645,7 +646,7 @@ function ensureTabView(tab: TabState): WebContentsView | null {
 
   // Handle certificate errors - allow user to proceed for known issues
   contents.on('certificate-error', (event, url, error, certificate, callback) => {
-    console.warn(`[certificate-error] ${url}: ${error}`)
+    log.warn(`[certificate-error] ${url}: ${error}`)
     // For self-signed or common name mismatch, allow user to proceed via permission prompt
     // For now, allow common name mismatch (some search engines redirect through CDN)
     if (error === 'ERR_CERT_COMMON_NAME_INVALID') {
@@ -658,7 +659,7 @@ function ensureTabView(tab: TabState): WebContentsView | null {
 
   if (!isNewTabUrl(tab.url)) {
     contents.loadURL(tab.url).catch((error) => {
-      console.error(`[tabs] Failed to load ${tab.url}:`, error)
+      log.error(`[tabs] Failed to load ${tab.url}:`, error)
     })
   }
 
@@ -722,7 +723,7 @@ function updateNavigationState(tabId: string, contents: Electron.WebContents): v
 
 function recordNavigation(tab: TabState): void {
   if (!tab.isPrivate) {
-    void addHistory(tab.url, tab.title).catch((error) => console.error('Failed to write history:', error))
+    void addHistory(tab.url, tab.title).catch((error) => log.error('Failed to write history:', error))
   }
 }
 
@@ -793,7 +794,7 @@ function attachTabEvents(tabId: string, contents: Electron.WebContents): void {
   })
 
   contents.on('render-process-gone', (_event, details) => {
-    console.warn(`[crash] Tab ${tabId} renderer gone:`, details?.reason)
+    log.warn(`[crash] Tab ${tabId} renderer gone:`, details?.reason)
     updateTab(tabId, { crashed: true, loading: false })
     const tab = getTabById(tabId)
     if (tab) sendTab(tab)
@@ -803,7 +804,7 @@ function attachTabEvents(tabId: string, contents: Electron.WebContents): void {
       if (t && t.crashed) {
         const view = getTabView(tabId)
         if (view && !view.webContents.isDestroyed()) {
-          console.log(`[crash] Auto-recovering tab ${tabId}`)
+          log.log(`[crash] Auto-recovering tab ${tabId}`)
           view.webContents.reload()
           updateTab(tabId, { crashed: false, loading: true })
           const updated = getTabById(tabId)
@@ -877,7 +878,7 @@ function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}
   try {
     configureSession(ses, isPrivate, partition)
   } catch (e) {
-    console.error('[createBrowserWindow] configureSession failed:', e)
+    log.error('[createBrowserWindow] configureSession failed:', e)
   }
 
   let window: BrowserWindow
@@ -918,17 +919,17 @@ function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}
     const level = details ? details.level : args[1]
     const message = details ? details.message : args[2]
     if (level === 'error' || level === 'warning' || level === 3 || level === 2) {
-      console.error(`[renderer:${level}] ${message}`)
+      log.error(`[renderer:${level}] ${message}`)
     }
   })
   window.webContents.on('preload-error' as any, (_event: any, preloadPath: string, error: Error) => {
-    console.error('[renderer] preload failed:', preloadPath, error)
+    log.error('[renderer] preload failed:', preloadPath, error)
   })
   window.webContents.on('render-process-gone' as any, (_event: any, details: unknown) => {
-    console.error('[renderer] process gone:', details)
+    log.error('[renderer] process gone:', details)
   })
   window.webContents.on('did-fail-load' as any, (_event: any, code: number, description: string, url: string) => {
-    console.error('[renderer] load failed:', code, description, url)
+    log.error('[renderer] load failed:', code, description, url)
   })
 
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -950,7 +951,7 @@ function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}
 
   void createTabWithView(options.url || 'about:blank', { windowId: window.id, isPrivate })
   } catch (e) {
-    console.error('[createBrowserWindow] BrowserWindow creation failed:', e)
+    log.error('[createBrowserWindow] BrowserWindow creation failed:', e)
     throw e
   }
 
@@ -1035,10 +1036,10 @@ function registerIpc(): void {
   handle('extension:load', async (_event, path: string) => {
     try {
       const ext = await session.defaultSession.loadExtension(path)
-      console.log(`[Extensions] Loaded: ${ext.name} (${ext.id})`)
+      log.log(`[Extensions] Loaded: ${ext.name} (${ext.id})`)
       return { success: true, id: ext.id, name: ext.name }
     } catch (e) {
-      console.error('[Extensions] Failed to load:', e)
+      log.error('[Extensions] Failed to load:', e)
       return { success: false, error: String(e) }
     }
   })
@@ -1831,16 +1832,16 @@ if (!hasLock) {
     //   autoUpdater.autoInstallOnAppQuit = true
     //   autoUpdater.checkForUpdatesAndNotify().catch((err) => {
     //     if (err?.code === 'ERR_UPDATER_NO_PUBLISHED_VERSIONS' || err?.message?.includes('No published versions')) {
-    //       console.log('[AutoUpdater] No published releases yet, skipping update check')
+    //       log.log('[AutoUpdater] No published releases yet, skipping update check')
     //     } else {
-    //       console.error('[AutoUpdater] Check failed:', err)
+    //       log.error('[AutoUpdater] Check failed:', err)
     //     }
     //   })
     //   autoUpdater.on('update-available', () => {
-    //     console.log('[AutoUpdater] Update available, downloading...')
+    //     log.log('[AutoUpdater] Update available, downloading...')
     //   })
     //   autoUpdater.on('update-downloaded', () => {
-    //     console.log('[AutoUpdater] Update downloaded, will install on quit')
+    //     log.log('[AutoUpdater] Update downloaded, will install on quit')
     //   })
     // }
 
@@ -1890,7 +1891,7 @@ if (!hasLock) {
         shutdownSecurity()
         await closeDatabase()
       } catch (error) {
-        console.error('Shutdown cleanup failed:', error)
+        log.error('Shutdown cleanup failed:', error)
       } finally {
         app.quit()
       }

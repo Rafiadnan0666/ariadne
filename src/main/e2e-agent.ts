@@ -2,6 +2,7 @@ import { app, BrowserWindow } from 'electron'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as http from 'http'
+import { log } from './safe-logger'
 
 /**
  * End-to-end agent verification.
@@ -239,7 +240,7 @@ async function runScenario(
     result.error = error instanceof Error ? error.message : String(error)
   }
   result.durationMs = Date.now() - started
-  console.log(`[e2e] ${name}: ${result.passed ? 'PASS' : 'FAIL'} (${result.durationMs}ms) — ${result.finalText.slice(0, 160).replace(/\n/g, ' ')}`)
+  log.log(`[e2e] ${name}: ${result.passed ? 'PASS' : 'FAIL'} (${result.durationMs}ms) — ${result.finalText.slice(0, 160).replace(/\n/g, ' ')}`)
   return result
 }
 
@@ -262,13 +263,13 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
     window = getWindow()
   }
   if (!window) {
-    console.error('[e2e] no window available')
+    log.error('[e2e] no window available')
     app.quit()
     return
   }
 
   const server = await startTestServer()
-  console.log(`[e2e] local test page: ${server.url}`)
+  log.log(`[e2e] local test page: ${server.url}`)
 
   try {
     await delay(2500)
@@ -278,7 +279,7 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
     await delay(700)
     const formOpened = await clickText(window, '+ Add provider')
     await delay(600)
-    console.log('[e2e] ui steps:', JSON.stringify({ sidebarOpen, settingsOpen, formOpened }))
+    log.log('[e2e] ui steps:', JSON.stringify({ sidebarOpen, settingsOpen, formOpened }))
     if (!formOpened) {
       const buttons = await run(
         window,
@@ -305,7 +306,7 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
         return { found: true, options, afterSetter, afterEvent: select.value, hasCustom: options.includes('custom') }
       })()`
     )
-    console.log('[e2e] select debug:', JSON.stringify(selectDebug))
+    log.log('[e2e] select debug:', JSON.stringify(selectDebug))
     await delay(300)
     const typeSet = await selectLabel(window, 'Type', 'custom')
     await delay(300)
@@ -323,14 +324,14 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
         }))
       })()`
     )
-    console.log('[e2e] form values:', JSON.stringify({ typeSet, baseSet, modelSet, labelSet, formValues }))
+    log.log('[e2e] form values:', JSON.stringify({ typeSet, baseSet, modelSet, labelSet, formValues }))
     const addClicked = await clickText(window, 'Add provider')
     await delay(2500)
     const settingsError = await run(
       window,
       `document.querySelector('.ai-settings-error, .settings-error, .ai-error')?.textContent || ''`
     )
-    console.log('[e2e] add provider clicked:', addClicked, 'error:', JSON.stringify(settingsError))
+    log.log('[e2e] add provider clicked:', addClicked, 'error:', JSON.stringify(settingsError))
 
     const providerCheck = await run(
       window,
@@ -346,7 +347,7 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
         Array.isArray((providerCheck as { providers?: unknown[] }).providers) &&
         ((providerCheck as { providers: unknown[] }).providers.length > 0)
     )
-    console.log('[e2e] provider check:', JSON.stringify(providerCheck))
+    log.log('[e2e] provider check:', JSON.stringify(providerCheck))
     const providerImage = await window.webContents.capturePage()
     fs.writeFileSync(path.join(directory, '01-provider-added.png'), providerImage.toPNG())
     if (!report.providerConfigured) {
@@ -408,7 +409,7 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
       report.scenarios.push(result)
     }
   } catch (error) {
-    console.error('[e2e] harness error:', error)
+    log.error('[e2e] harness error:', error)
     report.scenarios.push({
       name: 'harness',
       task: 'setup',
@@ -426,7 +427,7 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
     report.failed = report.scenarios.length - report.passed
     report.finishedAt = new Date().toISOString()
     fs.writeFileSync(path.join(directory, 'report.json'), JSON.stringify(report, null, 2))
-    console.log(`[e2e] done: ${report.passed}/${report.scenarios.length} scenarios passed`)
+    log.log(`[e2e] done: ${report.passed}/${report.scenarios.length} scenarios passed`)
     app.quit()
   }
 }

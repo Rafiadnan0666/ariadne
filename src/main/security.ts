@@ -2,6 +2,7 @@ import { session, Session, app, safeStorage } from 'electron'
 import * as path from 'path'
 import * as fs from 'fs'
 import { getSettings } from './index'
+import { log } from './safe-logger'
 
 // --- Types ---
 export type SafeBrowsingMode = 'enhanced' | 'standard' | 'none'
@@ -59,7 +60,7 @@ export function initSafeBrowsing(): void {
   loadCachedThreatLists()
 
   sbUpdateTimer = setInterval(updateSafeBrowsingLists, SB_UPDATE_INTERVAL)
-  updateSafeBrowsingLists().catch(console.error)
+  updateSafeBrowsingLists().catch(log.error)
 }
 
 async function loadCachedThreatLists(): Promise<void> {
@@ -70,9 +71,9 @@ async function loadCachedThreatLists(): Promise<void> {
       for (const [listName, prefixes] of Object.entries(data)) {
         threatLists.set(listName, new Set(prefixes as string[]))
       }
-      console.log(`[SafeBrowsing] Loaded ${threatLists.size} cached threat lists`)
+      log.log(`[SafeBrowsing] Loaded ${threatLists.size} cached threat lists`)
     } catch (e) {
-      console.warn('[SafeBrowsing] Failed to load cached lists:', e)
+      log.warn('[SafeBrowsing] Failed to load cached lists:', e)
     }
   }
 }
@@ -89,7 +90,7 @@ async function saveCachedThreatLists(): Promise<void> {
 async function updateSafeBrowsingLists(): Promise<void> {
   const apiKey = process.env.GOOGLE_SAFE_BROWSING_API_KEY
   if (!apiKey) {
-    console.log('[SafeBrowsing] No API key, using cached lists only')
+    log.log('[SafeBrowsing] No API key, using cached lists only')
     return
   }
 
@@ -114,7 +115,7 @@ async function updateSafeBrowsingLists(): Promise<void> {
       })
 
       if (!response.ok) {
-        console.warn(`[SafeBrowsing] Failed to fetch ${threatType}: ${response.status}`)
+        log.warn(`[SafeBrowsing] Failed to fetch ${threatType}: ${response.status}`)
         continue
       }
 
@@ -141,12 +142,12 @@ async function updateSafeBrowsingLists(): Promise<void> {
         }
       }
     } catch (e) {
-      console.error(`[SafeBrowsing] Error updating ${threatType}:`, e)
+      log.error(`[SafeBrowsing] Error updating ${threatType}:`, e)
     }
   }
 
   await saveCachedThreatLists()
-  console.log(`[SafeBrowsing] Updated ${threatLists.size} threat lists`)
+  log.log(`[SafeBrowsing] Updated ${threatLists.size} threat lists`)
 }
 
 function hashUrlPrefix(url: string, prefixSize: number = 4): string {
@@ -218,7 +219,7 @@ export function applyInsecureWarnings(ses: Session, enabled: boolean, warnPrivat
       if (isPrivate && !warnPrivate) {
         return callback({ cancel: false })
       }
-      console.warn('[Security] Insecure HTTP navigation:', details.url)
+      log.warn('[Security] Insecure HTTP navigation:', details.url)
       callback({ cancel: false })
     }
   )
@@ -253,7 +254,7 @@ async function loadAllowlist(): Promise<void> {
     try {
       const data = JSON.parse(fs.readFileSync(ADBLOCK_ALLOWLIST_FILE, 'utf-8'))
       allowlist = data.sites || []
-      console.log(`[AdBlock] Loaded ${allowlist.length} sites from allowlist`)
+      log.log(`[AdBlock] Loaded ${allowlist.length} sites from allowlist`)
     } catch {}
   }
 }
@@ -288,7 +289,7 @@ async function loadAdBlockRules(): Promise<void> {
       const data = JSON.parse(fs.readFileSync(ADBLOCK_RULES_FILE, 'utf-8'))
       adblockRules = data.rules || []
       ruleIdCounter = data.nextId || 1
-      console.log(`[AdBlock] Loaded ${adblockRules.length} rules from cache`)
+      log.log(`[AdBlock] Loaded ${adblockRules.length} rules from cache`)
       return
     } catch {}
   }
@@ -378,7 +379,7 @@ function parseEasyList(text: string, listType: 'ads' | 'trackers' | 'annoyances'
 }
 
 export async function downloadAndParseLists(): Promise<void> {
-  console.log('[AdBlock] Downloading filter lists...')
+  log.log('[AdBlock] Downloading filter lists...')
   let newRules = generateBuiltinRules()
   ruleIdCounter = newRules.length + 1
   
@@ -386,15 +387,15 @@ export async function downloadAndParseLists(): Promise<void> {
     try {
       const response = await fetch(list.url)
       if (!response.ok) {
-        console.warn(`[AdBlock] Failed to download ${list.url}: ${response.status}`)
+        log.warn(`[AdBlock] Failed to download ${list.url}: ${response.status}`)
         continue
       }
       const text = await response.text()
       const parsed = parseEasyList(text, list.type)
-      console.log(`[AdBlock] Parsed ${parsed.length} rules from ${list.type}`)
+      log.log(`[AdBlock] Parsed ${parsed.length} rules from ${list.type}`)
       newRules = newRules.concat(parsed)
     } catch (e) {
-      console.error(`[AdBlock] Error downloading ${list.url}:`, e)
+      log.error(`[AdBlock] Error downloading ${list.url}:`, e)
     }
   }
   
@@ -403,7 +404,7 @@ export async function downloadAndParseLists(): Promise<void> {
   
   adblockRules = newRules
   await saveAdBlockRules()
-  console.log(`[AdBlock] Total rules: ${adblockRules.length}`)
+  log.log(`[AdBlock] Total rules: ${adblockRules.length}`)
 }
 
 function applyAllowlistExceptions(rules: any[]): any[] {
@@ -582,7 +583,7 @@ function applyWebRequestAdBlock(ses: Session): void {
       callback({ cancel: false })
     }
   })
-  console.log(`[AdBlock] webRequest fallback active for ${blockedDomains.length} domains on session`)
+  log.log(`[AdBlock] webRequest fallback active for ${blockedDomains.length} domains on session`)
 }
 async function applyAdBlockRules(ses: Session): Promise<void> {
   if (adblockRules.length === 0) return
@@ -603,12 +604,12 @@ async function applyAdBlockRules(ses: Session): Promise<void> {
         removeRuleIds: existing.map((r: any) => r.id),
         addRules: adblockRules,
       })
-      console.log(`[AdBlock] Applied ${adblockRules.length} declarative rules`)
+      log.log(`[AdBlock] Applied ${adblockRules.length} declarative rules`)
     } else {
-      console.warn('[AdBlock] declarativeNetRequest not available, using webRequest fallback')
+      log.warn('[AdBlock] declarativeNetRequest not available, using webRequest fallback')
     }
   } catch (e) {
-    console.error('[AdBlock] Failed to apply rules:', e)
+    log.error('[AdBlock] Failed to apply rules:', e)
   }
 
   // Always apply webRequest-based blocking (works on all sessions including custom partitions)

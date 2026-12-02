@@ -28,6 +28,7 @@ import {
   executeAgentTool,
   AgentToolContext,
 } from './agent-tools';
+import { log } from '../safe-logger';
 
 const REGISTRY_FILE = 'ai-providers.json';
 const USAGE_FILE = 'ai-usage.json';
@@ -89,7 +90,7 @@ export class ProviderRegistry {
       }
       this.modelSlots = { ...this.modelSlots, ...(data.modelSlots || {}) };
     } catch (error) {
-      console.error('Failed to load provider configs:', error);
+      log.error('Failed to load provider configs:', error);
     }
   }
 
@@ -113,7 +114,7 @@ export class ProviderRegistry {
         this.usageHistory = this.usageHistory.slice(-10000);
       }
     } catch (error) {
-      console.error('Failed to load usage history:', error);
+      log.error('Failed to load usage history:', error);
     }
   }
 
@@ -323,7 +324,7 @@ export class ProviderRegistry {
       await provider.initialize();
       return await provider.listModels();
     } catch (error) {
-      console.error(`Failed to discover models for ${config.type}:`, error);
+      log.error(`Failed to discover models for ${config.type}:`, error);
       return [];
     } finally {
       await provider.shutdown();
@@ -341,7 +342,7 @@ export class ProviderRegistry {
       const health = await provider.healthCheck();
       this.healthCache.set(config.id, health);
     } catch (error) {
-      console.error(`Failed to start provider ${config.id}:`, error);
+      log.error(`Failed to start provider ${config.id}:`, error);
       this.healthCache.set(config.id, { healthy: false, error: String(error), lastChecked: Date.now() });
     }
   }
@@ -484,7 +485,7 @@ export class ProviderRegistry {
       if (classification.rotatable && provider instanceof BaseProvider) {
         const rotated = await provider.rotateApiKey();
         if (rotated) {
-          console.log(`Rotated API key for ${provider.config.id}, retrying...`);
+          log.log(`Rotated API key for ${provider.config.id}, retrying...`);
           return this.executeWithRetry(provider, request, config, model, startTime, attempt);
         }
       }
@@ -492,7 +493,7 @@ export class ProviderRegistry {
       // Retry with backoff
       if (classification.retryable && attempt < maxRetries) {
         const backoffMs = Math.min(1000 * Math.pow(2, attempt), 10000);
-        console.log(`Retrying ${provider.config.id} in ${backoffMs}ms (attempt ${attempt + 1}/${maxRetries})`);
+        log.log(`Retrying ${provider.config.id} in ${backoffMs}ms (attempt ${attempt + 1}/${maxRetries})`);
         await this.sleep(backoffMs);
         return this.executeWithRetry(provider, request, config, model, startTime, attempt + 1);
       }
@@ -791,10 +792,10 @@ Be concise. If a tool requires approval, wait for user confirmation before proce
           modelMeta as ModelMetadata, 
           startTime
         );
-        console.warn(`Fell back from ${originalProviderId} to ${fallbackConfig.id} (model: ${fallbackModelId}):`, error);
+        log.warn(`Fell back from ${originalProviderId} to ${fallbackConfig.id} (model: ${fallbackModelId}):`, error);
         return response;
       } catch (fallbackError) {
-        console.error(`Fallback to ${fallbackConfig.id} also failed:`, fallbackError);
+        log.error(`Fallback to ${fallbackConfig.id} also failed:`, fallbackError);
       }
     }
 
@@ -882,9 +883,9 @@ Be concise. If a tool requires approval, wait for user confirmation before proce
             config.models.push({ ...model, provider: providerId });
           }
         }
-        console.log(`[Registry] Detected capabilities for ${providerId}: ${models.length} models`);
+        log.log(`[Registry] Detected capabilities for ${providerId}: ${models.length} models`);
       } catch (error) {
-        console.warn(`[Registry] Capability detection failed for ${providerId}:`, error);
+        log.warn(`[Registry] Capability detection failed for ${providerId}:`, error);
       }
     }
     await this.saveConfigs();

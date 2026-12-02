@@ -2,6 +2,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { app } from 'electron';
 import { ChatMessage, ToolCall } from './types';
+import { log } from '../safe-logger';
 
 const AGENT_STATE_FILE = 'agent-state.json';
 
@@ -58,7 +59,7 @@ export class AgentStateManager {
           this.state.sessions = this.state.sessions.slice(-50);
         }
       } catch (e) {
-        console.warn('[AgentState] Failed to load state:', e);
+        log.warn('[AgentState] Failed to load state:', e);
       }
     }
     this.initialized = true;
@@ -69,7 +70,7 @@ export class AgentStateManager {
     try {
       fs.writeFileSync(statePath, JSON.stringify(this.state, null, 2));
     } catch (e) {
-      console.error('[AgentState] Failed to save state:', e);
+      log.error('[AgentState] Failed to save state:', e);
     }
   }
 
@@ -99,7 +100,7 @@ export class AgentStateManager {
     };
     this.state.sessions.push(session);
     this.state.lastSessionId = id;
-    this.save().catch(console.error);
+    this.save().catch(log.error);
     return session;
   }
 
@@ -110,7 +111,7 @@ export class AgentStateManager {
     const session = this.state.sessions.find(s => s.id === id);
     if (!session) return null;
     Object.assign(session, updates, { updatedAt: Date.now() });
-    this.save().catch(console.error);
+    this.save().catch(log.error);
     return session;
   }
 
@@ -120,7 +121,7 @@ export class AgentStateManager {
       session.steps.push(step);
       session.currentStep = step.timestamp ? Math.max(session.currentStep, 1) : session.currentStep;
       session.updatedAt = Date.now();
-      this.save().catch(console.error);
+      this.save().catch(log.error);
     }
   }
 
@@ -129,7 +130,7 @@ export class AgentStateManager {
     if (session) {
       session.toolCalls.push(toolCall);
       session.updatedAt = Date.now();
-      this.save().catch(console.error);
+      this.save().catch(log.error);
     }
   }
 
@@ -151,7 +152,7 @@ export class AgentStateManager {
     if (session) {
       session.status = status;
       session.updatedAt = Date.now();
-      this.save().catch(console.error);
+      this.save().catch(log.error);
     }
   }
 
@@ -160,7 +161,7 @@ export class AgentStateManager {
     if (session) {
       session.status = 'paused';
       session.updatedAt = Date.now();
-      this.save().catch(console.error);
+      this.save().catch(log.error);
     }
   }
 
@@ -169,7 +170,7 @@ export class AgentStateManager {
     if (session) {
       session.status = 'running';
       session.updatedAt = Date.now();
-      this.save().catch(console.error);
+      this.save().catch(log.error);
       return session;
     }
     return null;
@@ -180,13 +181,13 @@ export class AgentStateManager {
     if (this.state.lastSessionId === id) {
       this.state.lastSessionId = this.state.sessions[this.state.sessions.length - 1]?.id || null;
     }
-    this.save().catch(console.error);
+    this.save().catch(log.error);
   }
 
   clearAll(): void {
     this.state.sessions = [];
     this.state.lastSessionId = null;
-    this.save().catch(console.error);
+    this.save().catch(log.error);
   }
 }
 

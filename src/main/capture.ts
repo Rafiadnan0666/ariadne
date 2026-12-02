@@ -1,6 +1,7 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import { app, BrowserWindow } from 'electron'
+import { log } from './safe-logger'
 
 /**
  * Scripted UI capture used to generate the screenshots in the README and to
@@ -102,7 +103,7 @@ export async function runDemo(frameDirectory: string, getWindow: () => BrowserWi
     window = getWindow()
   }
   if (!window) {
-    console.error('[demo] no window available')
+    log.error('[demo] no window available')
     app.quit()
     return
   }
@@ -173,7 +174,7 @@ export async function runDemo(frameDirectory: string, getWindow: () => BrowserWi
       path.join(frameDirectory, 'meta.json'),
       JSON.stringify({ frames: frame, seconds, fps: frame / seconds }, null, 2)
     )
-    console.log(`[demo] ${frame} frames over ${seconds}s`)
+    log.log(`[demo] ${frame} frames over ${seconds}s`)
     await run(
       window,
       `window.electronAPI.ai.getProviders().then((list) => Promise.all(list.map((p) => window.electronAPI.ai.removeProvider(p.id))))`
@@ -192,7 +193,7 @@ export async function runCapture(directory: string, getWindow: () => BrowserWind
     window = getWindow()
   }
   if (!window) {
-    console.error('[capture] no window available')
+    log.error('[capture] no window available')
     app.quit()
     return
   }
@@ -200,7 +201,7 @@ export async function runCapture(directory: string, getWindow: () => BrowserWind
   const save = async (name: string) => {
     const image = await window!.webContents.capturePage()
     fs.writeFileSync(path.join(directory, name), image.toPNG())
-    console.log(`[capture] ${name}`)
+    log.log(`[capture] ${name}`)
   }
 
   // Let the new tab page, fonts and icons settle.
@@ -236,7 +237,7 @@ export async function runCapture(directory: string, getWindow: () => BrowserWind
       slots
     }))`
   )
-  console.log('[capture] providers after add:', JSON.stringify(providerCheck))
+  log.log('[capture] providers after add:', JSON.stringify(providerCheck))
   await save('06-provider-added.png')
 
   // Direct IPC check so a UI-only regression cannot hide a backend failure.
@@ -252,7 +253,7 @@ export async function runCapture(directory: string, getWindow: () => BrowserWind
       defaultModel: 'capture-model'
     }).then(() => 'ok').catch((e) => 'error: ' + String(e))`
   )
-  console.log('[capture] direct addProvider:', direct)
+  log.log('[capture] direct addProvider:', direct)
 
   // Full settings --------------------------------------------------------
   await click(window, '[aria-label="Toggle AI sidebar"]')
@@ -281,7 +282,7 @@ export async function runCapture(directory: string, getWindow: () => BrowserWind
       window,
       `window.electronAPI.tab.getAll().then((tabs) => tabs.map((t) => ({ title: t.title, url: t.url, loading: t.loading })))`
     )
-    console.log('[capture] tab after navigation:', JSON.stringify(tabState))
+    log.log('[capture] tab after navigation:', JSON.stringify(tabState))
     await save('09-web-page.png')
   }
 

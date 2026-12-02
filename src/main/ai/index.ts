@@ -1,6 +1,7 @@
 import { app } from 'electron';
 import Store from 'electron-store';
 import { ProviderRegistry, providerRegistry, ProviderConfig, ProviderType, ModelSlot, ModelMetadata } from './registry';
+import { log } from '../safe-logger';
 import { storeCredential, getCredential, maskApiKey } from './credentials';
 import { pageExtractor, PageExtractor } from './context/PageExtractor';
 import { embeddingStore, EmbeddingStore } from './context/EmbeddingStore';
@@ -94,7 +95,7 @@ export class AISystem {
             await this.registry.addProvider(providerConfig);
           }
         } catch (e) {
-          console.error(`[AI] Failed to register ${providerConfig.id}:`, e);
+          log.error(`[AI] Failed to register ${providerConfig.id}:`, e);
         }
       }
     }
@@ -151,7 +152,7 @@ export class AISystem {
               await this.registry.addProvider(providerConfig);
             }
           } catch (e) {
-            console.error(`[AI] Failed to register ${providerConfig.id}:`, e);
+            log.error(`[AI] Failed to register ${providerConfig.id}:`, e);
           }
         }
       }
@@ -184,7 +185,7 @@ export class AISystem {
           if (!config.defaultModel) config.defaultModel = discovered[0].id;
         }
       } catch (e) {
-        console.warn('[AI] Auto model discovery failed:', e);
+        log.warn('[AI] Auto model discovery failed:', e);
       }
     }
 
@@ -239,7 +240,7 @@ export class AISystem {
     try {
       return await this.registry.discoverModels(tempConfig, apiKey);
     } catch (e) {
-      console.error('discoverModels failed:', e);
+      log.error('discoverModels failed:', e);
       return [];
     }
   }

@@ -1,5 +1,6 @@
 import * as path from 'path'
 import { app, webContents } from 'electron'
+import { log } from './safe-logger'
 import * as SQLite from 'sqlite3'
 
 /**
@@ -73,11 +74,11 @@ export async function init(): Promise<void> {
       getDb().all('PRAGMA integrity_check', (error, rows) => error ? reject(error) : resolve(rows as any))
     })
     if (integrity && integrity[0] && integrity[0].integrity_check !== 'ok') {
-      console.error('[tabs] Database corruption detected:', integrity[0].integrity_check)
+      log.error('[tabs] Database corruption detected:', integrity[0].integrity_check)
       // Could trigger backup/recovery here
     }
   } catch (e) {
-    console.warn('[tabs] Integrity check failed:', e)
+    log.warn('[tabs] Integrity check failed:', e)
   }
 
   await run(`
@@ -192,7 +193,7 @@ export async function closeTab(id: string, windowId?: number): Promise<string | 
         Date.now(),
       ])
     } catch (error) {
-      console.error('Failed to persist closed tab:', error)
+      log.error('Failed to persist closed tab:', error)
     }
   }
   closedTabs.unshift({
