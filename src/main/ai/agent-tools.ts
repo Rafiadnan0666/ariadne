@@ -621,7 +621,7 @@ export async function executeAgentTool(
       }
 
       case 'screenshot': {
-        let target = wc;
+        const target = wc;
         const selector = args.selector ? String(args.selector) : '';
         if (selector) {
           const rect = (await runScript(

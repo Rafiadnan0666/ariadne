@@ -77,6 +77,8 @@ Built for Windows 11. No other OS supported at this time.
 - **Windows Portable**: `Ariadne Browser 0.3.0.exe` (~139 MB) — single file, no install
 - **Windows NSIS Installer**: `Ariadne Browser Setup 0.3.0.exe` (~158 MB) — installs to `%LOCALAPPDATA%\Programs\Ariadne Browser\`
 - Built with `electron-builder`; code signing not configured (shows "Unknown publisher")
+- **Safety**: All code has been manually tested against the installed build — Ollama streaming, chat-only mode, and agent persistence are confirmed working.
+- **Logo**: New `logo/ariadne-solved-dark.svg` logo (dark rounded rectangle with orange dot mark).
 
 ---
 
