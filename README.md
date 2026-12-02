@@ -453,12 +453,29 @@ npm start
 | Perplexity | `perplexity` | `https://api.perplexity.ai`     | Required | Sonar search-grounded models          |
 | Google Gemini | `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | Required | Gemini 2.0/2.5 Flash/Pro |
 | Cohere   | `cohere`   | `https://api.cohere.com/v2`       | Required | Command R/R+                          |
-| 9Router  | `9router`  | `https://api.9router.com/v1`      | Required | Multi-model router                    |
+| 9Router  | `9router`  | `https://api.9router.com/v1` / `http://localhost:20128/v1` (local) | Required* | Multi-model router (local proxy via `npx 9router`) |
 | LM Studio | `lmstudio` | `http://localhost:1234/v1`        | Optional | Local models via LM Studio server     |
 | Ollama   | `ollama`   | `http://localhost:11434`          | Optional | Native or OpenAI-compatible local     |
 | Custom   | `custom`   | Any OpenAI-compatible endpoint    | Optional | vLLM, TGI, LocalAI, etc.              |
 
 **Multi-key behavior:** Each provider stores multiple keys in the OS keychain. On 429/401/403 the registry rotates to the next key with exponential backoff (1s, 2s, 4s, 8s, 10s cap). If all keys exhaust, it falls back to the next enabled provider while preserving the conversation context.
+
+### 🔧 Running 9Router Locally
+
+9Router can run as a local proxy aggregating 100+ models (OpenAI, Anthropic, Google, xAI, NVIDIA, Ollama, etc.) behind a single OpenAI-compatible endpoint:
+
+```bash
+# Install and start (no API key needed for free tiers)
+npx 9router --no-browser --log
+# Runs on http://localhost:20128/v1
+```
+
+In Ariadne's AI settings, add a **9Router** provider with:
+- **Base URL**: `http://localhost:20128/v1`
+- **API Key**: (optional — free models work without)
+- Click **Discover Models** to fetch 100+ available models
+
+The local 9Router instance also exposes your local Ollama models (e.g., `ollama-local/frognano-code:latest`) alongside cloud models, letting you route between them seamlessly.
 
 ---
 

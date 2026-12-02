@@ -17,7 +17,7 @@ export class NineRouterProvider extends BaseProvider {
   }
 
   protected getDefaultBaseUrl(): string {
-    return 'https://api.9router.com/v1';
+    return 'http://localhost:20128/v1';
   }
 
   protected getAuthHeaders(): Record<string, string> {

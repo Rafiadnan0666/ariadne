@@ -120,7 +120,7 @@ const TYPE_DEFAULTS: Record<string, { name: string; baseUrl: string }> = {
   perplexity: { name: 'Perplexity', baseUrl: 'https://api.perplexity.ai' },
   gemini: { name: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' },
   cohere: { name: 'Cohere', baseUrl: 'https://api.cohere.com/v2' },
-  '9router': { name: '9Router', baseUrl: 'https://api.9router.com/v1' },
+  '9router': { name: '9Router', baseUrl: 'http://localhost:20128/v1' },
   lmstudio: { name: 'LM Studio (local)', baseUrl: 'http://localhost:1234/v1' },
   ollama: { name: 'Ollama (local)', baseUrl: 'http://localhost:11434' },
   custom: { name: 'Custom', baseUrl: '' },

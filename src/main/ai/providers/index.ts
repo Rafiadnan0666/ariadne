@@ -96,7 +96,7 @@ export function getDefaultConfig(type: ProviderType): Partial<ProviderConfig> {
     perplexity: { baseUrl: 'https://api.perplexity.ai', timeout: 60000 },
     gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', timeout: 60000 },
     cohere: { baseUrl: 'https://api.cohere.com/v2', timeout: 60000 },
-    '9router': { baseUrl: 'https://api.9router.com/v1', timeout: 60000 },
+    '9router': { baseUrl: 'http://localhost:20128/v1', timeout: 60000 },
     lmstudio: { baseUrl: 'http://localhost:1234/v1', timeout: 120000 },
     ollama: { baseUrl: 'http://localhost:11434', timeout: 120000 },
     custom: { timeout: 60000 },
