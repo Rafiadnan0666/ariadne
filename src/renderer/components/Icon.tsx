@@ -33,6 +33,7 @@ export type IconName =
   | 'alert'
   | 'bot'
   | 'alert-triangle'
+  | 'logo'
 
 const PATHS: Record<IconName, React.ReactNode> = {
   back: <polyline points="15 18 9 12 15 6" />,
@@ -209,6 +210,15 @@ const PATHS: Record<IconName, React.ReactNode> = {
       <path d="M12 3 22 20H2L12 3Z" />
       <line x1="12" y1="9" x2="12" y2="14" />
       <circle cx="12" cy="17" r="0.6" fill="currentColor" stroke="none" />
+    </>
+  ),
+  logo: (
+    <>
+      <rect x="2" y="2" width="20" height="20" rx="4" fill="#14122B" stroke="#F4EFE6" strokeWidth="0.8"/>
+      <circle cx="12" cy="8" r="5" fill="none" stroke="#F4EFE6" strokeWidth="1.2"/>
+      <circle cx="12" cy="16" r="3" fill="none" stroke="#F4EFE6" strokeWidth="1.2"/>
+      <circle cx="12" cy="12" r="1.5" fill="#FF6B4A"/>
+      <path d="M12 20 V17 A12 12 0 0 1 12 5 V9 A8 8 0 0 1 12 15 V12" fill="none" stroke="#FF6B4A" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round"/>
     </>
   ),
 }

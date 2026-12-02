@@ -78,6 +78,10 @@ interface ChatSidebarProps {
   activeTab: TabDTO | null
   isPrivate: boolean
   width: number
+  height: number
+  position: 'left' | 'right' | 'top' | 'bottom' | 'detached'
+  onPositionChange: (pos: 'left' | 'right' | 'top' | 'bottom' | 'detached') => void
+  onDetach: () => void
   onOpenTab: (tabId: string) => void
   onOpenContext: () => void
   onOpenSettings: () => void
@@ -156,6 +160,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   activeTab,
   isPrivate,
   width,
+  height,
+  position,
+  onPositionChange,
+  onDetach,
   onOpenTab,
   onOpenContext,
   onOpenSettings,
@@ -819,12 +827,21 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               ? 'Nothing to read'
               : 'Page context off'
 
+  const sidebarStyle: React.CSSProperties = {
+    width: position === 'left' || position === 'right' ? width : undefined,
+    height: position === 'top' || position === 'bottom' ? height : undefined,
+    minWidth: position === 'left' || position === 'right' ? 320 : undefined,
+    maxWidth: position === 'left' || position === 'right' ? 620 : undefined,
+    minHeight: position === 'top' || position === 'bottom' ? 200 : undefined,
+    maxHeight: position === 'top' || position === 'bottom' ? 500 : undefined,
+  }
+
   return (
-    <aside className="ai-sidebar" style={{ width }} aria-label="Ariadne AI assistant">
-      <header className="ai-header">
+    <aside className={`ai-sidebar ai-sidebar-${position}`} style={sidebarStyle} aria-label="Ariadne AI assistant">
+      <header className="ai-header" onPointerDown={(e) => e.stopPropagation()}>
         <div className="ai-title">
           <span className="ai-title-mark">
-            <Icon name="sparkle" size={14} />
+            <Icon name="logo" size={16} />
           </span>
           <div>
             <strong>Ask Ariadne</strong>
@@ -856,6 +873,22 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
             title="AI settings"
           >
             <Icon name="settings" size={15} />
+          </button>
+          <select
+            className="ai-position-select"
+            value={position}
+            onChange={(e) => onPositionChange(e.target.value as any)}
+            title="Sidebar position"
+            aria-label="Sidebar position"
+          >
+            <option value="left">Left</option>
+            <option value="right">Right</option>
+            <option value="top">Top</option>
+            <option value="bottom">Bottom</option>
+            <option value="detached">Detached</option>
+          </select>
+          <button className="icon-btn" onClick={onDetach} title="Detach sidebar into separate window">
+            <Icon name="external" size={15} />
           </button>
           <button className="icon-btn" onClick={onClose} title="Close AI sidebar (Ctrl+Shift+A)">
             <Icon name="close" size={15} />
@@ -1246,7 +1279,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         {messages.length === 0 && (
           <div className="ai-welcome">
             <div className="ai-welcome-mark">
-              <Icon name="sparkle" size={18} />
+              <Icon name="logo" size={20} />
             </div>
             <h3>What are you reading?</h3>
             <p>

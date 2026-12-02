@@ -82,6 +82,13 @@ export default function App() {
     const saved = Number(window.localStorage.getItem('ariadne.aiWidth'))
     return Number.isFinite(saved) && saved >= 320 && saved <= 620 ? saved : 390
   })
+  const [aiHeight, setAiHeight] = useState(() => {
+    const saved = Number(window.localStorage.getItem('ariadne.aiHeight'))
+    return Number.isFinite(saved) && saved >= 200 && saved <= 500 ? saved : 300
+  })
+  const [aiPosition, setAiPosition] = useState<'left' | 'right' | 'top' | 'bottom' | 'detached'>(() => {
+    return (window.localStorage.getItem('ariadne.aiPosition') as any) || 'right'
+  })
   const [contextOpen, setContextOpen] = useState(false)
   const [downloadsOpen, setDownloadsOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -102,10 +109,12 @@ export default function App() {
   const viewStackRef = useRef<HTMLDivElement | null>(null)
   const activeIdRef = useRef<string | null>(null)
   const aiWidthRef = useRef(aiWidth)
+  const aiHeightRef = useRef(aiHeight)
   const shortcutRef = useRef<(action: string) => void>(() => undefined)
 
   activeIdRef.current = activeId
   aiWidthRef.current = aiWidth
+  aiHeightRef.current = aiHeight
 
   const activeTab = tabs.find((tab) => tab.id === activeId) || null
   const activeEngine = getSearchEngine(settings.defaultSearchEngine)
@@ -644,21 +653,43 @@ export default function App() {
   const beginResize = useCallback((event: React.PointerEvent) => {
     event.preventDefault()
     const startX = event.clientX
+    const startY = event.clientY
     const startWidth = aiWidthRef.current
+    const startHeight = aiHeightRef.current
+    const isVertical = aiPosition === 'left' || aiPosition === 'right'
     const onMove = (moveEvent: PointerEvent) => {
-      const next = Math.min(620, Math.max(320, startWidth + (startX - moveEvent.clientX)))
-      setAiWidth(next)
+      if (isVertical) {
+        const next = Math.min(620, Math.max(320, startWidth + (startX - moveEvent.clientX)))
+        setAiWidth(next)
+      } else {
+        const next = Math.min(500, Math.max(200, startHeight + (moveEvent.clientY - startY)))
+        setAiHeight(next)
+      }
     }
     const onUp = () => {
       document.removeEventListener('pointermove', onMove)
       document.removeEventListener('pointerup', onUp)
-      window.localStorage.setItem('ariadne.aiWidth', String(aiWidthRef.current))
+      if (isVertical) {
+        window.localStorage.setItem('ariadne.aiWidth', String(aiWidthRef.current))
+      } else {
+        window.localStorage.setItem('ariadne.aiHeight', String(aiHeightRef.current))
+      }
       document.body.classList.remove('resizing')
     }
     document.body.classList.add('resizing')
     document.addEventListener('pointermove', onMove)
     document.addEventListener('pointerup', onUp)
-  }, [])
+  }, [aiPosition])
+
+  // Persist aiPosition and aiHeight
+  useEffect(() => {
+    window.localStorage.setItem('ariadne.aiPosition', aiPosition)
+  }, [aiPosition])
+  useEffect(() => {
+    if (aiPosition === 'top' || aiPosition === 'bottom') {
+      window.localStorage.setItem('ariadne.aiHeight', String(aiHeight))
+    }
+  }, [aiHeight, aiPosition])
 
   const getActiveSelection = useCallback(async (): Promise<string | undefined> => {
     try {
@@ -1018,7 +1049,14 @@ export default function App() {
             )}
           </div>
 
-          {aiOpen && <div className="ai-resizer" onPointerDown={beginResize} role="separator" aria-orientation="vertical" />}
+          {aiOpen && (
+            <div
+              className={`ai-resizer ai-resizer-${aiPosition}`}
+              onPointerDown={beginResize}
+              role="separator"
+              aria-orientation={aiPosition === 'left' || aiPosition === 'right' ? 'vertical' : 'horizontal'}
+            />
+          )}
 
           <ChatSidebar
             isOpen={aiOpen}
@@ -1026,6 +1064,12 @@ export default function App() {
             activeTab={activeTab}
             isPrivate={isPrivate}
             width={aiWidth}
+            height={aiHeight}
+            position={aiPosition}
+            onPositionChange={setAiPosition}
+            onDetach={() => {
+              window.electronAPI.ai.detachSidebar?.()
+            }}
             onOpenTab={(id) => {
               setContextOpen(false)
               void switchTab(id)
