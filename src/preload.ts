@@ -10,12 +10,18 @@ const EVENT_CHANNELS = new Set([
   'shortcut',
   'permission-request',
   'settings-updated',
+  'dns-restart-required',
+  'toast',
   'history-cleared',
   'ai:stream-chunk',
   'ai:agent:step',
   'ai:agent:tool-call',
   'ai:agent:tool-result',
+  'ai:detached-context',
+  'ai:detached-closed',
+  'open-settings',
   'memory-stats',
+  'safe-browsing-warning',
 ])
 
 function invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T> {
@@ -173,6 +179,12 @@ const ai = {
   approveTool: (toolCallId: string, approved: boolean) => invoke<any>('ai:agent:approve', toolCallId, approved),
   onAgentStep: (callback: (step: any) => void) => on('ai:agent:step', callback),
   onAgentToolCall: (callback: (payload: { toolCall: any; preview: string; requiresApproval: boolean }) => void) => on('ai:agent:tool-call', callback),
+  // Detached AI window
+  detachSidebar: () => invoke<{ success: boolean }>('ai:detach-sidebar'),
+  reattachSidebar: () => invoke<{ success: boolean }>('ai:reattach-sidebar'),
+  getDetachedContext: () => invoke<{ tab: any | null; isPrivate: boolean }>('ai:detached:context'),
+  openDetachedTab: (tabId: string) => invoke<void>('ai:detached:open-tab', tabId),
+  openDetachedSettings: () => invoke<void>('ai:detached:open-settings'),
   // Agent session persistence
   createAgentSession: (modelId: string, request: string, messages: any[], maxSteps: number, tabId: string, windowId: number) =>
     invoke<any>('ai:agent:session:create', modelId, request, messages, maxSteps, tabId, windowId),
@@ -238,6 +250,7 @@ const appApi = {
   openExternal: (url: string) => invoke<void>('app:open-external', url),
   clearBrowsingData: (options?: { history?: boolean; cookies?: boolean; cache?: boolean; permissions?: boolean }) =>
     invoke<boolean>('privacy:clear-data', options),
+  chooseFolder: () => invoke<string | null>('app:choose-folder'),
 }
 
 contextBridge.exposeInMainWorld('electronAPI', {

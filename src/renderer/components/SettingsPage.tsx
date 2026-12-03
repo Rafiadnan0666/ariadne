@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import type { AppInfoDTO, AppSettingsDTO, SearchEngineDTO } from '../types'
 import { Icon, type IconName } from './Icon'
+import { Logo } from './Logo'
 
 export type SettingsSection =
   | 'general'
@@ -19,8 +20,8 @@ interface SettingsPageProps {
   settings: AppSettingsDTO
   searchEngines: SearchEngineDTO[]
   appInfo: AppInfoDTO | null
-  onSave: (patch: Partial<AppSettingsDTO>) => Promise<void>
-  onClearData: (options: { history?: boolean; cookies?: boolean; cache?: boolean; permissions?: boolean }) => Promise<void>
+  onSave: (patch: Partial<AppSettingsDTO>) => Promise<boolean>
+  onClearData: (options: { history?: boolean; cookies?: boolean; cache?: boolean; permissions?: boolean }) => Promise<boolean>
   onOpenAI: () => void
 }
 
@@ -78,16 +79,29 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [section, setSection] = useState<SettingsSection>(initialSection)
   const [draft, setDraft] = useState<AppSettingsDTO>(settings)
   const [saving, setSaving] = useState(false)
-  const [status, setStatus] = useState<{ kind: 'info' | 'error' | 'success'; text: string } | null>(null)
+  const [status, setStatus] = useState<{ kind: 'info' | 'error' | 'success' | 'warning'; text: string } | null>(null)
   const [clearOptions, setClearOptions] = useState({ history: true, cookies: false, cache: true, permissions: false })
+  const previousSettings = useRef(settings)
 
   useEffect(() => {
-    if (isOpen) {
-      setSection(initialSection)
-      setDraft(settings)
-      setStatus(null)
-    }
-  }, [isOpen, initialSection, settings])
+    if (!isOpen) return
+    setSection(initialSection)
+    setDraft(settings)
+    setStatus(null)
+    // `settings` is intentionally omitted: reopening or jumping to a section
+    // should reset the form, but background settings updates must not discard
+    // unsaved edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, initialSection])
+
+  // Keep a clean form in sync when settings change elsewhere (for example the
+  // AI sidebar toggle) without overwriting edits the user is still making.
+  useEffect(() => {
+    const previous = previousSettings.current
+    previousSettings.current = settings
+    if (!isOpen) return
+    setDraft((current) => (JSON.stringify(current) === JSON.stringify(previous) ? settings : current))
+  }, [settings, isOpen])
 
   const dirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(settings), [draft, settings])
 
@@ -99,8 +113,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setSaving(true)
     setStatus(null)
     try {
-      await onSave(draft)
-      setStatus({ kind: 'success', text: 'Settings saved.' })
+      const ok = await onSave(draft)
+      setStatus(
+        ok
+          ? { kind: 'success', text: 'Settings saved. Changes that can apply immediately are already active.' }
+          : { kind: 'error', text: 'Settings could not be saved. Check the notification for details.' }
+      )
     } catch (error) {
       setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
     } finally {
@@ -113,8 +131,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setSaving(true)
     setStatus(null)
     try {
-      await onClearData(clearOptions)
-      setStatus({ kind: 'success', text: 'Selected data cleared.' })
+      const ok = await onClearData(clearOptions)
+      setStatus(
+        ok
+          ? { kind: 'success', text: 'Selected data cleared.' }
+          : { kind: 'error', text: 'Could not clear the selected data. Check the notification for details.' }
+      )
     } catch (error) {
       setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
     } finally {
@@ -307,7 +329,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <label className="toggle-row">
                   <span>
                     <strong>DNS over HTTPS (DoH)</strong>
-                    <small>Encrypt DNS queries via your chosen DNS provider. Prevents ISP snooping on domains you visit.</small>
+                    <small>Encrypt DNS queries via your chosen DNS provider. Prevents ISP snooping on domains you visit. Restart required to apply.</small>
                   </span>
                   <input
                     type="checkbox"
@@ -449,6 +471,30 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       onChange={(event) => patch({ passwordBreachCheck: event.target.checked })}
                     />
                   </label>
+                  <button
+                    className="secondary-btn small"
+                    onClick={async () => {
+                      if (!settings.passwordBreachCheck) {
+                        setStatus({ kind: 'warning', text: 'Enable password breach checking first' })
+                        return
+                      }
+                      const password = window.prompt('Enter password to check for breaches:')
+                      if (!password) return
+                      try {
+                        setStatus({ kind: 'info', text: 'Checking...' })
+                        const result = await window.electronAPI.security.checkPassword(password)
+                        if (result.breached) {
+                          setStatus({ kind: 'error', text: `Password found in ${(result.count).toLocaleString()} breaches!` })
+                        } else {
+                          setStatus({ kind: 'success', text: 'Password not found in any breach database.' })
+                        }
+                      } catch (error) {
+                        setStatus({ kind: 'error', text: String(error) })
+                      }
+                    }}
+                  >
+                    <Icon name="shield" size={13} /> Check password now
+                  </button>
                 </div>
 
                 <div className="settings-subsection">
@@ -493,6 +539,32 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
                 <div className="settings-subsection">
                   <h4>Downloads</h4>
+                  <label className="field">
+                    <span>Download folder</span>
+                    <div className="inline-field">
+                      <input
+                        value={draft.downloadPath}
+                        onChange={(event) => patch({ downloadPath: event.target.value })}
+                        placeholder="System Downloads folder"
+                      />
+                      <button
+                        className="secondary-btn small"
+                        onClick={() => {
+                          void window.electronAPI.app
+                            .chooseFolder()
+                            .then((folder) => {
+                              if (folder) patch({ downloadPath: folder })
+                            })
+                            .catch((error) => {
+                              setStatus({ kind: 'error', text: `Could not choose a folder: ${String(error)}` })
+                            })
+                        }}
+                      >
+                        <Icon name="folder" size={13} /> Browse…
+                      </button>
+                    </div>
+                    <small>Saved downloads go to this folder. Leave empty to use the system Downloads folder.</small>
+                  </label>
                   <label className="toggle-row">
                     <span>
                       <strong>Scan downloads for malware</strong>
@@ -567,7 +639,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <h3>About Ariadne</h3>
                 <div className="about-block">
                   <span className="about-mark">
-                    <Icon name="sparkle" size={22} />
+                    <Logo size={30} withBackground />
                   </span>
                   <div>
                     <strong>Ariadne Browser</strong>

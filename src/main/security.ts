@@ -1,8 +1,14 @@
-import { session, Session, app, safeStorage } from 'electron'
+import { session, Session, app, safeStorage, BrowserWindow } from 'electron'
 import * as path from 'path'
 import * as fs from 'fs'
 import { getSettings } from './index'
 import { log } from './safe-logger'
+
+function broadcast(channel: string, payload?: unknown): void {
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (!window.isDestroyed()) window.webContents.send(channel, payload)
+  }
+}
 
 // --- Types ---
 export type SafeBrowsingMode = 'enhanced' | 'standard' | 'none'
@@ -157,7 +163,7 @@ function hashUrlPrefix(url: string, prefixSize: number = 4): string {
   return hash.substring(0, prefixSize)
 }
 
-export function checkUrlSafe(url: string): Promise<{ safe: boolean; threatType?: string }> {
+export async function checkUrlSafe(url: string): Promise<{ safe: boolean; threatType?: string }> {
   return new Promise((resolve) => {
     const cfg = getSbConfig()
     if (cfg.safeBrowsing === 'none') return resolve({ safe: true })
@@ -195,34 +201,320 @@ export function checkUrlSafe(url: string): Promise<{ safe: boolean; threatType?:
   })
 }
 
-// --- HTTPS-Only Mode ---
-export function applyHttpsOnly(ses: Session, enabled: boolean): void {
-  if (!enabled) return
+// --- HTTPS-Only, DNT, ad/tracker blocking and insecure warnings ------------
+// Electron allows a single webRequest listener per event per session. These
+// used to register separately and overwrite one another (enabling HTTPS-only
+// silently disabled ad blocking, and the security headers replaced the HTTP
+// warning listener). Register once and read the current settings per request
+// so every toggle in Settings takes effect immediately.
+const configuredNetworkSessions = new WeakSet<Session>()
+const liveSessions = new Set<Session>()
 
-  ses.webRequest.onBeforeRequest(
-    { urls: ['http://*/*'] },
-    (details, callback) => {
-      const url = details.url.replace('http://', 'https://')
-      callback({ redirectURL: url })
-    }
+function isPrivateHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase()
+  return (
+    host === 'localhost' ||
+    host === '::1' ||
+    host.endsWith('.localhost') ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
   )
 }
 
-// --- Insecure Site Warnings ---
-export function applyInsecureWarnings(ses: Session, enabled: boolean, warnPrivate: boolean): void {
-  if (!enabled) return
+function hostMatches(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`)
+}
 
-  ses.webRequest.onHeadersReceived(
-    { urls: ['http://*/*'] },
-    (details, callback) => {
-      const isPrivate = details.url.includes('localhost') || details.url.includes('127.0.0.1') || details.url.includes('192.168.') || details.url.includes('10.') || details.url.includes('172.16.')
-      if (isPrivate && !warnPrivate) {
-        return callback({ cancel: false })
-      }
-      log.warn('[Security] Insecure HTTP navigation:', details.url)
-      callback({ cancel: false })
+const TRACKER_HOSTS = new Set([
+  'google-analytics.com',
+  'googletagmanager.com',
+  'googletagservices.com',
+  'connect.facebook.net',
+  'pixel.facebook.com',
+  'an.facebook.com',
+  'bat.bing.com',
+  'clarity.ms',
+  'analytics.yahoo.com',
+  'analytics.twitter.com',
+  'chartbeat.com',
+  'chartbeat.net',
+  'clicktale.net',
+  'conviva.com',
+  'demdex.net',
+  'everesttech.net',
+  'exelator.com',
+  'hotjar.com',
+  'mixpanel.com',
+  'segment.com',
+  'segment.io',
+  'amplitude.com',
+  'heap.io',
+  'fullstory.com',
+  'logrocket.com',
+  'mouseflow.com',
+  'crazyegg.com',
+  'optimizely.com',
+  'newrelic.com',
+  'nr-data.net',
+  'sentry.io',
+  'adobedtm.com',
+  'omniture.com',
+  '2o7.net',
+  'imrworldwide.com',
+  'comscore.com',
+  'scorecardresearch.com',
+  'quantserve.com',
+  'quantcast.com',
+  'krxd.net',
+  'bluekai.com',
+  'tidaltv.com',
+  'tynt.com',
+  'nielsen.com',
+  'omtrdc.net',
+])
+
+function isTrackerDomain(domain: string): boolean {
+  for (const tracker of TRACKER_HOSTS) {
+    if (hostMatches(domain, tracker)) return true
+  }
+  return false
+}
+
+// Host-level fallback used by the live webRequest handler. EasyList is still
+// downloaded for Chromium's declarative rules where available, but Electron
+// sessions do not consistently expose declarativeNetRequest, so the built-in
+// set keeps blocking predictable across platforms.
+const FALLBACK_BLOCKED_DOMAINS: string[] = [
+  'doubleclick.net',
+  'google-analytics.com',
+  'googlesyndication.com',
+  'adservice.google.com',
+  'pagead2.googlesyndication.com',
+  'analytics.google.com',
+  'googleadservices.com',
+  'googletagmanager.com',
+  'googletagservices.com',
+  'pagead1.googlesyndication.com',
+  'pagead3.googlesyndication.com',
+  'connect.facebook.net',
+  'pixel.facebook.com',
+  'an.facebook.com',
+  'bat.bing.com',
+  'clarity.ms',
+  'ads.yahoo.com',
+  'analytics.yahoo.com',
+  'ads.twitter.com',
+  'analytics.twitter.com',
+  'amazon-adsystem.com',
+  'aax.amazon-adsystem.com',
+  'outbrain.com',
+  'taboola.com',
+  'trc.taboola.com',
+  'criteo.com',
+  'static.criteo.net',
+  'rubiconproject.com',
+  'fastlane.rubiconproject.com',
+  'pubmatic.com',
+  'image6.pubmatic.com',
+  'openx.net',
+  'us.openx.net',
+  'appnexus.com',
+  'ib.adnxs.com',
+  'casalemedia.com',
+  'as.casalemedia.com',
+  'adnxs.com',
+  'adroll.com',
+  'adsrvr.org',
+  'adtechus.com',
+  'advertising.com',
+  'bidswitch.net',
+  'bluekai.com',
+  'chartbeat.com',
+  'chartbeat.net',
+  'clicktale.net',
+  'connatix.com',
+  'contextweb.com',
+  'conviva.com',
+  'demdex.net',
+  'dotomi.com',
+  'everesttech.net',
+  'exelator.com',
+  'exoclick.com',
+  'indexexchange.com',
+  'insightexpressai.com',
+  'krxd.net',
+  'liverail.com',
+  'mathtag.com',
+  'mediamath.com',
+  'mediaplex.com',
+  'moatads.com',
+  'mopub.com',
+  'nexac.com',
+  'nielsen.com',
+  'omtrdc.net',
+  'quantserve.com',
+  'quantcast.com',
+  'revsci.net',
+  'rfihub.com',
+  'scorecardresearch.com',
+  'serving-sys.com',
+  'sharethrough.com',
+  'smartadserver.com',
+  'sonobi.com',
+  'spotxchange.com',
+  'teads.tv',
+  'tidaltv.com',
+  'turn.com',
+  'tynt.com',
+  'undertone.com',
+  'unrulymedia.com',
+  'valueclick.com',
+  'yieldmanager.com',
+  'zedo.com',
+  'zeta-global.com',
+  'hotjar.com',
+  'mixpanel.com',
+  'segment.com',
+  'segment.io',
+  'amplitude.com',
+  'heap.io',
+  'fullstory.com',
+  'logrocket.com',
+  'mouseflow.com',
+  'crazyegg.com',
+  'optimizely.com',
+  'newrelic.com',
+  'nr-data.net',
+  'sentry.io',
+  'adobedtm.com',
+  'omniture.com',
+  '2o7.net',
+  'imrworldwide.com',
+  'comscore.com',
+]
+
+function isBlockedHost(host: string, cfg: SecurityConfig): boolean {
+  for (const domain of FALLBACK_BLOCKED_DOMAINS) {
+    if (!hostMatches(host, domain)) continue
+    const tracker = isTrackerDomain(domain)
+    return tracker ? cfg.blockTrackers : cfg.blockAds
+  }
+  return false
+}
+
+function isAllowlisted(host: string, referrer?: string): boolean {
+  let referrerHost = ''
+  if (referrer) {
+    try {
+      referrerHost = new URL(referrer).hostname.toLowerCase()
+    } catch {
+      referrerHost = ''
     }
+  }
+  return allowlist.some(
+    (site) => hostMatches(host, site) || (referrerHost !== '' && hostMatches(referrerHost, site))
   )
+}
+
+function installNetworkHandlers(ses: Session): void {
+  if (configuredNetworkSessions.has(ses)) return
+  configuredNetworkSessions.add(ses)
+  liveSessions.add(ses)
+
+  ses.webRequest.onBeforeSendHeaders((details, callback) => {
+    if (getSettings().doNotTrack) details.requestHeaders['DNT'] = '1'
+    callback({ requestHeaders: details.requestHeaders })
+  })
+
+  ses.webRequest.onBeforeRequest((details, callback) => {
+    try {
+      const cfg = getSettings()
+      const url = new URL(details.url)
+
+      // Safe Browsing check (enhanced mode blocks, standard mode warns)
+      if (cfg.safeBrowsing !== 'none' && (url.protocol === 'http:' || url.protocol === 'https:')) {
+        checkUrlSafe(details.url).then(({ safe, threatType }) => {
+          if (!safe) {
+            log.warn(`[SafeBrowsing] Blocked ${threatType}: ${details.url}`)
+            callback({ cancel: true })
+            // Notify renderer to show warning page
+            broadcast('safe-browsing-warning', { url: details.url, threatType })
+            return
+          }
+          // Continue with other checks
+          continueRequestChecks(details, cfg, callback)
+        }).catch(() => continueRequestChecks(details, cfg, callback))
+        return
+      }
+
+      continueRequestChecks(details, cfg, callback)
+    } catch {
+      callback({})
+    }
+  })
+
+  ses.webRequest.onHeadersReceived((details, callback) => {
+    try {
+      const cfg = getSettings()
+      if (cfg.warnInsecure && details.url.startsWith('http://')) {
+        const host = new URL(details.url).hostname
+        if (!isPrivateHostname(host)) log.warn('[Security] Insecure HTTP navigation:', details.url)
+      }
+    } catch {
+      /* ignore malformed URLs in the warning path */
+    }
+
+    const responseHeaders = details.responseHeaders || {}
+    if (!responseHeaders['X-Content-Type-Options']) responseHeaders['X-Content-Type-Options'] = ['nosniff']
+    if (!responseHeaders['Referrer-Policy']) responseHeaders['Referrer-Policy'] = ['strict-origin-when-cross-origin']
+    if (!responseHeaders['Content-Security-Policy']) {
+      responseHeaders['Content-Security-Policy'] = [
+        [
+          "default-src 'self' data: blob:;",
+          "script-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:;",
+          "style-src 'self' 'unsafe-inline' data:;",
+          "img-src 'self' data: blob:;",
+          "font-src 'self' data:;",
+          "connect-src 'self' data: blob: https: wss:;",
+          "frame-src 'self' data:;",
+          "media-src 'self' data: blob:;",
+          "worker-src 'self' blob:;",
+        ].join(' '),
+      ]
+    }
+    callback({ responseHeaders })
+  })
+}
+
+function continueRequestChecks(details: Electron.OnBeforeRequestListenerDetails, cfg: SecurityConfig, callback: (response: { cancel?: boolean; redirectURL?: string }) => void): void {
+  if (cfg.httpsOnly && details.url.startsWith('http://')) {
+    const url = new URL(details.url)
+    if (!isPrivateHostname(url.hostname)) {
+      callback({ redirectURL: `https://${details.url.slice('http://'.length)}` })
+      return
+    }
+  }
+
+  if ((cfg.blockAds || cfg.blockTrackers) && !isAllowlisted(new URL(details.url).hostname.toLowerCase(), details.referrer)) {
+    if (isBlockedHost(new URL(details.url).hostname.toLowerCase(), cfg)) {
+      callback({ cancel: true })
+      return
+    }
+  }
+
+  callback({})
+}
+
+// --- HTTPS-Only Mode ---
+export function applyHttpsOnly(ses: Session, _enabled?: boolean): void {
+  installNetworkHandlers(ses)
+}
+
+// --- Insecure Site Warnings ---
+export function applyInsecureWarnings(ses: Session, _enabled?: boolean, _warnPrivate?: boolean): void {
+  installNetworkHandlers(ses)
 }
 
 // --- Ad/Tracker Blocking (declarativeNetRequest) ---
@@ -241,11 +533,12 @@ let ruleIdCounter = 1
 let allowlist: string[] = []
 
 export async function initAdBlocker(ses: Session): Promise<void> {
-  const cfg = getSbConfig()
-  if (!cfg.blockAds && !cfg.blockTrackers) return
-
+  // Always install and load the rules: the request handler checks the live
+  // blockAds/blockTrackers settings, so turning either toggle back on must not
+  // require an app restart.
+  installNetworkHandlers(ses)
   await loadAllowlist()
-  await loadAdBlockRules()
+  if (adblockRules.length === 0) await loadAdBlockRules()
   await applyAdBlockRules(ses)
 }
 
@@ -428,12 +721,14 @@ function applyAllowlistExceptions(rules: any[]): any[] {
 export async function refreshAdBlockLists(): Promise<void> {
   await downloadAndParseLists()
   await saveAdBlockRules()
-  
-  // Re-apply to all sessions
-  for (const state of (global as any).windows?.values() || []) {
+
+  // Re-apply declarative rules to every session we have configured.
+  for (const ses of liveSessions) {
     try {
-      await applyAdBlockRules(session.fromPartition(state.partition))
-    } catch {}
+      await applyAdBlockRules(ses)
+    } catch {
+      // Session may have been destroyed while the app was shutting down.
+    }
   }
 }
 
@@ -441,150 +736,6 @@ async function saveAdBlockRules(): Promise<void> {
   fs.writeFileSync(ADBLOCK_RULES_FILE, JSON.stringify({ rules: adblockRules, nextId: ruleIdCounter }))
 }
 
-function applyWebRequestAdBlock(ses: Session): void {
-  const blockedDomains = [
-    // Google
-    'doubleclick.net',
-    'google-analytics.com',
-    'googlesyndication.com',
-    'adservice.google.com',
-    'pagead2.googlesyndication.com',
-    'analytics.google.com',
-    'googleadservices.com',
-    'googletagmanager.com',
-    'googletagservices.com',
-    'pagead1.googlesyndication.com',
-    'pagead3.googlesyndication.com',
-    // Facebook
-    'connect.facebook.net',
-    'pixel.facebook.com',
-    'facebook.com/tr',
-    'an.facebook.com',
-    // Microsoft
-    'bat.bing.com',
-    'clarity.ms',
-    // Yahoo
-    'ads.yahoo.com',
-    'analytics.yahoo.com',
-    // Twitter/X
-    'ads.twitter.com',
-    'analytics.twitter.com',
-    // Amazon
-    'amazon-adsystem.com',
-    'aax.amazon-adsystem.com',
-    // Outbrain/Taboola
-    'outbrain.com',
-    'taboola.com',
-    'trc.taboola.com',
-    // Criteo
-    'criteo.com',
-    'static.criteo.net',
-    // Rubicon
-    'rubiconproject.com',
-    'fastlane.rubiconproject.com',
-    // Pubmatic
-    'pubmatic.com',
-    'image6.pubmatic.com',
-    // OpenX
-    'openx.net',
-    'us.openx.net',
-    // AppNexus
-    'appnexus.com',
-    'ib.adnxs.com',
-    // Casale Media
-    'casalemedia.com',
-    'as.casalemedia.com',
-    // Other ad networks
-    'adnxs.com',
-    'adroll.com',
-    'adsrvr.org',
-    'adtechus.com',
-    'advertising.com',
-    'bidswitch.net',
-    'bluekai.com',
-    'chartbeat.com',
-    'chartbeat.net',
-    'clicktale.net',
-    'connatix.com',
-    'contextweb.com',
-    'conviva.com',
-    'demdex.net',
-    'dotomi.com',
-    'everesttech.net',
-    'exelator.com',
-    'exoclick.com',
-    'indexexchange.com',
-    'insightexpressai.com',
-    'krxd.net',
-    'liverail.com',
-    'mathtag.com',
-    'mediamath.com',
-    'mediaplex.com',
-    'moatads.com',
-    'mopub.com',
-    'nexac.com',
-    'nielsen.com',
-    'omtrdc.net',
-    'quantserve.com',
-    'quantcast.com',
-    'revsci.net',
-    'rfihub.com',
-    'scorecardresearch.com',
-    'serving-sys.com',
-    'sharethrough.com',
-    'smartadserver.com',
-    'sonobi.com',
-    'spotxchange.com',
-    'teads.tv',
-    'tidaltv.com',
-    'turn.com',
-    'tynt.com',
-    'undertone.com',
-    'unrulymedia.com',
-    'valueclick.com',
-    'yieldmanager.com',
-    'zedo.com',
-    'zeta-global.com',
-    // Analytics
-    'hotjar.com',
-    'mixpanel.com',
-    'segment.com',
-    'segment.io',
-    'amplitude.com',
-    'heap.io',
-    'fullstory.com',
-    'logrocket.com',
-    'mouseflow.com',
-    'crazyegg.com',
-    'optimizely.com',
-    'newrelic.com',
-    'nr-data.net',
-    'sentry.io',
-    // Trackers
-    'adobedtm.com',
-    'omniture.com',
-    '2o7.net',
-    'imrworldwide.com',
-    'comscore.com',
-    'scorecardresearch.com',
-  ]
-
-  ses.webRequest.onBeforeRequest((details, callback) => {
-    try {
-      const url = new URL(details.url)
-      const host = url.hostname.toLowerCase()
-      const isBlocked = blockedDomains.some((domain) => host === domain || host.endsWith('.' + domain))
-      if (isBlocked) {
-        callback({ cancel: true })
-        return
-      }
-      callback({ cancel: false })
-    } catch {
-      callback({ cancel: false })
-    }
-  })
-  log.log(`[AdBlock] webRequest fallback active for ${blockedDomains.length} domains on session`)
-}
 async function applyAdBlockRules(ses: Session): Promise<void> {
   if (adblockRules.length === 0) return
 
@@ -611,9 +762,6 @@ async function applyAdBlockRules(ses: Session): Promise<void> {
   } catch (e) {
     log.error('[AdBlock] Failed to apply rules:', e)
   }
-
-  // Always apply webRequest-based blocking (works on all sessions including custom partitions)
-  applyWebRequestAdBlock(ses)
 }
 
 // --- Download Scanning ---
@@ -657,29 +805,7 @@ export async function checkPasswordBreach(password: string): Promise<{ breached:
 
 // --- Security Headers ---
 export function applySecurityHeaders(ses: Session): void {
-  ses.webRequest.onHeadersReceived((details, callback) => {
-    const responseHeaders = details.responseHeaders || {}
-
-    // Only add missing security headers, don't override site's CSP/X-Frame-Options
-    // which could break embedded frames (sign-in, payment widgets)
-    if (!responseHeaders['Content-Security-Policy']) {
-      responseHeaders['Content-Security-Policy'] = ["default-src 'self' https: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: data:; style-src 'self' 'unsafe-inline' https: data:; img-src 'self' https: data: blob:; font-src 'self' https: data:; connect-src 'self' https: wss: ws:; frame-src 'self' https:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self';"]
-    }
-    if (!responseHeaders['X-Frame-Options']) {
-      responseHeaders['X-Frame-Options'] = ['SAMEORIGIN']
-    }
-    if (!responseHeaders['X-Content-Type-Options']) {
-      responseHeaders['X-Content-Type-Options'] = ['nosniff']
-    }
-    if (!responseHeaders['Referrer-Policy']) {
-      responseHeaders['Referrer-Policy'] = ['strict-origin-when-cross-origin']
-    }
-    if (!responseHeaders['Permissions-Policy']) {
-      responseHeaders['Permissions-Policy'] = ['accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()']
-    }
-
-    callback({ responseHeaders })
-  })
+  installNetworkHandlers(ses)
 }
 
 // --- Cleanup ---

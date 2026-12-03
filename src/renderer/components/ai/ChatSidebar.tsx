@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ModelInfoDTO, ProviderConfigDTO, TabDTO } from '../../types'
 import { Icon } from '../Icon'
+import { Logo } from '../Logo'
 
 type ModelSlot = 'fastBrowsing' | 'research' | 'reasoning' | 'coding' | 'verification'
+
+export type SidebarPosition = 'left' | 'right' | 'top' | 'bottom'
 
 const SLOTS: Array<{ id: ModelSlot; label: string; hint: string }> = [
   { id: 'fastBrowsing', label: 'Fast', hint: 'Quick lookups and summaries' },
@@ -79,9 +82,11 @@ interface ChatSidebarProps {
   isPrivate: boolean
   width: number
   height: number
-  position: 'left' | 'right' | 'top' | 'bottom' | 'detached'
-  onPositionChange: (pos: 'left' | 'right' | 'top' | 'bottom' | 'detached') => void
+  position: SidebarPosition
+  onPositionChange: (pos: SidebarPosition) => void
   onDetach: () => void
+  /** Rendered as the contents of a standalone detached AI window. */
+  windowed?: boolean
   onOpenTab: (tabId: string) => void
   onOpenContext: () => void
   onOpenSettings: () => void
@@ -164,6 +169,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   position,
   onPositionChange,
   onDetach,
+  windowed = false,
   onOpenTab,
   onOpenContext,
   onOpenSettings,
@@ -192,6 +198,9 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const [extractError, setExtractError] = useState('')
   const [extractNonce, setExtractNonce] = useState(0)
   const [showSettings, setShowSettings] = useState(false)
+  const [showDockBar, setShowDockBar] = useState(false)
+  const [compact, setCompact] = useState(false)
+  const sidebarRef = useRef<HTMLElement | null>(null)
   const [showProviderForm, setShowProviderForm] = useState(false)
   const [showAutoConfig, setShowAutoConfig] = useState(false)
   const [autoConfig, setAutoConfig] = useState({
@@ -230,6 +239,30 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   useEffect(() => {
     scrollToBottom()
   }, [messages, scrollToBottom])
+
+  // Short top/bottom docks cannot fit the full welcome block. Track the real
+  // panel height so the compact layout also adapts to resized and detached
+  // windows instead of assuming a particular dock position.
+  // Reopening after a detach should not resurrect the previous dock menu.
+  useEffect(() => {
+    if (isOpen) setShowDockBar(false)
+  }, [isOpen])
+
+  useEffect(() => {
+    if (!isOpen) return
+    const element = sidebarRef.current
+    if (!element || typeof ResizeObserver === 'undefined') return
+    const update = (height: number) => {
+      setCompact(height > 0 && height < 480)
+    }
+    update(element.getBoundingClientRect().height)
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (entry) update(entry.contentRect.height)
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [isOpen])
 
   const refreshAi = useCallback(async () => {
     try {
@@ -827,21 +860,28 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               ? 'Nothing to read'
               : 'Page context off'
 
-  const sidebarStyle: React.CSSProperties = {
-    width: position === 'left' || position === 'right' ? width : undefined,
-    height: position === 'top' || position === 'bottom' ? height : undefined,
-    minWidth: position === 'left' || position === 'right' ? 320 : undefined,
-    maxWidth: position === 'left' || position === 'right' ? 620 : undefined,
-    minHeight: position === 'top' || position === 'bottom' ? 200 : undefined,
-    maxHeight: position === 'top' || position === 'bottom' ? 500 : undefined,
-  }
+  const sidebarStyle: React.CSSProperties = windowed
+    ? { width: '100%', height: '100%', minWidth: 0, maxWidth: 'none' }
+    : {
+        width: position === 'left' || position === 'right' ? width : undefined,
+        height: position === 'top' || position === 'bottom' ? height : undefined,
+        minWidth: position === 'left' || position === 'right' ? 320 : undefined,
+        maxWidth: position === 'left' || position === 'right' ? 620 : undefined,
+        minHeight: position === 'top' || position === 'bottom' ? 240 : undefined,
+        maxHeight: position === 'top' || position === 'bottom' ? 500 : undefined,
+      }
 
   return (
-    <aside className={`ai-sidebar ai-sidebar-${position}`} style={sidebarStyle} aria-label="Ariadne AI assistant">
-      <header className="ai-header" onPointerDown={(e) => e.stopPropagation()}>
+    <aside
+      ref={sidebarRef}
+      className={`ai-sidebar ai-sidebar-${position} ${windowed ? 'ai-sidebar-window' : ''} ${compact ? 'ai-compact' : ''}`}
+      style={sidebarStyle}
+      aria-label="Ariadne AI assistant"
+    >
+      <header className="ai-header">
         <div className="ai-title">
           <span className="ai-title-mark">
-            <Icon name="logo" size={16} />
+            <Logo size={22} withBackground />
           </span>
           <div>
             <strong>Ask Ariadne</strong>
@@ -864,8 +904,13 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           >
             <Icon name={agentMode ? 'bot' : 'bot'} size={15} />
           </button>
-          <button className="icon-btn" onClick={onOpenContext} title="Cross-tab context">
-            <Icon name="panel" size={15} />
+          <button
+            className="icon-btn"
+            onClick={onOpenContext}
+            title="Cross-tab context"
+            aria-label="Cross-tab context"
+          >
+            <Icon name="layers" size={15} />
           </button>
           <button
             className={`icon-btn ${showSettings ? 'active' : ''}`}
@@ -874,27 +919,63 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           >
             <Icon name="settings" size={15} />
           </button>
-          <select
-            className="ai-position-select"
-            value={position}
-            onChange={(e) => onPositionChange(e.target.value as any)}
-            title="Sidebar position"
-            aria-label="Sidebar position"
-          >
-            <option value="left">Left</option>
-            <option value="right">Right</option>
-            <option value="top">Top</option>
-            <option value="bottom">Bottom</option>
-            <option value="detached">Detached</option>
-          </select>
-          <button className="icon-btn" onClick={onDetach} title="Detach sidebar into separate window">
-            <Icon name="external" size={15} />
-          </button>
-          <button className="icon-btn" onClick={onClose} title="Close AI sidebar (Ctrl+Shift+A)">
+          {!windowed && (
+            <button
+              className={`icon-btn ${showDockBar ? 'active' : ''}`}
+              onClick={() => setShowDockBar((open) => !open)}
+              title="Dock and window options"
+              aria-label="Dock and window options"
+              aria-expanded={showDockBar}
+            >
+              <Icon name="layout" size={15} />
+            </button>
+          )}
+          {windowed && (
+            <button
+              className="icon-btn active"
+              onClick={onDetach}
+              title="Dock back into the browser window"
+              aria-label="Dock sidebar"
+            >
+              <Icon name="dock" size={15} />
+            </button>
+          )}
+          <button className="icon-btn" onClick={onClose} title={windowed ? 'Close AI window' : 'Close AI sidebar (Ctrl+Shift+A)'}>
             <Icon name="close" size={15} />
           </button>
         </div>
       </header>
+
+      {showDockBar && !windowed && (
+        <div className="ai-dock-bar">
+          <span className="ai-dock-label">Dock</span>
+          <div className="ai-dock-options" role="group" aria-label="Dock position">
+            {(['left', 'right', 'top', 'bottom'] as SidebarPosition[]).map((dock) => (
+              <button
+                key={dock}
+                className={`ai-dock-option ${position === dock ? 'active' : ''}`}
+                onClick={() => {
+                  onPositionChange(dock)
+                  setShowDockBar(false)
+                }}
+                aria-pressed={position === dock}
+              >
+                {dock[0].toUpperCase() + dock.slice(1)}
+              </button>
+            ))}
+          </div>
+          <button
+            className="ai-dock-option ai-dock-detach"
+            onClick={() => {
+              setShowDockBar(false)
+              onDetach()
+            }}
+            title="Open in a separate window"
+          >
+            <Icon name="external" size={12} /> Window
+          </button>
+        </div>
+      )}
 
       {agentMode && agentTools.length > 0 && (
         <div className="ai-agent-tools-bar" title="Available agent tools">
@@ -1279,7 +1360,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         {messages.length === 0 && (
           <div className="ai-welcome">
             <div className="ai-welcome-mark">
-              <Icon name="logo" size={20} />
+              <Logo size={28} withBackground />
             </div>
             <h3>What are you reading?</h3>
             <p>

@@ -3,6 +3,8 @@ import Store from 'electron-store'
 import { EventEmitter } from 'events'
 import * as fs from 'fs'
 import * as path from 'path'
+import * as crypto from 'crypto'
+import { log } from './safe-logger'
 
 export interface DownloadRecord {
   id: string
@@ -19,6 +21,7 @@ export interface DownloadRecord {
   paused?: boolean
   isDangerous?: boolean
   isPrivate?: boolean
+  scanResult?: 'clean' | 'malicious' | 'suspicious' | 'error'
 }
 
 const RISKY_EXTENSIONS = new Set([
@@ -37,8 +40,37 @@ const RISKY_EXTENSIONS = new Set([
   '.appimage',
 ])
 
+// Known malicious file hashes (SHA-256) - in production, load from local DB or API
+const KNOWN_MALICIOUS_HASHES = new Set<string>([
+  // Add known bad hashes here - for demo, empty
+])
+
 function isRisky(filename: string): boolean {
   return RISKY_EXTENSIONS.has(path.extname(filename).toLowerCase())
+}
+
+async function scanFile(filePath: string): Promise<'clean' | 'malicious' | 'suspicious' | 'error'> {
+  try {
+    const hash = crypto.createHash('sha256')
+    const stream = fs.createReadStream(filePath)
+    for await (const chunk of stream) {
+      hash.update(chunk)
+    }
+    const fileHash = hash.digest('hex')
+
+    if (KNOWN_MALICIOUS_HASHES.has(fileHash)) {
+      return 'malicious'
+    }
+
+    // Check extension risk
+    if (isRisky(filePath)) {
+      return 'suspicious'
+    }
+
+    return 'clean'
+  } catch {
+    return 'error'
+  }
 }
 
 function uniquePath(directory: string, filename: string): string {
@@ -67,6 +99,7 @@ export class DownloadManager extends EventEmitter {
   private records: DownloadRecord[] = []
   private counter = 0
   private directory = ''
+  private scanEnabled = true
   private readonly sessions = new Map<boolean, Session>()
 
   constructor() {
@@ -83,6 +116,10 @@ export class DownloadManager extends EventEmitter {
 
   setDirectory(directory: string): void {
     if (directory && fs.existsSync(directory)) this.directory = directory
+  }
+
+  setScanEnabled(enabled: boolean): void {
+    this.scanEnabled = enabled
   }
 
   getDirectory(): string {
@@ -195,7 +232,7 @@ export class DownloadManager extends EventEmitter {
       mimeType: item.getMimeType(),
       filePath: savePath,
       canResume: item.canResume(),
-      isDangerous: isRisky(filename),
+      isDangerous: this.scanEnabled && isRisky(filename),
       isPrivate,
     }
 
@@ -217,7 +254,7 @@ export class DownloadManager extends EventEmitter {
       this.emitUpdate(current)
     })
 
-    item.once('done', (_event, state) => {
+    item.once('done', async (_event, state) => {
       const current = this.records.find((candidate) => candidate.id === id)
       this.items.delete(id)
       if (!current) return
@@ -227,6 +264,20 @@ export class DownloadManager extends EventEmitter {
       current.endTime = Date.now()
       current.paused = false
       current.canResume = state === 'interrupted' && item.canResume()
+
+      // Scan downloaded file if enabled
+      if (this.scanEnabled && state === 'completed' && current.filePath && fs.existsSync(current.filePath)) {
+        try {
+          current.scanResult = await scanFile(current.filePath)
+          if (current.scanResult === 'malicious') {
+            log.warn(`[Downloads] Malicious file detected: ${current.filePath}`)
+            // Could auto-delete here, but let user decide
+          }
+        } catch {
+          current.scanResult = 'error'
+        }
+      }
+
       this.persist()
       this.emitUpdate(current)
     })

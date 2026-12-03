@@ -152,6 +152,11 @@ declare global {
         onAgentToolCall: (
           callback: (payload: { toolCall: any; preview: string; requiresApproval: boolean }) => void
         ) => () => void
+        detachSidebar: () => Promise<{ success: boolean }>
+        reattachSidebar: () => Promise<{ success: boolean }>
+        getDetachedContext: () => Promise<{ tab: TabDTO | null; isPrivate: boolean }>
+        openDetachedTab: (tabId: string) => Promise<void>
+        openDetachedSettings: () => Promise<void>
       }
       memory: {
         getConfig: () => Promise<any>
@@ -196,6 +201,7 @@ declare global {
           cache?: boolean
           permissions?: boolean
         }) => Promise<boolean>
+        chooseFolder: () => Promise<string | null>
       }
       document: {
         open: (filePath: string) => Promise<any>

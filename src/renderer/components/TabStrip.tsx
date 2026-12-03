@@ -1,6 +1,7 @@
 import React, { useCallback, useRef, useState } from 'react'
 import type { TabDTO } from '../types'
 import { Icon } from './Icon'
+import { Logo } from './Logo'
 
 interface TabStripProps {
   tabs: TabDTO[]
@@ -157,10 +158,7 @@ export const TabStrip: React.FC<TabStripProps> = ({
     <aside className="tab-rail">
       <div className="rail-brand">
         <span className="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.7">
-            <circle cx="12" cy="12" r="3.2" />
-            <path d="M12 2v4M12 18v4M2 12h4M18 12h4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M19.1 4.9l-2.8 2.8M7.7 16.3l-2.8 2.8" />
-          </svg>
+          <Logo size={26} withBackground />
         </span>
         <span className="brand-text">
           <strong>Ariadne</strong>

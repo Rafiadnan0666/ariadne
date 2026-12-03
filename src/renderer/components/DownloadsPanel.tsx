@@ -206,6 +206,12 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
                       <Icon name="alert" size={11} /> Potentially unsafe file
                     </div>
                   )}
+                  {download.scanResult && (
+                    <div className={`download-scan-result ${download.scanResult}`}>
+                      <Icon name={download.scanResult === 'clean' ? 'check' : download.scanResult === 'malicious' ? 'alert' : 'help'} size={11} />
+                      Scan: {download.scanResult === 'clean' ? 'Clean' : download.scanResult === 'malicious' ? 'MALICIOUS' : download.scanResult === 'suspicious' ? 'Suspicious' : 'Error'}
+                    </div>
+                  )}
                 </div>
                 <div className="download-actions">
                   {download.state === 'progressing' &&

@@ -30,6 +30,7 @@ export interface DownloadDTO {
   paused?: boolean
   isDangerous?: boolean
   isPrivate?: boolean
+  scanResult?: 'clean' | 'malicious' | 'suspicious' | 'error'
 }
 
 export interface BookmarkDTO {

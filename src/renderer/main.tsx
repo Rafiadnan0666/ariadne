@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactDOM from 'react-dom/client'
-import { ChatSidebar } from './components/ai/ChatSidebar'
+import { ChatSidebar, type SidebarPosition } from './components/ai/ChatSidebar'
 import { TabStrip } from './components/TabStrip'
 import { AddressBar } from './components/AddressBar'
 import { BookmarksBar } from './components/BookmarksBar'
@@ -10,6 +10,7 @@ import { SettingsPage, type SettingsSection } from './components/SettingsPage'
 import { NewTabPage } from './components/NewTabPage'
 import { ContextPicker } from '../ui/sidebar/context-picker/ContextPicker'
 import { Icon } from './components/Icon'
+import { Logo } from './components/Logo'
 import { getSearchEngine, resolveNavigationInput, SEARCH_ENGINES } from '../shared/search-engines'
 import type {
   AddressSuggestion,
@@ -24,6 +25,9 @@ import type {
 import './styles.css'
 
 const NEW_TAB = 'about:blank'
+const AI_POSITIONS: SidebarPosition[] = ['left', 'right', 'top', 'bottom']
+const AI_DEFAULT_WIDTH = 390
+const AI_DEFAULT_HEIGHT = 300
 const DEFAULT_SETTINGS: AppSettingsDTO = {
   theme: 'dark',
   accentColor: '#7aa2f7',
@@ -35,9 +39,9 @@ const DEFAULT_SETTINGS: AppSettingsDTO = {
   doNotTrack: true,
   clearOnExit: false,
   dnsOverHttps: true,
-  dnsProvider: 'cloudflare',
+  dnsProvider: 'google',
   safeBrowsing: 'standard',
-  httpsOnly: true,
+  httpsOnly: false,
   warnInsecure: true,
   passwordBreachCheck: true,
   blockAds: true,
@@ -64,6 +68,22 @@ function errorMessage(error: unknown): string {
   return String(error)
 }
 
+function useAppearance(settings: AppSettingsDTO): void {
+  useEffect(() => {
+    const root = document.documentElement
+    const media = window.matchMedia('(prefers-color-scheme: light)')
+    const applyTheme = () => {
+      const useLight = settings.theme === 'light' || (settings.theme === 'system' && media.matches)
+      root.dataset.theme = useLight ? 'light' : 'dark'
+    }
+    applyTheme()
+    root.dataset.density = settings.density
+    root.style.setProperty('--accent', settings.accentColor)
+    if (settings.theme === 'system') media.addEventListener('change', applyTheme)
+    return () => media.removeEventListener('change', applyTheme)
+  }, [settings.theme, settings.density, settings.accentColor])
+}
+
 export default function App() {
   const [tabs, setTabs] = useState<TabDTO[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
@@ -80,15 +100,17 @@ export default function App() {
   const [aiOpen, setAiOpen] = useState(false)
   const [aiWidth, setAiWidth] = useState(() => {
     const saved = Number(window.localStorage.getItem('ariadne.aiWidth'))
-    return Number.isFinite(saved) && saved >= 320 && saved <= 620 ? saved : 390
+    return Number.isFinite(saved) && saved >= 320 && saved <= 620 ? saved : AI_DEFAULT_WIDTH
   })
   const [aiHeight, setAiHeight] = useState(() => {
     const saved = Number(window.localStorage.getItem('ariadne.aiHeight'))
-    return Number.isFinite(saved) && saved >= 200 && saved <= 500 ? saved : 300
+    return Number.isFinite(saved) && saved >= 240 && saved <= 500 ? saved : AI_DEFAULT_HEIGHT
   })
-  const [aiPosition, setAiPosition] = useState<'left' | 'right' | 'top' | 'bottom' | 'detached'>(() => {
-    return (window.localStorage.getItem('ariadne.aiPosition') as any) || 'right'
+  const [aiPosition, setAiPosition] = useState<SidebarPosition>(() => {
+    const saved = window.localStorage.getItem('ariadne.aiPosition') as SidebarPosition | null
+    return saved && AI_POSITIONS.includes(saved) ? saved : 'right'
   })
+  const [preDetachPosition, setPreDetachPosition] = useState<SidebarPosition | null>(null)
   const [contextOpen, setContextOpen] = useState(false)
   const [downloadsOpen, setDownloadsOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -209,6 +231,13 @@ export default function App() {
         setLoadError(payload)
       }),
       window.electronAPI.on('settings-updated', (next: AppSettingsDTO) => setSettings(next)),
+      window.electronAPI.on('dns-restart-required', () => notify('DNS settings changed — restart Ariadne to apply', 'warning')),
+      window.electronAPI.on('safe-browsing-warning', (payload: { url: string; threatType: string }) => {
+        notify(`Safe Browsing blocked ${payload.threatType}: ${payload.url}`, 'error')
+      }),
+      window.electronAPI.on('toast', (payload: { text: string; kind?: 'info' | 'success' | 'error' | 'warning' }) => {
+        if (payload?.text) notify(payload.text, payload.kind ?? 'info')
+      }),
       window.electronAPI.on('download-updated', (download: DownloadDTO) => {
         setDownloads((current) => {
           const index = current.findIndex((entry) => entry.id === download.id)
@@ -227,25 +256,24 @@ export default function App() {
         setPermission(request)
       }),
       window.electronAPI.on('shortcut', (action: string) => shortcutRef.current(action)),
+      window.electronAPI.on('ai:detached-closed', () => {
+        if (preDetachPosition) setAiPosition(preDetachPosition)
+        setPreDetachPosition(null)
+        setAiOpen(true)
+        void window.electronAPI.settings.set({ aiSidebarOpen: true }).catch(() => undefined)
+        notify('AI sidebar reattached', 'info')
+      }),
+      window.electronAPI.on('open-settings', (section: SettingsSection) => {
+        setSettingsSection(section === 'ai' ? 'ai' : 'general')
+        setSettingsOpen(true)
+      }),
       window.electronAPI.memory?.onStats?.((stats: any) => setMemoryStats(stats)),
     ].filter((unsubscribe): unsubscribe is () => void => typeof unsubscribe === 'function')
     return () => unsubscribers.forEach((unsubscribe) => unsubscribe())
   }, [])
 
   // Apply appearance settings -------------------------------------------
-  useEffect(() => {
-    const root = document.documentElement
-    const media = window.matchMedia('(prefers-color-scheme: light)')
-    const applyTheme = () => {
-      const useLight = settings.theme === 'light' || (settings.theme === 'system' && media.matches)
-      root.dataset.theme = useLight ? 'light' : 'dark'
-    }
-    applyTheme()
-    root.dataset.density = settings.density
-    root.style.setProperty('--accent', settings.accentColor)
-    if (settings.theme === 'system') media.addEventListener('change', applyTheme)
-    return () => media.removeEventListener('change', applyTheme)
-  }, [settings.theme, settings.density, settings.accentColor])
+  useAppearance(settings)
 
   // Keep window title in sync -------------------------------------------
   useEffect(() => {
@@ -465,11 +493,12 @@ export default function App() {
   }, [notify, refreshClosedTabs])
 
   const updateSettings = useCallback(
-    async (patch: Partial<AppSettingsDTO>) => {
+    async (patch: Partial<AppSettingsDTO>): Promise<boolean> => {
       setSettings((current) => ({ ...current, ...patch }))
       try {
         const next = await window.electronAPI.settings.set(patch)
         setSettings((current) => ({ ...current, ...next }))
+        return true
       } catch (error) {
         notify(`Could not save settings: ${errorMessage(error)}`, 'error')
         try {
@@ -479,6 +508,7 @@ export default function App() {
         } catch {
           /* ignore */
         }
+        return false
       }
     },
     [notify]
@@ -650,46 +680,86 @@ export default function App() {
   }, [permission, findOpen, closeFind, contextOpen, downloadsOpen, historyOpen, settingsOpen])
 
   // AI sidebar resize ----------------------------------------------------
-  const beginResize = useCallback((event: React.PointerEvent) => {
-    event.preventDefault()
-    const startX = event.clientX
-    const startY = event.clientY
-    const startWidth = aiWidthRef.current
-    const startHeight = aiHeightRef.current
-    const isVertical = aiPosition === 'left' || aiPosition === 'right'
-    const onMove = (moveEvent: PointerEvent) => {
-      if (isVertical) {
-        const next = Math.min(620, Math.max(320, startWidth + (startX - moveEvent.clientX)))
-        setAiWidth(next)
-      } else {
-        const next = Math.min(500, Math.max(200, startHeight + (moveEvent.clientY - startY)))
-        setAiHeight(next)
-      }
-    }
-    const onUp = () => {
-      document.removeEventListener('pointermove', onMove)
-      document.removeEventListener('pointerup', onUp)
-      if (isVertical) {
-        window.localStorage.setItem('ariadne.aiWidth', String(aiWidthRef.current))
-      } else {
-        window.localStorage.setItem('ariadne.aiHeight', String(aiHeightRef.current))
-      }
-      document.body.classList.remove('resizing')
-    }
-    document.body.classList.add('resizing')
-    document.addEventListener('pointermove', onMove)
-    document.addEventListener('pointerup', onUp)
-  }, [aiPosition])
+  const clampAiWidth = useCallback((value: number) => Math.min(620, Math.max(320, value)), [])
+  const clampAiHeight = useCallback((value: number) => Math.min(500, Math.max(240, value)), [])
 
-  // Persist aiPosition and aiHeight
+  const persistAiSize = useCallback(() => {
+    window.localStorage.setItem('ariadne.aiWidth', String(Math.round(aiWidthRef.current)))
+    window.localStorage.setItem('ariadne.aiHeight', String(Math.round(aiHeightRef.current)))
+  }, [])
+
+  const resetAiSize = useCallback(() => {
+    setAiWidth(AI_DEFAULT_WIDTH)
+    setAiHeight(AI_DEFAULT_HEIGHT)
+    aiWidthRef.current = AI_DEFAULT_WIDTH
+    aiHeightRef.current = AI_DEFAULT_HEIGHT
+    window.localStorage.setItem('ariadne.aiWidth', String(AI_DEFAULT_WIDTH))
+    window.localStorage.setItem('ariadne.aiHeight', String(AI_DEFAULT_HEIGHT))
+  }, [])
+
+  const nudgeAiSize = useCallback(
+    (delta: number) => {
+      if (aiPosition === 'left' || aiPosition === 'right') {
+        const next = clampAiWidth(aiWidthRef.current + delta)
+        setAiWidth(next)
+        aiWidthRef.current = next
+      } else {
+        const next = clampAiHeight(aiHeightRef.current + delta)
+        setAiHeight(next)
+        aiHeightRef.current = next
+      }
+      persistAiSize()
+    },
+    [aiPosition, clampAiWidth, clampAiHeight, persistAiSize]
+  )
+
+  const beginResize = useCallback(
+    (event: React.PointerEvent) => {
+      event.preventDefault()
+      const startX = event.clientX
+      const startY = event.clientY
+      const startWidth = aiWidthRef.current
+      const startHeight = aiHeightRef.current
+      const isVertical = aiPosition === 'left' || aiPosition === 'right'
+      const onMove = (moveEvent: PointerEvent) => {
+        if (isVertical) {
+          // Dragging the divider away from its dock grows the sidebar.
+          const deltaX = aiPosition === 'left' ? moveEvent.clientX - startX : startX - moveEvent.clientX
+          const next = clampAiWidth(startWidth + deltaX)
+          setAiWidth(next)
+          aiWidthRef.current = next
+        } else {
+          const deltaY = aiPosition === 'top' ? moveEvent.clientY - startY : startY - moveEvent.clientY
+          const next = clampAiHeight(startHeight + deltaY)
+          setAiHeight(next)
+          aiHeightRef.current = next
+        }
+      }
+      const onUp = () => {
+        document.removeEventListener('pointermove', onMove)
+        document.removeEventListener('pointerup', onUp)
+        document.removeEventListener('pointercancel', onUp)
+        persistAiSize()
+        document.body.classList.remove('resizing', 'resizing-horizontal', 'resizing-vertical')
+      }
+      document.body.classList.add('resizing', isVertical ? 'resizing-vertical' : 'resizing-horizontal')
+      document.addEventListener('pointermove', onMove)
+      document.addEventListener('pointerup', onUp)
+      document.addEventListener('pointercancel', onUp)
+    },
+    [aiPosition, clampAiWidth, clampAiHeight, persistAiSize]
+  )
+
+  // Persist dock position and size across launches.
   useEffect(() => {
     window.localStorage.setItem('ariadne.aiPosition', aiPosition)
   }, [aiPosition])
   useEffect(() => {
-    if (aiPosition === 'top' || aiPosition === 'bottom') {
-      window.localStorage.setItem('ariadne.aiHeight', String(aiHeight))
-    }
-  }, [aiHeight, aiPosition])
+    window.localStorage.setItem('ariadne.aiWidth', String(Math.round(aiWidth)))
+  }, [aiWidth])
+  useEffect(() => {
+    window.localStorage.setItem('ariadne.aiHeight', String(Math.round(aiHeight)))
+  }, [aiHeight])
 
   const getActiveSelection = useCallback(async (): Promise<string | undefined> => {
     try {
@@ -810,13 +880,15 @@ export default function App() {
   }, [notify])
 
   const clearBrowsingData = useCallback(
-    async (options: { history?: boolean; cookies?: boolean; cache?: boolean; permissions?: boolean }) => {
+    async (options: { history?: boolean; cookies?: boolean; cache?: boolean; permissions?: boolean }): Promise<boolean> => {
       try {
         await window.electronAPI.app.clearBrowsingData(options)
         if (options.history !== false) await refreshHistory()
         notify('Browsing data cleared', 'success')
+        return true
       } catch (error) {
         notify(`Could not clear data: ${errorMessage(error)}`, 'error')
+        return false
       }
     },
     [notify, refreshHistory]
@@ -852,7 +924,7 @@ export default function App() {
     return (
       <div className="boot-screen">
         <span className="boot-mark">
-          <Icon name="sparkle" size={22} />
+          <Logo size={38} withBackground />
         </span>
         <span>Starting Ariadne…</span>
       </div>
@@ -1025,7 +1097,7 @@ export default function App() {
           </div>
         )}
 
-        <div className="workspace">
+        <div className={`workspace ${aiOpen ? `workspace-ai-${aiPosition}` : ''}`}>
           <div className="view-stack" ref={viewStackRef}>
             {activeTab && isNewTab(activeTab.url) && (
               <div className="ntp-layer">
@@ -1053,7 +1125,27 @@ export default function App() {
             <div
               className={`ai-resizer ai-resizer-${aiPosition}`}
               onPointerDown={beginResize}
+              onDoubleClick={resetAiSize}
+              onKeyDown={(event) => {
+                const isVertical = aiPosition === 'left' || aiPosition === 'right'
+                if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+                  event.preventDefault()
+                  nudgeAiSize(-16)
+                } else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+                  event.preventDefault()
+                  nudgeAiSize(16)
+                } else if (event.key === 'Home') {
+                  event.preventDefault()
+                  resetAiSize()
+                } else if (!isVertical && (event.key === 'Enter' || event.key === ' ')) {
+                  event.preventDefault()
+                  resetAiSize()
+                }
+              }}
               role="separator"
+              tabIndex={0}
+              title="Drag to resize · double-click to reset"
+              aria-label="Resize AI sidebar"
               aria-orientation={aiPosition === 'left' || aiPosition === 'right' ? 'vertical' : 'horizontal'}
             />
           )}
@@ -1068,7 +1160,15 @@ export default function App() {
             position={aiPosition}
             onPositionChange={setAiPosition}
             onDetach={() => {
-              window.electronAPI.ai.detachSidebar?.()
+              setPreDetachPosition(aiPosition)
+              void window.electronAPI.ai
+                .detachSidebar()
+                .then(() => {
+                  setAiOpen(false)
+                  void window.electronAPI.settings.set({ aiSidebarOpen: false }).catch(() => undefined)
+                  notify('Ariadne opened in a separate window', 'success')
+                })
+                .catch((error) => notify(`Could not detach the sidebar: ${errorMessage(error)}`, 'error'))
             }}
             onOpenTab={(id) => {
               setContextOpen(false)
@@ -1210,6 +1310,120 @@ export default function App() {
   )
 }
 
+/**
+ * Standalone window created by the AI sidebar's detach button. It shares the
+ * preload API with the browser window and resolves tab/context operations
+ * against the window that opened it, so page context and cross-tab search keep
+ * working while the panel lives in its own OS window.
+ */
+function DetachedAiWindow() {
+  const [settings, setSettings] = useState<AppSettingsDTO>(DEFAULT_SETTINGS)
+  const [activeTab, setActiveTab] = useState<TabDTO | null>(null)
+  const [isPrivate, setIsPrivate] = useState(false)
+  const [contextOpen, setContextOpen] = useState(false)
+  const [toast, setToast] = useState<{ text: string; kind: 'info' | 'error' | 'success' | 'warning' } | null>(null)
+
+  const notify = useCallback((text: string, kind: 'info' | 'error' | 'success' | 'warning' = 'info') => {
+    setToast({ text, kind })
+  }, [])
+
+  useAppearance(settings)
+
+  useEffect(() => {
+    document.title = 'Ask Ariadne — Ariadne'
+    void (async () => {
+      try {
+        const [config, detachedContext] = await Promise.all([
+          window.electronAPI.settings.get(),
+          window.electronAPI.ai.getDetachedContext(),
+        ])
+        const { searchEngines: _engines, ...rest } = config
+        setSettings({ ...DEFAULT_SETTINGS, ...rest })
+        setActiveTab(detachedContext.tab)
+        setIsPrivate(detachedContext.isPrivate)
+      } catch (error) {
+        notify(`Could not load the AI window: ${errorMessage(error)}`, 'error')
+      }
+    })()
+
+    const unsubscribeContext = window.electronAPI.on('ai:detached-context', (next: { tab: TabDTO | null; isPrivate: boolean }) => {
+      setActiveTab(next.tab)
+      setIsPrivate(next.isPrivate)
+    })
+    const unsubscribeSettings = window.electronAPI.on('settings-updated', (next: AppSettingsDTO) => {
+      const { searchEngines: _engines, ...rest } = next as AppSettingsDTO & { searchEngines?: unknown }
+      setSettings({ ...DEFAULT_SETTINGS, ...rest })
+    })
+    return () => {
+      unsubscribeContext()
+      unsubscribeSettings()
+    }
+  }, [notify])
+
+  useEffect(() => {
+    if (!toast) return
+    const timer = window.setTimeout(() => setToast(null), 4200)
+    return () => window.clearTimeout(timer)
+  }, [toast])
+
+  const getActiveSelection = useCallback(async (): Promise<string | undefined> => {
+    try {
+      const text = await window.electronAPI.tab.getSelection()
+      return typeof text === 'string' && text.trim() ? text.trim() : undefined
+    } catch {
+      return undefined
+    }
+  }, [])
+
+  const openTab = useCallback((tabId: string) => {
+    setContextOpen(false)
+    void window.electronAPI.ai.openDetachedTab(tabId).catch(() => undefined)
+  }, [])
+
+  return (
+    <div className="app detached-ai-app">
+      <ChatSidebar
+        isOpen
+        onClose={() => {
+          // Closing the detached window docks the assistant back into the
+          // browser window instead of leaving it hidden and unreachable.
+          void window.electronAPI.ai.reattachSidebar().catch(() => window.close())
+        }}
+        activeTab={activeTab}
+        isPrivate={isPrivate}
+        width={AI_DEFAULT_WIDTH}
+        height={AI_DEFAULT_HEIGHT}
+        position="right"
+        onPositionChange={() => undefined}
+        onDetach={() => {
+          void window.electronAPI.ai.reattachSidebar().catch(() => window.close())
+        }}
+        windowed
+        onOpenTab={openTab}
+        onOpenContext={() => setContextOpen(true)}
+        onOpenSettings={() => {
+          void window.electronAPI.ai.openDetachedSettings().catch(() => undefined)
+        }}
+        notify={notify}
+      />
+
+      <ContextPicker
+        isOpen={contextOpen}
+        onClose={() => setContextOpen(false)}
+        activeTabId={activeTab?.id}
+        getActiveSelection={getActiveSelection}
+        onOpenTab={openTab}
+      />
+
+      {toast && (
+        <div className={`toast toast-${toast.kind}`} role="status">
+          {toast.text}
+        </div>
+      )}
+    </div>
+  )
+}
+
 class RootErrorBoundary extends React.Component<
   { children: React.ReactNode },
   { error: Error | null }
@@ -1243,10 +1457,10 @@ class RootErrorBoundary extends React.Component<
   }
 }
 
+const isDetachedAiWindow = new URLSearchParams(window.location.search).get('aiWindow') === '1'
+
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <RootErrorBoundary>
-      <App />
-    </RootErrorBoundary>
+    <RootErrorBoundary>{isDetachedAiWindow ? <DetachedAiWindow /> : <App />}</RootErrorBoundary>
   </React.StrictMode>
 )

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Icon } from './Icon'
+import { Logo } from './Logo'
 
 interface TopSite {
   url: string
@@ -63,10 +64,7 @@ export const NewTabPage: React.FC<NewTabPageProps> = ({
       <div className="ntp-inner">
         <div className="ntp-brand">
           <span className="ntp-mark" aria-hidden="true">
-            <svg viewBox="0 0 32 32" width="30" height="30" fill="none" stroke="currentColor" strokeWidth="1.4">
-              <circle cx="16" cy="16" r="4.2" />
-              <path d="M16 2v6M16 24v6M2 16h6M24 16h6M6.1 6.1l4.2 4.2M21.7 21.7l4.2 4.2M25.9 6.1l-4.2 4.2M10.3 21.7l-4.2 4.2" />
-            </svg>
+            <Logo size={34} withBackground />
           </span>
           <div>
             <h1>{isPrivate ? 'Private browsing' : 'Ariadne'}</h1>

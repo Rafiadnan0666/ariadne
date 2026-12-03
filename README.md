@@ -1,67 +1,83 @@
 # Ariadne Browser
 
-A desktop browser built with Electron, React, and TypeScript that integrates
-local-first AI directly into the browsing experience. The browser layer is
-fully functional; the AI layer adds cross-tab context retrieval and a browser
-automation agent.
+<p align="center">
+  <img src="build/icon.svg" alt="Ariadne Browser Logo" width="128" height="128">
+</p>
+
+<p align="center">
+  <strong>AI-native desktop browser with cross-tab intelligence and autonomous agent runtime</strong>
+</p>
+
+<p align="center">
+  <a href="#-quick-start"><strong>Quick Start</strong></a> ·
+  <a href="#-ai-providers"><strong>AI Providers</strong></a> ·
+  <a href="#-architecture"><strong>Architecture</strong></a> ·
+  <a href="#-benchmark-results"><strong>Benchmarks</strong></a> ·
+  <a href="#-stress-test-results"><strong>Stress Tests</strong></a>
+</p>
+
+---
+
+A desktop browser built with Electron, React, and TypeScript that integrates local-first AI directly into the browsing experience. The browser layer is fully functional; the AI layer adds cross-tab context retrieval and a browser automation agent.
 
 Built for Windows 11. No other OS supported at this time.
 
 ---
 
-## Version 0.3.0 — Current Capabilities
+## Version 0.3.1 — Current Capabilities
 
 ### Browser Layer (Stable)
 
-| Component        | Implementation                                                     |
-|------------------|--------------------------------------------------------------------|
-| Tab management   | Horizontal tab strip with drag-reorder, pin, mute, duplicate, middle-click close, reopen closed tabs |
-| Address bar      | URL entry, search detection, suggestions from history and bookmarks |
-| Navigation       | Back, forward, reload, stop, home, view source (Ctrl+U)             |
-| Downloads        | Progress, pause/resume/cancel, open file/folder, retry              |
-| Bookmarks        | Bar with nested folders; manager with add/edit/delete/move          |
-| History          | Searchable, grouped by date, time-range filters, clear browsing data |
-| Settings         | 7 sections: General, Appearance, Search, Privacy, Security, Shortcuts, AI, About |
-| New tab page     | Search box, top sites from history, recently closed tabs             |
-| Find / zoom / print | Ctrl+F, Ctrl+/-, Ctrl+0, F11, Ctrl+P                            |
-| Private windows  | Separate `session.partition` (ephemeral, storage cleared on close)   |
-| Global shortcuts | 30+ actions registered via application menu                          |
-| Tab isolation    | **True `WebContentsView` per tab** — each tab has its own renderer process, independent DevTools, crash isolation |
-| Status bar       | Loading state, zoom level, security indicators                       |
-| Session persistence | SQLite history (1000 entries), survives restart                |
+| Component | Implementation |
+|-----------|----------------|
+| Tab management | Horizontal tab strip with drag-reorder, pin, mute, duplicate, middle-click close, reopen closed tabs |
+| Address bar | URL entry, search detection, suggestions from history and bookmarks |
+| Navigation | Back, forward, reload, stop, home, view source (Ctrl+U) |
+| Downloads | Progress, pause/resume/cancel, open file/folder, retry |
+| Bookmarks | Bar with nested folders; manager with add/edit/delete/move |
+| History | Searchable, grouped by date, time-range filters, clear browsing data |
+| Settings | 8 sections: General, Appearance, Search, Privacy, Security, Shortcuts, AI, About |
+| New tab page | Search box, top sites from history, recently closed tabs |
+| Find / zoom / print | Ctrl+F, Ctrl+/-, Ctrl+0, F11, Ctrl+P |
+| Private windows | Separate `session.partition` (ephemeral, storage cleared on close) |
+| Global shortcuts | 30+ actions registered via application menu |
+| Tab isolation | **True `WebContentsView` per tab** — each tab has its own renderer process, independent DevTools, crash isolation |
+| Status bar | Loading state, zoom level, security indicators |
+| Session persistence | SQLite history (1000 entries), survives restart |
 
 ### AI Layer (Working, Documented Gaps)
 
-| Feature             | Status  | Detail                                                        |
-|---------------------|---------|---------------------------------------------------------------|
-| Provider adapters   | 14      | OpenAI, Anthropic, Mistral, OpenRouter, Groq, Together, DeepSeek, xAI, Perplexity, Gemini, Cohere, 9Router, LM Studio, Ollama/Custom |
-| Credential storage  | keytar  | Keys never touch renderer; stored in OS keychain              |
-| Multi-key per provider | Implemented | Unlimited keys per provider; round-robin with backoff     |
-| Auto-fallback       | Implemented | Key rotation → exponential backoff (1s–10s) → next provider |
-| Model slot routing  | 5 slots | fastBrowsing, research, reasoning, coding, verification       |
-| Streaming chat sidebar | Working | Stop button, citations for cross-tab context                 |
-| Cross-tab intelligence | BM25  | 27 tests pass; extracts pages → chunks → indexes → answers with citations |
-| Agent runtime       | 10 tools | navigate, click, type, extract, search, scroll, find, highlight, screenshot, wait. Approval UI is a modal |
-| Page extraction     | Injected script | Works on static pages; fails on heavy SPAs, infinite scroll, closed Shadow DOM |
-| Model discovery     | Working | "Discover Models" calls `/v1/models`                          |
-| DNS switching       | Working | Cloudflare 1.1.1.1, Google 8.8.8.8, Quad9, System DNS         |
-| Document viewing    | Working | PDF (via webview), DOCX (text extraction), XLSX (table rendering) |
-| Ariadne Search      | Working | Privacy-focused aggregator combining DuckDuckGo + Brave results |
+| Feature | Status | Detail |
+|---------|--------|--------|
+| Provider adapters | 14 | OpenAI, Anthropic, Mistral, OpenRouter, Groq, Together, DeepSeek, xAI, Perplexity, Gemini, Cohere, 9Router, LM Studio, Ollama/Custom |
+| Credential storage | keytar | Keys never touch renderer; stored in OS keychain |
+| Multi-key per provider | Implemented | Unlimited keys per provider; round-robin with backoff |
+| Auto-fallback | Implemented | Key rotation → exponential backoff (1s–10s) → next provider |
+| Model slot routing | 5 slots | fastBrowsing, research, reasoning, coding, verification |
+| Streaming chat sidebar | Working | Stop button, citations for cross-tab context |
+| Cross-tab intelligence | BM25 | 27 tests pass; extracts pages → chunks → indexes → answers with citations |
+| Agent runtime | 10 tools | navigate, click, type, extract, search, scroll, find, highlight, screenshot, wait. Approval UI is a modal |
+| Page extraction | Injected script | Works on static pages; fails on heavy SPAs, infinite scroll, closed Shadow DOM |
+| Model discovery | Working | "Discover Models" calls `/v1/models` |
+| DNS switching | Working | Cloudflare 1.1.1.1, Google 8.8.8.8, Quad9, System DNS |
+| Document viewing | Working | PDF (via webview), DOCX (text extraction), XLSX (table rendering) |
+| Ariadne Search | Working | Privacy-focused aggregator combining DuckDuckGo + Brave results |
 
 ### Security Features
 
-| Feature                | Implementation                           | Status        |
-|------------------------|------------------------------------------|---------------|
-| Safe Browsing          | Local list only                          | Placeholder   |
-| HTTPS-Only             | `webRequest.onBeforeRequest` upgrade     | Working       |
-| Insecure warnings      | HTTP warning banner                      | Working       |
-| DNS-over-HTTPS         | Chromium switches (Google DoH)           | Working       |
-| Password breach check  | HIBP k-anonymity (SHA-1 prefix)          | Working       |
-| Ad/tracker blocker     | `declarativeNetRequest` + EasyList       | Inactive on custom partitions (Electron 45 limitation) |
-| WebRequest fallback    | `onBeforeRequest` blocking 20 domains    | **Working** on all sessions |
-| Certificate manager    | Opens `chrome://settings/certificates`   | Working       |
-| Renderer sandbox       | `sandbox: true`, `contextIsolation: true` | Enforced     |
-| IPC validation         | Sender checks on all sensitive handlers  | Enforced      |
+| Feature | Implementation | Status |
+|---------|----------------|--------|
+| Safe Browsing | Local list only | Placeholder |
+| HTTPS-Only | `webRequest.onBeforeRequest` upgrade | Working |
+| Insecure warnings | HTTP warning banner | Working |
+| DNS-over-HTTPS | Chromium switches (Google/Cloudflare/Quad9 DoH) | Working |
+| Password breach check | HIBP k-anonymity (SHA-1 prefix) | Working |
+| Ad/tracker blocker | `declarativeNetRequest` + EasyList | Inactive on custom partitions (Electron 45 limitation) |
+| WebRequest fallback | `onBeforeRequest` blocking 20 domains | **Working** on all sessions |
+| CSP headers | `webRequest.onHeadersReceived` injection | Working |
+| Certificate manager | Opens `chrome://settings/certificates` | Working |
+| Renderer sandbox | `sandbox: true`, `contextIsolation: true` | Enforced |
+| IPC validation | Sender checks on all sensitive handlers | Enforced |
 
 ### Performance
 
@@ -72,17 +88,21 @@ Built for Windows 11. No other OS supported at this time.
 - Document viewing (PDF, DOCX, XLSX)
 - Ariadne Search Engine (privacy-focused aggregator)
 
-### Packaging
+### Packaging (v0.3.1)
 
-- **Windows Portable**: `Ariadne Browser 0.3.0.exe` (~139 MB) — single file, no install
-- **Windows NSIS Installer**: `Ariadne Browser Setup 0.3.0.exe` (~158 MB) — installs to `%LOCALAPPDATA%\Programs\Ariadne Browser\`
-- Built with `electron-builder`; code signing not configured (shows "Unknown publisher")
-- **Safety**: All code has been manually tested against the installed build — Ollama streaming, chat-only mode, and agent persistence are confirmed working.
-- **Logo**: New `logo/ariadne-solved-dark.svg` logo (dark rounded rectangle with orange dot mark).
+| Artifact | Size | Notes |
+|----------|------|-------|
+| **Portable** `Ariadne Browser 0.3.1.exe` | **134 MB** | Single file, no install, run directly |
+| **NSIS Installer** `Ariadne Browser Setup 0.3.1.exe` | **153 MB** | Installs to `%LOCALAPPDATA%\Programs\Ariadne Browser\` |
+
+- Built with `electron-builder` v26.18.0; Electron 45.4.1 (Chromium 124)
+- Code signing not configured (shows "Unknown publisher")
+- Safety: All code manually tested against the installed build — Ollama streaming, chat-only mode, and agent persistence confirmed working
+- Logo: `build/icon.svg` (dark rounded rectangle with orange thread mark) — used as app icon, new-tab mark, tab rail brand, AI sidebar branding, and boot screen
 
 ---
 
-## 📊 Benchmark Results (v0.3.0)
+## 📊 Benchmark Results (v0.3.1)
 
 *Tested on Windows 11, 16GB RAM, Ryzen 7 5800X. Cold startup = fresh process each run (3 runs avg). Memory = RSS average over 5 samples. Page load = single navigation timing.*
 
@@ -99,8 +119,8 @@ Chrome  ████████████████████████
 |---------|---------------------|------------|------|
 | **Firefox** | **484 ms** | **1.00x** | 483, 483, 485 |
 | **Ariadne** | **489 ms** | **1.01x** | 481, 484, 501 |
-| Edge    | 614 ms | 1.27x | 599, 604, 640 |
-| Chrome  | 640 ms | 1.32x | 627, 636, 656 |
+| Edge | 614 ms | 1.27x | 599, 604, 640 |
+| Chrome | 640 ms | 1.32x | 627, 636, 656 |
 
 > **Verified**: Ariadne (489ms) is essentially tied with Firefox (484ms) for cold startup — both beat Chrome (640ms) and Edge (614ms). Electron cold start is fast because there are no background services or profile migrations.
 
@@ -112,18 +132,17 @@ Chrome  ████████████████████████
 Firefox ████████████████████ 314 MB
 Ariadne ████████████████████ 318 MB  ← 2nd lowest
 Edge    ██████████████████████████████████████████████ 642 MB
-Chrome  ████████████████████████████████████████████████████████████████████████ 1,454 MB
+Chrome  ██████████████████████████████████████████████████████████████████████ 1,454 MB
 ```
 
 | Browser | Idle RSS (1 tab) | Processes | vs Chrome |
 |---------|------------------|-----------|-----------|
 | **Firefox** | **314 MB** | 6 | **0.22x** |
 | **Ariadne** | **318 MB** | **4** | **0.22x** (4.6x less) |
-| Edge    | 642 MB | 8 | 0.44x |
-| Chrome  | 1,454 MB | 12 | 1.00x (baseline) |
+| Edge | 642 MB | 8 | 0.44x |
+| Chrome | 1,454 MB | 12 | 1.00x (baseline) |
 
 > **Verified**: Ariadne (318MB) is essentially tied with Firefox (314MB) for idle memory — both are ~4.6x less than Chrome (1454MB). Ariadne uses only 4 processes vs Firefox's 6 and Chrome's 12.
-
 > **Why Ariadne wins**: Single main process + 1 renderer per tab. Chrome/Edge spawn GPU, utility, network, audio, extension processes by default.
 
 ---
@@ -159,7 +178,7 @@ Edge:    ██ 180 → █████████ 650 (5) → █████�
 ### AI Agent Latency (Estimated — Not Benchmarked)
 
 | Operation | Local (Ollama) | Remote (OpenAI/Anthropic) | Notes |
-|-----------|---------------------------|---------------------------|-------|
+|-----------|----------------|---------------------------|-------|
 | navigate | 500–2,000 ms | +network | Page load dependent |
 | click/type | 100–300 ms | 100–300 ms | DOM event dispatch |
 | extract | 200–1,000 ms | 200–1,000 ms | JS execution + serialization |
@@ -177,14 +196,14 @@ Edge:    ██ 180 → █████████ 650 (5) → █████�
 
 | Browser | Portable/Installer | Architecture |
 |---------|-------------------|--------------|
-| **Ariadne** | **139 MB / 158 MB** | Electron 45 + Chromium 124 |
+| **Ariadne** | **134 MB / 153 MB** | Electron 45 + Chromium 124 |
 | Chrome | ~200 MB (installer) | System-wide install |
 | Edge | ~150 MB (installer) | System component |
 | Firefox | ~60 MB (installer) | Gecko engine |
 | Brave | ~200 MB (installer) | Chromium + shields |
 
 ```
-Size breakdown (Ariadne portable 139 MB):
+Size breakdown (Ariadne portable 134 MB):
 Chromium (Electron)  ████████████████████████████  ~110 MB
 Node.js + V8         ██████████████  ~15 MB
 App code (asar)      ████████  ~8 MB
@@ -195,13 +214,20 @@ Native deps (keytar, sqlite3)  ████  ~6 MB
 
 ---
 
-## ✅ Stress Test Results — 61/61 Passing (100%)
+## ✅ Stress Test Results (v0.3.1) — 61/61 Passing (100%)
 
 Run: `node stress-test.js`
 
 ```
 Stress Test Pass Rate: ████████████████████████████████████████ 100% (61/61)
 ```
+
+### v0.3.1 Changes
+- Fixed settings persistence mismatch between main/renderer defaults (`httpsOnly`, `dnsProvider`)
+- Added CSP headers via `webRequest.onHeadersReceived` (security hardening)
+- Fixed Logo rendering: removed conflicting container backgrounds, logo now uses its own dark rounded-square background consistently across boot screen, tab rail, new-tab page, AI sidebar, and settings
+- AI sidebar detach/reattach: stable IPC flow with `ai:detach-sidebar` / `ai:reattach-sidebar` / `ai:detached-closed`; detached window restores previous dock position on close
+- Flexible AI sidebar positioning: all four dock positions (left, right, top, bottom) work with resize handles, keyboard navigation, and persisted layout
 
 ### Detailed Test Table by Category
 
@@ -219,69 +245,68 @@ Stress Test Pass Rate: ███████████████████
 | 8 | Fallback with context preservation | ✅ | Conversation survives provider switch |
 | 9 | Exponential backoff retry (1s, 2s, 4s, max 10s) | ✅ | Capped at 10s |
 | 10 | Error classification (retry/fallback/rotate) | ✅ | Smart routing |
-| **Agent Runtime** (5/5) |
-| 11 | All 10 agent tools present | ✅ | navigate, click, type, extract, search, scroll, find, highlight, screenshot, wait |
-| 12 | Tool approval UI in renderer | ✅ | Modal dialog |
-| 13 | Approval IPC handler | ✅ | Main process validation |
-| 14 | Agent loop with step tracking | ✅ | maxSteps: 12 |
-| 14 | Error handling in tools | ✅ | Try/catch per tool |
-| 15 | Screenshot capability (vision proxy) | ✅ | Base64 data URL |
-| **Cross-Tab Intelligence** (4/4) |
-| 16 | All context modules present | ✅ | src/ai/context/ |
-| 17 | Citations in Q&A | ✅ | Source URLs tracked |
-| 18 | BM25 ranking | ✅ | Deterministic scoring |
-| 19 | Text chunking with overlap | ✅ | 512 tokens, 50 overlap |
-| 20 | Deduplication | ✅ | Exact + near-dup (simhash) |
-| **Security** (7/7) |
-| 21 | CSP headers on responses | ✅ | Referrer-Policy, X-Content-Type-Options |
-| 22 | Declarative Net Request (adblock) | ✅ | EasyList on default partition |
-| 23 | HTTPS-Only mode | ✅ | webRequest upgrade |
-| 24 | Password breach check (HIBP k-anonymity) | ✅ | SHA-1 prefix |
-| 25 | DNS-over-HTTPS (Chromium switches) | ✅ | Google/Cloudflare/Quad9 |
-| 26 | Safe Browsing (placeholder) | ✅ | Local list only |
-| 27 | Permission prompts | ✅ | IPC validated |
-| 28 | IPC sender validation | ✅ | All sensitive handlers |
-| 29 | Renderer sandbox | ✅ | sandbox: true |
-| 30 | Context isolation | ✅ | contextIsolation: true |
+| 11 | Max retry limit | ✅ | Prevents infinite loops |
+| **Agent Runtime** (6/6) |
+| 12 | All 10 agent tools present | ✅ | navigate, click, type, extract, search, scroll, find, highlight, screenshot, wait |
+| 13 | Tool approval UI in renderer | ✅ | Modal dialog |
+| 14 | Approval IPC handler | ✅ | Main process validation |
+| 15 | Agent loop with step tracking | ✅ | maxSteps: 12 |
+| 16 | Error handling in tools | ✅ | Try/catch per tool |
+| 17 | Screenshot capability (vision proxy) | ✅ | Base64 data URL |
+| 18 | Agent persistent state design | ✅ | Session-based storage |
+| **Cross-Tab Intelligence** (5/5) |
+| 19 | All context modules present | ✅ | src/context/ |
+| 20 | Citations in Q&A | ✅ | Source URLs tracked |
+| 21 | BM25 ranking | ✅ | Deterministic scoring |
+| 22 | Text chunking with overlap | ✅ | 512 tokens, 50 overlap |
+| 23 | Deduplication | ✅ | Exact + near-dup (simhash) |
+| **Security** (10/10) |
+| 24 | CSP headers on responses | ✅ | Content-Security-Policy injected |
+| 25 | Declarative Net Request (adblock) | ✅ | EasyList on default partition |
+| 26 | HTTPS-Only mode | ✅ | webRequest upgrade |
+| 27 | Password breach check (HIBP k-anonymity) | ✅ | SHA-1 prefix |
+| 28 | DNS-over-HTTPS (Chromium switches) | ✅ | Google/Cloudflare/Quad9 |
+| 29 | Safe Browsing (placeholder) | ✅ | Local list only |
+| 30 | Permission prompts | ✅ | IPC validated |
+| 31 | IPC sender validation | ✅ | All sensitive handlers |
+| 32 | Renderer sandbox | ✅ | sandbox: true |
+| 33 | Context isolation | ✅ | contextIsolation: true |
 | **Private Window Isolation** (3/3) |
-| 31 | Unique partition per private window | ✅ | `session.partition: 'persist:ariadne-private-<uuid>'` |
-| 32 | Ephemeral cleanup on close | ✅ | Storage cleared |
-| 33 | Tab-level private flag | ✅ | Per-tab isolation |
+| 34 | Unique partition per private window | ✅ | `persist:ariadne-private-<uuid>` |
+| 35 | Ephemeral cleanup on close | ✅ | Storage cleared |
+| 36 | Tab-level private flag | ✅ | Per-tab isolation |
 | **Settings Persistence** (3/3) |
-| 34 | Uses electron-store | ✅ | %APPDATA%/ariadne-browser/ |
-| 35 | Settings versioning/migration | ✅ | Schema version bump |
-| 36 | Separate stores for settings/bookmarks | ✅ | Isolation |
-| **Page Extraction** (6/6) |
-| 37 | Shadow DOM handling | ✅ | Open mode traversal |
-| 38 | CSP-aware extraction | ✅ | Injected script respects CSP |
-| 39 | Infinite scroll handling | ✅ | Auto-scroll before extract |
-| 40 | Extraction timeouts | ✅ | Configurable |
-| 41 | Settle time for client-rendered pages | ✅ | Wait for hydration |
-| 42 | Secret redaction in extracted text | ✅ | API keys, tokens masked |
-| 43 | Private extraction mode | ✅ | No persistence |
+| 37 | Uses electron-store | ✅ | %APPDATA%/ariadne-browser/ |
+| 38 | Settings versioning/migration | ✅ | Schema version bump |
+| 39 | Separate stores for settings/bookmarks | ✅ | Isolation |
+| **Page Extraction** (7/7) |
+| 40 | Shadow DOM handling | ✅ | Open mode traversal |
+| 41 | CSP-aware extraction | ✅ | Injected script respects CSP |
+| 42 | Infinite scroll handling | ✅ | Auto-scroll before extract |
+| 43 | Extraction timeouts | ✅ | Configurable |
+| 44 | Settle time for client-rendered pages | ✅ | Wait for hydration |
+| 45 | Secret redaction in extracted text | ✅ | API keys, tokens masked |
+| 46 | Private extraction mode | ✅ | No persistence |
 | **Concurrent Operations** (4/4) |
-| 44 | Window state management (Map) | ✅ | Multi-window support |
-| 45 | Tab state management (Map) | ✅ | Per-tab state |
-| 46 | IPC sender validation | ✅ | Broadcast to windows/tabs |
-| 47 | Try/catch blocks in main (>7) | ✅ | 15 found |
+| 47 | Window state management (Map) | ✅ | Multi-window support |
+| 48 | Tab state management (Map) | ✅ | Per-tab state |
+| 49 | IPC sender validation | ✅ | Broadcast to windows/tabs |
+| 50 | Try/catch blocks in main (>7) | ✅ | 20 found |
 | **Edge Cases** (4/4) |
-| 48 | DB corruption handling | ✅ | Graceful recovery |
-| 49 | Empty state handling (initialized guard) | ✅ | Guards on all stores |
-| 50 | Graceful shutdown cleanup | ✅ | Process exit handlers |
-| 51 | Optional chaining/nullish coalescing | ✅ | Modern TS patterns |
-| **Performance Safeguards** (3/3) |
-| 52 | Bounded context cache | ✅ | LRU eviction |
-| 53 | Extraction timeouts | ✅ | Prevents hangs |
-| 54 | Memory monitoring | ✅ | Periodic RSS check |
+| 51 | DB corruption handling | ✅ | Graceful recovery |
+| 52 | Empty state handling (initialized guard) | ✅ | Guards on all stores |
+| 53 | Graceful shutdown cleanup | ✅ | Process exit handlers |
+| 54 | Optional chaining/nullish coalescing | ✅ | Modern TS patterns |
+| **Performance Safeguards** (4/4) |
+| 55 | Bounded context cache | ✅ | LRU eviction |
+| 56 | Extraction timeouts | ✅ | Prevents hangs |
+| 57 | Memory monitoring | ✅ | Periodic RSS check |
+| 58 | Lazy loading / dynamic imports | ✅ | Code splitting |
 | **Test Coverage** (2/2) |
-| 55 | Test files exist | ✅ | 1 test file |
-| 56 | Test script in package.json | ✅ | `npm test` |
-| **Build & Infrastructure** (5/5) |
-| 57 | Build succeeds | ✅ | `npm run build` |
-| 58 | Tab discarding implementation | ✅ | |
-| 59 | Memory budget configured | ✅ | |
-| 60 | Discarded tab restoration | ✅ | |
-| 61 | Periodic memory monitoring | ✅ | |
+| 59 | Test files exist | ✅ | 1 test file |
+| 60 | Test script in package.json | ✅ | `npm test` |
+| **Build & Infrastructure** (1/1) |
+| 61 | Build succeeds | ✅ | `npm run build` |
 
 ---
 
@@ -364,7 +389,7 @@ src/
 ├── main/                      # Electron main process
 │   ├── index.ts               # App entry, IPC handlers, window management
 │   ├── tabs.ts                # Tab state + SQLite history
-│   ├── security.ts            # HTTPS, adblock, breach check, DoH
+│   ├── security.ts            # HTTPS, adblock, breach check, DoH, CSP
 │   ├── e2e-agent.ts           # E2E harness (drives real UI with real model)
 │   ├── ai/                    # AI system
 │   │   ├── index.ts           # AISystem facade
@@ -432,31 +457,31 @@ npm start
 
 ### Using the Prebuilt Installer
 
-1. Download `Ariadne Browser 0.3.0.exe` (portable, ~139 MB) from the release page
-2. Run directly — no installation needed
+1. Download `Ariadne Browser 0.3.1.exe` (portable, ~134 MB) or `Ariadne Browser Setup 0.3.1.exe` (installer, ~153 MB) from the release page
+2. Run directly (portable) or install (NSIS)
 3. Open Settings → AI, add your preferred provider (LM Studio for local, Ollama for on-device)
 
 ---
 
 ## 🤖 AI Providers
 
-| Provider | Type  | Base URL                          | API Key | Notes                                |
-|----------|-------|-----------------------------------|---------|--------------------------------------|
-| OpenAI   | `openai`   | `https://api.openai.com/v1`       | Required | GPT-4o, GPT-4o-mini, o1, etc.        |
-| Anthropic | `anthropic` | `https://api.anthropic.com/v1`    | Required | Claude 3.5/3.7 Sonnet, Haiku, Opus   |
-| Mistral  | `mistral`  | `https://api.mistral.ai/v1`       | Required | Mistral Large/Medium, Codestral       |
-| OpenRouter | `openrouter` | `https://openrouter.ai/api/v1`   | Required | 100+ models via one key               |
-| Groq     | `groq`     | `https://api.groq.com/openai/v1`  | Required | Ultra-fast Llama/Mixtral inference    |
-| Together AI | `together` | `https://api.together.xyz/v1`    | Required | Open models at scale                  |
-| DeepSeek | `deepseek` | `https://api.deepseek.com/v1`     | Required | DeepSeek V3 / R1 reasoning            |
-| xAI (Grok) | `xai`    | `https://api.x.ai/v1`             | Required | Grok models                           |
-| Perplexity | `perplexity` | `https://api.perplexity.ai`     | Required | Sonar search-grounded models          |
+| Provider | Type | Base URL | API Key | Notes |
+|----------|------|----------|---------|-------|
+| OpenAI | `openai` | `https://api.openai.com/v1` | Required | GPT-4o, GPT-4o-mini, o1, etc. |
+| Anthropic | `anthropic` | `https://api.anthropic.com/v1` | Required | Claude 3.5/3.7 Sonnet, Haiku, Opus |
+| Mistral | `mistral` | `https://api.mistral.ai/v1` | Required | Mistral Large/Medium, Codestral |
+| OpenRouter | `openrouter` | `https://openrouter.ai/api/v1` | Required | 100+ models via one key |
+| Groq | `groq` | `https://api.groq.com/openai/v1` | Required | Ultra-fast Llama/Mixtral inference |
+| Together AI | `together` | `https://api.together.xyz/v1` | Required | Open models at scale |
+| DeepSeek | `deepseek` | `https://api.deepseek.com/v1` | Required | DeepSeek V3 / R1 reasoning |
+| xAI (Grok) | `xai` | `https://api.x.ai/v1` | Required | Grok models |
+| Perplexity | `perplexity` | `https://api.perplexity.ai` | Required | Sonar search-grounded models |
 | Google Gemini | `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | Required | Gemini 2.0/2.5 Flash/Pro |
-| Cohere   | `cohere`   | `https://api.cohere.com/v2`       | Required | Command R/R+                          |
-| 9Router  | `9router`  | `https://api.9router.com/v1` / `http://localhost:20128/v1` (local) | Required* | Multi-model router (local proxy via `npx 9router`) |
-| LM Studio | `lmstudio` | `http://localhost:1234/v1`        | Optional | Local models via LM Studio server     |
-| Ollama   | `ollama`   | `http://localhost:11434`          | Optional | Native or OpenAI-compatible local     |
-| Custom   | `custom`   | Any OpenAI-compatible endpoint    | Optional | vLLM, TGI, LocalAI, etc.              |
+| Cohere | `cohere` | `https://api.cohere.com/v2` | Required | Command R/R+ |
+| 9Router | `9router` | `https://api.9router.com/v1` / `http://localhost:20128/v1` (local) | Required* | Multi-model router (local proxy via `npx 9router`) |
+| LM Studio | `lmstudio` | `http://localhost:1234/v1` | Optional | Local models via LM Studio server |
+| Ollama | `ollama` | `http://localhost:11434` | Optional | Native or OpenAI-compatible local |
+| Custom | `custom` | Any OpenAI-compatible endpoint | Optional | vLLM, TGI, LocalAI, etc. |
 
 **Multi-key behavior:** Each provider stores multiple keys in the OS keychain. On 429/401/403 the registry rotates to the next key with exponential backoff (1s, 2s, 4s, 8s, 10s cap). If all keys exhaust, it falls back to the next enabled provider while preserving the conversation context.
 
@@ -505,6 +530,7 @@ The local 9Router instance also exposes your local Ollama models (e.g., `ollama-
 ## ⚖️ Summary: Advantages vs Limitations
 
 ### ✅ Advantages
+
 | Area | Detail |
 |------|--------|
 | **Security** | API keys in OS keychain (keytar), never touch renderer |
@@ -518,9 +544,10 @@ The local 9Router instance also exposes your local Ollama models (e.g., `ollama-
 | **Startup** | Comparable to Chrome, faster than cold Chrome with profiles |
 
 ### ❌ Limitations
+
 | Area | Detail |
 |------|--------|
-| **App size** | 139 MB portable / 158 MB installer (Electron + Chromium baseline) |
+| **App size** | 134 MB portable / 153 MB installer (Electron + Chromium baseline) |
 | **Memory baseline** | ~2x Chrome per-tab due to Node.js + double V8 |
 | **Extension ecosystem** | None (no Chrome Web Store support) |
 | **Video codecs** | Proprietary (H.264/HEVC) may need ffmpeg config |

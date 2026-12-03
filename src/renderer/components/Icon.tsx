@@ -28,12 +28,32 @@ export type IconName =
   | 'lock'
   | 'copy'
   | 'panel'
+  | 'layout'
+  | 'layers'
+  | 'dock'
   | 'chevron'
   | 'check'
   | 'alert'
   | 'bot'
   | 'alert-triangle'
   | 'logo'
+  | 'help'
+  | 'search'
+  | 'folder'
+  | 'shield'
+  | 'lock'
+  | 'star'
+  | 'play'
+  | 'pause'
+  | 'download'
+  | 'history'
+  | 'settings'
+  | 'globe'
+  | 'copy'
+  | 'panel'
+  | 'layers'
+  | 'layout'
+  | 'dock'
 
 const PATHS: Record<IconName, React.ReactNode> = {
   back: <polyline points="15 18 9 12 15 6" />,
@@ -186,6 +206,26 @@ const PATHS: Record<IconName, React.ReactNode> = {
       <line x1="15" y1="4" x2="15" y2="20" />
     </>
   ),
+  layout: (
+    <>
+      <rect x="3" y="3" width="18" height="18" rx="2" />
+      <line x1="3" y1="9" x2="21" y2="9" />
+      <line x1="10" y1="9" x2="10" y2="21" />
+    </>
+  ),
+  layers: (
+    <>
+      <path d="M12 3 3 8l9 5 9-5-9-5Z" />
+      <path d="m3 13 9 5 9-5" />
+    </>
+  ),
+  dock: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <line x1="14" y1="4" x2="14" y2="20" />
+      <polyline points="10 9 7 12 10 15" />
+    </>
+  ),
   chevron: <polyline points="6 9 12 15 18 9" />,
   check: <polyline points="4 12 9 17 20 6" />,
   alert: (
@@ -221,6 +261,7 @@ const PATHS: Record<IconName, React.ReactNode> = {
       <path d="M12 20 V17 A12 12 0 0 1 12 5 V9 A8 8 0 0 1 12 15 V12" fill="none" stroke="#FF6B4A" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round"/>
     </>
   ),
+  help: <polyline points="12 17 18 11 12 5" />,
 }
 
 export const Icon: React.FC<{ name: IconName; size?: number; className?: string; filled?: boolean }> = ({

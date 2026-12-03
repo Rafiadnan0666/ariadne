@@ -4,6 +4,7 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  dialog,
   ipcMain,
   IpcMainInvokeEvent,
   Menu,
@@ -196,6 +197,13 @@ const DEFAULT_SETTINGS: AppSettings = {
 }
 
 const windows = new Map<number, WindowState>()
+
+interface DetachedAiWindowState {
+  window: BrowserWindow
+  ownerWindowId: number
+}
+
+const detachedAiWindows = new Map<number, DetachedAiWindowState>()
 const configuredSessions = new Set<string>()
 const tabContents = new Map<number, string>()
 const tabViews = new Map<string, WebContentsView>()
@@ -377,25 +385,31 @@ function saveSettings(patch: Partial<AppSettings>): AppSettings {
     if (typeof value !== expected) continue
     ;(next as unknown as Record<string, unknown>)[key] = value
   }
+  const dnsRestartNeeded =
+    next.dnsOverHttps !== current.dnsOverHttps || next.dnsProvider !== current.dnsProvider
   settingsStore.set('settings', next)
   applySettings(next)
   broadcast('settings-updated', next)
-  return next
-}
 
-function applyDnt(ses: Session, enabled: boolean): void {
-  ses.webRequest.onBeforeSendHeaders((details, callback) => {
-    if (enabled) details.requestHeaders['DNT'] = '1'
-    callback({ requestHeaders: details.requestHeaders })
-  })
+  // DoH configuration is applied when the app starts, so only warn when the
+  // value actually changed (the settings form submits the full object).
+  if (dnsRestartNeeded) broadcast('dns-restart-required')
+
+  return next
 }
 
 function applySettings(settings: AppSettings): void {
   if (settings.downloadPath) downloadManager.setDirectory(settings.downloadPath)
+  downloadManager.setScanEnabled(settings.downloadScanning)
   for (const state of windows.values()) {
     try {
       const ses = session.fromPartition(state.partition)
-      applyDnt(ses, settings.doNotTrack)
+      // DNT, HTTPS-only, insecure warnings and ad/tracker rules read the
+      // latest settings on every request; this call also installs the session
+      // handlers if the window existed before the setting was first changed.
+      applyHttpsOnly(ses, settings.httpsOnly)
+      applyInsecureWarnings(ses, settings.warnInsecure, false)
+      initAdBlocker(ses).catch(log.error)
     } catch {
       // Session may already be destroyed during shutdown.
     }
@@ -408,18 +422,17 @@ function configureSession(ses: Session, isPrivate: boolean, partition: string): 
   configuredSessions.add(key)
   configureSessionPermissions(ses, (windowId) => windows.get(windowId)?.isPrivate === true)
   downloadManager.attach(ses, isPrivate)
-  applyDnt(ses, getSettings().doNotTrack)
 
   // Security features
   const cfg = getSettings()
+  downloadManager.setScanEnabled(cfg.downloadScanning)
   applyHttpsOnly(ses, cfg.httpsOnly)
   applyInsecureWarnings(ses, cfg.warnInsecure, false)
   initAdBlocker(ses).catch(log.error)
 
-  // Security headers. We deliberately do not inject a CSP, X-Frame-Options
-  // or Permissions-Policy into pages: those are the site's responsibility,
-  // and overriding them breaks legitimate embedded frames (Google sign-in,
-  // YouTube, payment widgets) and site functionality.
+  // Security headers. Only conservative headers that sites rarely set are
+  // filled in; site-provided CSP, framing and permissions policies are left
+  // untouched so embedded sign-in, payment and media widgets keep working.
   applySecurityHeaders(ses)
 }
 
@@ -453,29 +466,125 @@ function broadcast(channel: string, payload?: unknown): void {
   for (const state of windows.values()) {
     if (!state.window.isDestroyed()) state.window.webContents.send(channel, payload)
   }
+  for (const detached of detachedAiWindows.values()) {
+    if (!detached.window.isDestroyed()) detached.window.webContents.send(channel, payload)
+  }
 }
 
 function sendTabs(windowId: number): void {
   sendToWindow(windowId, 'tabs-updated', getTabs(windowId).map(serializeTab))
+  sendDetachedContext(windowId)
 }
 
 function sendTab(tab: TabState): void {
   sendToWindow(tab.windowId, 'tab-updated', serializeTab(tab))
+  if (tab.active && tab.windowId !== undefined) sendDetachedContext(tab.windowId)
 }
 
 function ownerWindow(event: IpcMainInvokeEvent): WindowState {
   const window = BrowserWindow.fromWebContents(event.sender)
   const state = window ? windows.get(window.id) : undefined
-  if (!state) throw new Error('IPC sender is not an Ariadne window')
-  return state
+  if (state) return state
+  // Detached AI windows act on behalf of the browser window that opened them.
+  const detached = window ? detachedAiWindows.get(window.id) : undefined
+  const owner = detached ? windows.get(detached.ownerWindowId) : undefined
+  if (!owner) throw new Error('IPC sender is not an Ariadne window')
+  return owner
 }
 
 function isTrustedSender(event: IpcMainInvokeEvent): boolean {
   const window = BrowserWindow.fromWebContents(event.sender)
   if (!window) return false
-  if (!windows.has(window.id)) return false
+  if (!windows.has(window.id) && !detachedAiWindows.has(window.id)) return false
   const url = event.senderFrame?.url || event.sender.getURL()
   return url.startsWith('file://') && url.includes('index.html')
+}
+
+function activeTabFor(windowId: number): TabState | null {
+  return getTabs(windowId).find((tab) => tab.active) ?? null
+}
+
+function detachedContextFor(ownerWindowId: number): { tab: Record<string, unknown> | null; isPrivate: boolean } {
+  const owner = windows.get(ownerWindowId)
+  if (!owner) return { tab: null, isPrivate: false }
+  const active = activeTabFor(ownerWindowId)
+  return { tab: active ? serializeTab(active) : null, isPrivate: owner.isPrivate }
+}
+
+function sendDetachedContext(ownerWindowId: number): void {
+  for (const detached of detachedAiWindows.values()) {
+    if (detached.ownerWindowId !== ownerWindowId || detached.window.isDestroyed()) continue
+    try {
+      detached.window.webContents.send('ai:detached-context', detachedContextFor(ownerWindowId))
+    } catch {
+      // The detached window can be closing while the owner updates.
+    }
+  }
+}
+
+function appIconPath(): string {
+  if (process.env.NODE_ENV === 'development' || !app.isPackaged) {
+    return path.join(__dirname, '../../build/icon.ico')
+  }
+  return path.join(process.resourcesPath, 'icon.ico')
+}
+
+function createDetachedAiWindow(owner: WindowState): BrowserWindow {
+  const existing = Array.from(detachedAiWindows.values()).find(
+    (entry) => entry.ownerWindowId === owner.id && !entry.window.isDestroyed()
+  )
+  if (existing) {
+    if (existing.window.isMinimized()) existing.window.restore()
+    existing.window.show()
+    existing.window.focus()
+    sendDetachedContext(owner.id)
+    return existing.window
+  }
+
+  const chatWindow = new BrowserWindow({
+    width: 460,
+    height: 760,
+    minWidth: 340,
+    minHeight: 420,
+    show: false,
+    title: 'Ask Ariadne',
+    backgroundColor: '#111215',
+    autoHideMenuBar: true,
+    icon: appIconPath(),
+    webPreferences: {
+      preload: path.join(__dirname, '../preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: true,
+    },
+  })
+
+  detachedAiWindows.set(chatWindow.id, { window: chatWindow, ownerWindowId: owner.id })
+
+  chatWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  chatWindow.webContents.on('will-navigate', (event, url) => {
+    if (!url.startsWith('file://')) event.preventDefault()
+  })
+  chatWindow.once('ready-to-show', () => {
+    if (!chatWindow.isDestroyed()) chatWindow.show()
+  })
+  chatWindow.on('closed', () => {
+    const mapping = detachedAiWindows.get(chatWindow.id)
+    if (!mapping) return
+    detachedAiWindows.delete(chatWindow.id)
+    const ownerState = windows.get(mapping.ownerWindowId)
+    if (ownerState && !ownerState.window.isDestroyed()) {
+      ownerState.window.webContents.send('ai:detached-closed')
+      ownerState.window.show()
+      ownerState.window.focus()
+    }
+  })
+
+  void chatWindow.loadFile(path.join(__dirname, '../renderer/index.html'), {
+    query: { aiWindow: '1', owner: String(owner.id) },
+  })
+  return chatWindow
 }
 
 function handle(channel: string, listener: (event: IpcMainInvokeEvent, ...args: any[]) => unknown): void {
@@ -884,12 +993,7 @@ function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}
   let window: BrowserWindow
   try {
     // Resolve app icon path (works in dev and packaged)
-    const iconPath = (() => {
-      if (process.env.NODE_ENV === 'development' || !app.isPackaged) {
-        return path.join(__dirname, '../../build/icon.ico');
-      }
-      return path.join(process.resourcesPath, 'icon.ico');
-    })();
+    const iconPath = appIconPath();
 
     window = new BrowserWindow({
     width: 1440,
@@ -956,6 +1060,9 @@ function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}
   }
 
   window.on('closed', () => {
+    for (const detached of Array.from(detachedAiWindows.values())) {
+      if (detached.ownerWindowId === window.id && !detached.window.isDestroyed()) detached.window.close()
+    }
     denyPendingForWindow(window.id)
     const tabIds = closeTabsForWindow(window.id)
     for (const tabId of tabIds) {
@@ -1003,6 +1110,15 @@ function registerIpc(): void {
 
   handle('app:open-external', async (_event, url: string) => {
     if (/^(https?:|mailto:|tel:)/i.test(url)) await shell.openExternal(url)
+  })
+
+  handle('app:choose-folder', async (event) => {
+    const owner = ownerWindow(event)
+    const result = await dialog.showOpenDialog(owner.window, {
+      title: 'Choose download folder',
+      properties: ['openDirectory', 'createDirectory'],
+    })
+    return result.canceled ? null : result.filePaths[0] || null
   })
 
   handle('window:info', async (event) => {
@@ -1588,7 +1704,37 @@ function registerIpc(): void {
 
   // Agent IPC ---------------------------------------------------------------
   handle('ai:agent:tools', async () => aiSystem.getRegistry().getAgentTools())
-  
+
+  // Detached AI window -------------------------------------------------------
+  handle('ai:detach-sidebar', async (event) => {
+    const owner = ownerWindow(event)
+    createDetachedAiWindow(owner)
+    return { success: true }
+  })
+  handle('ai:reattach-sidebar', async (event) => {
+    const senderWindow = BrowserWindow.fromWebContents(event.sender)
+    if (senderWindow && detachedAiWindows.has(senderWindow.id)) senderWindow.close()
+    return { success: true }
+  })
+  handle('ai:detached:context', async (event) => detachedContextFor(ownerWindow(event).id))
+  handle('ai:detached:open-tab', async (event, tabId: string) => {
+    const owner = ownerWindow(event)
+    const tab = getTabById(tabId)
+    if (!tab || tab.windowId !== owner.id) return
+    await setActiveTab(tab.id, owner.id)
+    updateAllViewVisibility(owner.id)
+    sendTabs(owner.id)
+    owner.window.show()
+    owner.window.focus()
+  })
+  handle('ai:detached:open-settings', async (event) => {
+    const owner = ownerWindow(event)
+    if (owner.window.isDestroyed()) return
+    owner.window.webContents.send('open-settings', 'ai')
+    owner.window.show()
+    owner.window.focus()
+  })
+
   handle('ai:agent:run', async (event, request, context) => {
     const winState = ownerWindow(event)
     if (!winState) throw new Error('No window')
@@ -1607,6 +1753,7 @@ function registerIpc(): void {
     const autoApprove =
       process.env.ARIADNE_AUTO_APPROVE === '1' || context?.autoApprove === true
     agentTabs.add(tab.id)
+    const agentSender = event.sender
 
     const toolContext = {
       tabId: tab.id,
@@ -1615,12 +1762,12 @@ function registerIpc(): void {
       requestApproval: (toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } }, preview: string) => {
         if (autoApprove) return Promise.resolve(true)
         return new Promise<boolean>((resolve) => {
-          if (winState.window.isDestroyed() || winState.window.webContents.isDestroyed()) {
+          if (agentSender.isDestroyed()) {
             resolve(false)
             return
           }
           pendingAgentApprovals.set(toolCall.id, resolve)
-          winState.window.webContents.send('ai:agent:tool-call', {
+          agentSender.send('ai:agent:tool-call', {
             toolCall,
             preview,
             requiresApproval: true,
@@ -1638,13 +1785,13 @@ function registerIpc(): void {
         request,
         toolContext,
         (toolCall, result) => {
-          if (!winState.window.webContents.isDestroyed()) {
-            winState.window.webContents.send('ai:agent:tool-result', { toolCall, result })
+          if (!agentSender.isDestroyed()) {
+            agentSender.send('ai:agent:tool-result', { toolCall, result })
           }
         },
         (step) => {
-          if (!winState.window.webContents.isDestroyed()) {
-            winState.window.webContents.send('ai:agent:step', step)
+          if (!agentSender.isDestroyed()) {
+            agentSender.send('ai:agent:step', step)
           }
         }
       )
