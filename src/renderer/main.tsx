@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactDOM from 'react-dom/client'
 import { ChatSidebar, type SidebarPosition } from './components/ai/ChatSidebar'
 import { TabStrip } from './components/TabStrip'
+import { SplitWorkspace, type SplitOrientation } from './components/SplitWorkspace'
 import { AddressBar } from './components/AddressBar'
 import { BookmarksBar } from './components/BookmarksBar'
 import { DownloadsPanel } from './components/DownloadsPanel'
@@ -13,14 +14,18 @@ import { Icon } from './components/Icon'
 import { Logo } from './components/Logo'
 import { getSearchEngine, resolveNavigationInput, SEARCH_ENGINES } from '../shared/search-engines'
 import type {
+  AccountsStateDTO,
   AddressSuggestion,
   AppInfoDTO,
   AppSettingsDTO,
   BookmarkDTO,
   DownloadDTO,
   HistoryEntryDTO,
+  InstalledExtensionDTO,
   SearchEngineDTO,
   TabDTO,
+  TabStripPosition,
+  ViewLayoutEntryDTO,
 } from './types'
 import './styles.css'
 
@@ -49,6 +54,7 @@ const DEFAULT_SETTINGS: AppSettingsDTO = {
   downloadScanning: true,
   downloadPath: '',
   aiSidebarOpen: false,
+  tabStripPosition: 'left',
 }
 
 function isNewTab(url: string | undefined): boolean {
@@ -127,12 +133,23 @@ export default function App() {
   const [permission, setPermission] = useState<{ id: string; origin: string; permission: string } | null>(null)
   const [toast, setToast] = useState<{ text: string; kind: 'info' | 'error' | 'success' | 'warning' } | null>(null)
   const [memoryStats, setMemoryStats] = useState<{ totalMB: number; budgetMB: number; heapUsedMB: number } | null>(null)
+  const [splitTabIds, setSplitTabIds] = useState<string[]>([])
+  const [splitOrientation, setSplitOrientation] = useState<SplitOrientation>(() => {
+    const saved = window.localStorage.getItem('ariadne.splitOrientation')
+    return saved === 'column' ? 'column' : 'row'
+  })
+  const [extensions, setExtensions] = useState<InstalledExtensionDTO[]>([])
+  const [accountsState, setAccountsState] = useState<AccountsStateDTO | null>(null)
 
   const viewStackRef = useRef<HTMLDivElement | null>(null)
   const activeIdRef = useRef<string | null>(null)
   const aiWidthRef = useRef(aiWidth)
   const aiHeightRef = useRef(aiHeight)
   const shortcutRef = useRef<(action: string) => void>(() => undefined)
+  const paneRefs = useRef(new Map<string, HTMLDivElement>())
+  const splitToggleRef = useRef<() => void>(() => undefined)
+  const splitTabRef = useRef<(id: string) => void>(() => undefined)
+  const focusTabRef = useRef<(id: string) => void>(() => undefined)
 
   activeIdRef.current = activeId
   aiWidthRef.current = aiWidth
@@ -140,6 +157,22 @@ export default function App() {
 
   const activeTab = tabs.find((tab) => tab.id === activeId) || null
   const activeEngine = getSearchEngine(settings.defaultSearchEngine)
+  const splitActive = splitTabIds.length > 1
+  const splitTabs = useMemo(
+    () =>
+      splitActive
+        ? splitTabIds
+            .map((id) => tabs.find((tab) => tab.id === id))
+            .filter((tab): tab is TabDTO => Boolean(tab))
+            .slice(0, 4)
+        : [],
+    [splitActive, splitTabIds, tabs]
+  )
+  const extensionCount = extensions.filter((extension) => extension.enabled).length
+  const activeAccount = accountsState?.activeEmail
+    ? accountsState.profiles.find((profile) => profile.email === accountsState.activeEmail) ||
+      accountsState.detected.find((identity) => identity.email === accountsState.activeEmail)
+    : null
 
   const notify = useCallback((text: string, kind: 'info' | 'error' | 'success' | 'warning' = 'info') => {
     setToast({ text, kind })
@@ -180,15 +213,18 @@ export default function App() {
     let cancelled = false
     void (async () => {
       try {
-        const [tabList, downloadList, bookmarkList, config, closed, info, version] = await Promise.all([
-          window.electronAPI.tab.getAll(),
-          window.electronAPI.downloads.get(),
-          window.electronAPI.bookmarks.get(),
-          window.electronAPI.settings.get(),
-          window.electronAPI.tab.getClosed(),
-          window.electronAPI.window.getInfo(),
-          window.electronAPI.app.getInfo(),
-        ])
+        const [tabList, downloadList, bookmarkList, config, closed, info, version, extensionList, accountSnapshot] =
+          await Promise.all([
+            window.electronAPI.tab.getAll(),
+            window.electronAPI.downloads.get(),
+            window.electronAPI.bookmarks.get(),
+            window.electronAPI.settings.get(),
+            window.electronAPI.tab.getClosed(),
+            window.electronAPI.window.getInfo(),
+            window.electronAPI.app.getInfo(),
+            window.electronAPI.extensions.list().catch(() => []),
+            window.electronAPI.accounts.getState().catch(() => null),
+          ])
         if (cancelled) return
         setTabs(tabList)
         setActiveId(tabList.find((tab) => tab.active)?.id ?? tabList[0]?.id ?? null)
@@ -197,6 +233,8 @@ export default function App() {
         setClosedTabs(closed)
         setWindowInfo(info)
         setAppInfo(version)
+        setExtensions(extensionList)
+        setAccountsState(accountSnapshot)
         setSearchEngines(config.searchEngines?.length ? config.searchEngines : SEARCH_ENGINES)
         const { searchEngines: _engines, ...rest } = config
         setSettings({ ...DEFAULT_SETTINGS, ...rest })
@@ -256,6 +294,13 @@ export default function App() {
         setPermission(request)
       }),
       window.electronAPI.on('shortcut', (action: string) => shortcutRef.current(action)),
+      window.electronAPI.on('tab-action', (payload: { action?: string; tabId?: string }) => {
+        if (!payload?.tabId) return
+        if (payload.action === 'split') splitTabRef.current(payload.tabId)
+        else if (payload.action === 'focus') focusTabRef.current(payload.tabId)
+      }),
+      window.electronAPI.on('extensions-updated', (list: InstalledExtensionDTO[]) => setExtensions(list)),
+      window.electronAPI.on('accounts-updated', (state: AccountsStateDTO) => setAccountsState(state)),
       window.electronAPI.on('ai:detached-closed', () => {
         if (preDetachPosition) setAiPosition(preDetachPosition)
         setPreDetachPosition(null)
@@ -264,7 +309,19 @@ export default function App() {
         notify('AI sidebar reattached', 'info')
       }),
       window.electronAPI.on('open-settings', (section: SettingsSection) => {
-        setSettingsSection(section === 'ai' ? 'ai' : 'general')
+        const known: SettingsSection[] = [
+          'general',
+          'appearance',
+          'search',
+          'privacy',
+          'security',
+          'extensions',
+          'account',
+          'shortcuts',
+          'ai',
+          'about',
+        ]
+        setSettingsSection(known.includes(section) ? section : 'general')
         setSettingsOpen(true)
       }),
       window.electronAPI.memory?.onStats?.((stats: any) => setMemoryStats(stats)),
@@ -291,28 +348,65 @@ export default function App() {
     }
   }, [activeId, tabs])
 
-  // Native page views are positioned by the main process. Report the
-  // rectangle the page should occupy whenever the chrome layout changes
-  // (window resize, AI sidebar toggle/resize, bookmarks bar visibility).
+  // Native page views are positioned by the main process. In split view we
+  // report one rectangle per pane; otherwise the active tab fills the view
+  // stack. A single IPC call keeps all panes in sync during resizes.
   useEffect(() => {
-    const element = viewStackRef.current
-    if (!element) return
-    const sendBounds = () => {
-      const rect = element.getBoundingClientRect()
-      if (rect.width < 1 || rect.height < 1) return
-      void window.electronAPI.tab
-        .setBounds({ x: rect.left, y: rect.top, width: rect.width, height: rect.height })
-        .catch(() => undefined)
+    if (!ready) return
+    const sendLayout = () => {
+      const layout: ViewLayoutEntryDTO[] = []
+      if (splitActive) {
+        for (const id of splitTabIds) {
+          const element = paneRefs.current.get(id)
+          if (!element) continue
+          const rect = element.getBoundingClientRect()
+          if (rect.width < 1 || rect.height < 1) continue
+          layout.push({
+            tabId: id,
+            bounds: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+          })
+        }
+      } else {
+        const element = viewStackRef.current
+        const id = activeIdRef.current
+        if (element && id) {
+          const rect = element.getBoundingClientRect()
+          if (rect.width >= 1 && rect.height >= 1) {
+            layout.push({
+              tabId: id,
+              bounds: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+            })
+          }
+        }
+      }
+      void window.electronAPI.tab.setViewLayout(layout).catch(() => undefined)
     }
-    sendBounds()
-    const observer = new ResizeObserver(sendBounds)
-    observer.observe(element)
-    window.addEventListener('resize', sendBounds)
+
+    sendLayout()
+    const raf = window.requestAnimationFrame(sendLayout)
+    const retry = window.setTimeout(sendLayout, 90)
+    const observer = new ResizeObserver(sendLayout)
+    if (viewStackRef.current) observer.observe(viewStackRef.current)
+    for (const element of paneRefs.current.values()) observer.observe(element)
+    window.addEventListener('resize', sendLayout)
     return () => {
+      window.cancelAnimationFrame(raf)
+      window.clearTimeout(retry)
       observer.disconnect()
-      window.removeEventListener('resize', sendBounds)
+      window.removeEventListener('resize', sendLayout)
     }
-  }, [ready])
+  }, [
+    ready,
+    splitActive,
+    splitTabIds,
+    activeId,
+    aiOpen,
+    aiPosition,
+    settings.showBookmarksBar,
+    settings.tabStripPosition,
+    findOpen,
+    loadError,
+  ])
 
   // HTML overlays cannot paint above a WebContentsView, so hide the native
   // view while a modal, menu or suggestion dropdown needs the content area.
@@ -413,7 +507,38 @@ export default function App() {
       .map((site) => ({ url: site.url, title: site.title, visitCount: site.count }))
   }, [history])
 
+  const switchTab = useCallback(async (id: string) => {
+    setSplitTabIds((current) => {
+      if (current.length < 2 || current.includes(id)) return current
+      const previous = activeIdRef.current
+      const index = current.findIndex((paneId) => paneId === previous)
+      if (index < 0) return [...current.slice(0, -1), id]
+      const next = [...current]
+      next[index] = id
+      return next
+    })
+    setActiveId(id)
+    try {
+      await window.electronAPI.tab.setActive(id)
+    } catch {
+      /* main will resync through tabs-updated */
+    }
+  }, [])
+
   // Navigation -----------------------------------------------------------
+  const navigateTab = useCallback(
+    (tabId: string, raw: string) => {
+      const target = resolveNavigationInput(raw, settings.defaultSearchEngine)
+      setAddressQuery('')
+      setLoadError(null)
+      if (tabId !== activeIdRef.current) void switchTab(tabId)
+      void window.electronAPI.tab
+        .navigate(tabId, target.url)
+        .catch((error) => notify(errorMessage(error), 'error'))
+    },
+    [settings.defaultSearchEngine, switchTab, notify]
+  )
+
   const navigate = useCallback(
     (raw: string) => {
       const target = resolveNavigationInput(raw, settings.defaultSearchEngine)
@@ -433,6 +558,15 @@ export default function App() {
     async (url: string = NEW_TAB) => {
       try {
         const id = await window.electronAPI.tab.create(url)
+        setSplitTabIds((current) => {
+          if (current.length < 2) return current
+          const previous = activeIdRef.current
+          const index = current.findIndex((paneId) => paneId === previous)
+          if (index < 0) return current
+          const next = [...current]
+          next[index] = id
+          return next
+        })
         setActiveId(id)
         setAddressQuery('')
       } catch (error) {
@@ -442,18 +576,13 @@ export default function App() {
     [notify]
   )
 
-  const switchTab = useCallback(async (id: string) => {
-    setActiveId(id)
-    try {
-      await window.electronAPI.tab.setActive(id)
-    } catch {
-      /* main will resync through tabs-updated */
-    }
-  }, [])
-
   const closeTab = useCallback(
     async (id: string) => {
       try {
+        setSplitTabIds((current) => {
+          const next = current.filter((paneId) => paneId !== id)
+          return next.length > 1 ? next : []
+        })
         await window.electronAPI.tab.close(id)
         await refreshClosedTabs()
       } catch (error) {
@@ -468,9 +597,28 @@ export default function App() {
       for (const tab of tabs) {
         if (tab.id !== id) await window.electronAPI.tab.close(tab.id).catch(() => undefined)
       }
+      setSplitTabIds([])
       await refreshClosedTabs()
     },
     [tabs, refreshClosedTabs]
+  )
+
+  const detachTab = useCallback(
+    async (id: string) => {
+      try {
+        const windowId = await window.electronAPI.tab.detach(id)
+        if (windowId) {
+          setSplitTabIds((current) => {
+            const next = current.filter((paneId) => paneId !== id)
+            return next.length > 1 ? next : []
+          })
+          notify('Tab moved to a new window', 'success')
+        }
+      } catch (error) {
+        notify(`Could not detach tab: ${errorMessage(error)}`, 'error')
+      }
+    },
+    [notify]
   )
 
   const switchRelative = useCallback(
@@ -482,6 +630,97 @@ export default function App() {
     },
     [tabs, activeId, switchTab]
   )
+
+  const splitWithTab = useCallback(
+    async (candidateId?: string) => {
+      const currentActive = activeIdRef.current
+      const target = candidateId || currentActive
+      let paneIds = [...splitTabIds]
+      if (paneIds.length === 0 && currentActive) paneIds = [currentActive]
+      if (target && !paneIds.includes(target)) paneIds.push(target)
+
+      if (paneIds.length < 2) {
+        const other = tabs.find((tab) => tab.id !== currentActive)
+        if (other) {
+          paneIds.push(other.id)
+        } else {
+          try {
+            const newId = await window.electronAPI.tab.create(NEW_TAB)
+            paneIds.push(newId)
+          } catch (error) {
+            notify(`Could not open a split pane: ${errorMessage(error)}`, 'error')
+            return
+          }
+        }
+      }
+
+      const nextPanes = Array.from(new Set(paneIds)).slice(0, 4)
+      setSplitTabIds(nextPanes)
+      if (target && target !== currentActive) await switchTab(target)
+    },
+    [splitTabIds, tabs, switchTab, notify]
+  )
+
+  const toggleSplit = useCallback(() => {
+    if (splitActive) {
+      setSplitTabIds([])
+      return
+    }
+    void splitWithTab(activeIdRef.current ?? undefined)
+  }, [splitActive, splitWithTab])
+
+  const closeSplitPane = useCallback(
+    (id: string) => {
+      setSplitTabIds((current) => {
+        const next = current.filter((paneId) => paneId !== id)
+        return next.length > 1 ? next : []
+      })
+      if (id === activeIdRef.current) {
+        const remaining = splitTabIds.filter((paneId) => paneId !== id)
+        if (remaining[0]) void switchTab(remaining[0])
+      }
+    },
+    [splitTabIds, switchTab]
+  )
+
+  const expandPane = useCallback(
+    (id: string) => {
+      setSplitTabIds([])
+      if (id !== activeIdRef.current) void switchTab(id)
+    },
+    [switchTab]
+  )
+
+  splitToggleRef.current = toggleSplit
+  splitTabRef.current = (id: string) => {
+    void splitWithTab(id)
+  }
+  focusTabRef.current = (id: string) => {
+    if (id !== activeIdRef.current) void switchTab(id)
+  }
+
+  // Keep local split state consistent with the main-process tab list.
+  useEffect(() => {
+    if (!splitActive) return
+    const available = new Set(tabs.map((tab) => tab.id))
+    const next = splitTabIds.filter((id) => available.has(id))
+    if (next.length !== splitTabIds.length) setSplitTabIds(next.length > 1 ? next : [])
+  }, [tabs, splitActive, splitTabIds])
+
+  useEffect(() => {
+    if (!splitActive || !activeId) return
+    if (splitTabIds.includes(activeId)) return
+    setSplitTabIds((current) => {
+      if (current.length < 2) return current
+      const next = [...current]
+      next[next.length - 1] = activeId
+      return Array.from(new Set(next)).slice(0, 4)
+    })
+  }, [activeId, splitActive, splitTabIds])
+
+  useEffect(() => {
+    window.localStorage.setItem('ariadne.splitOrientation', splitOrientation)
+  }, [splitOrientation])
 
   const reopenClosedTab = useCallback(async () => {
     try {
@@ -628,6 +867,22 @@ export default function App() {
           break
         case 'toggle-ai':
           toggleAi()
+          break
+        case 'split-view':
+          splitToggleRef.current()
+          break
+        case 'split-orientation':
+          setSplitOrientation((orientation) => (orientation === 'row' ? 'column' : 'row'))
+          break
+        case 'detach-tab':
+          if (activeIdRef.current) {
+            void window.electronAPI.tab
+              .detach(activeIdRef.current)
+              .then((windowId) => {
+                if (windowId) notify('Tab moved to a new window', 'success')
+              })
+              .catch((error) => notify(errorMessage(error), 'error'))
+          }
           break
         case 'devtools':
           void window.electronAPI.tab.devtools().catch(() => undefined)
@@ -920,6 +1175,22 @@ export default function App() {
   const isPrivate = windowInfo?.isPrivate === true
   const activeDownloadCount = downloads.filter((entry) => entry.state === 'progressing').length
 
+  const setPaneRef = useCallback((id: string, element: HTMLDivElement | null) => {
+    if (element) paneRefs.current.set(id, element)
+    else paneRefs.current.delete(id)
+  }, [])
+
+  const renderNewTabFor = (tab: TabDTO) => (
+    <NewTabPage
+      onSubmit={(value) => navigateTab(tab.id, value)}
+      onNavigate={(value) => navigateTab(tab.id, value)}
+      topSites={topSites}
+      recentlyClosed={closedTabs}
+      searchEngineName={activeEngine.name}
+      isPrivate={isPrivate}
+    />
+  )
+
   if (!ready) {
     return (
       <div className="boot-screen">
@@ -932,13 +1203,22 @@ export default function App() {
   }
 
   return (
-    <div className="app" data-private={isPrivate ? 'true' : undefined}>
+    <div
+      className="app"
+      data-private={isPrivate ? 'true' : undefined}
+      data-tab-position={settings.tabStripPosition}
+      data-split={splitActive ? 'true' : undefined}
+    >
       <TabStrip
         tabs={tabs}
         activeTabId={activeId}
         isPrivate={isPrivate}
         aiOpen={aiOpen}
+        splitActive={splitActive}
+        splitTabIds={splitTabIds}
+        position={settings.tabStripPosition}
         downloadCount={activeDownloadCount}
+        extensionCount={extensionCount}
         onSelectTab={(id) => void switchTab(id)}
         onCloseTab={(id) => void closeTab(id)}
         onMuteTab={(id) => void window.electronAPI.tab.mute(id).catch(() => undefined)}
@@ -954,9 +1234,17 @@ export default function App() {
           void window.electronAPI.tab.reorder(from, to).catch(() => undefined)
         }}
         onToggleAi={toggleAi}
+        onToggleSplit={toggleSplit}
+        onSplitTab={(id) => void splitWithTab(id)}
+        onDetachTab={(id) => void detachTab(id)}
+        onPositionChange={(position: TabStripPosition) => {
+          void updateSettings({ tabStripPosition: position })
+        }}
         onOpenDownloads={() => setDownloadsOpen(true)}
         onOpenHistory={() => setHistoryOpen(true)}
         onOpenSettings={() => openSettings('general')}
+        onOpenExtensions={() => openSettings('extensions')}
+        notify={notify}
       />
 
       <div className="browser-shell">
@@ -985,6 +1273,25 @@ export default function App() {
           />
 
           <div className="toolbar-actions">
+            <button
+              className={`icon-btn ${splitActive ? 'active' : ''}`}
+              onClick={toggleSplit}
+              title={splitActive ? 'Exit split view (Ctrl+Shift+S)' : 'Split view (Ctrl+Shift+S)'}
+              aria-label={splitActive ? 'Exit split view' : 'Open split view'}
+              aria-pressed={splitActive}
+            >
+              <Icon name="split" />
+            </button>
+            {splitActive && (
+              <button
+                className="icon-btn"
+                onClick={() => setSplitOrientation((orientation) => (orientation === 'row' ? 'column' : 'row'))}
+                title="Flip split layout"
+                aria-label="Flip split layout"
+              >
+                <Icon name="layout" />
+              </button>
+            )}
             <button
               className={`icon-btn ${bookmarked ? 'active' : ''}`}
               onClick={() => void toggleBookmark()}
@@ -1018,6 +1325,15 @@ export default function App() {
               aria-label="Settings"
             >
               <Icon name="settings" />
+            </button>
+            <button
+              className="icon-btn"
+              onClick={() => openSettings('extensions')}
+              title="Chrome extensions"
+              aria-label="Chrome extensions"
+            >
+              <Icon name="puzzle" />
+              {extensionCount > 0 && <span className="icon-badge">{extensionCount}</span>}
             </button>
             <button
               className={`icon-btn ai-toggle ${aiOpen ? 'active' : ''}`}
@@ -1098,26 +1414,44 @@ export default function App() {
         )}
 
         <div className={`workspace ${aiOpen ? `workspace-ai-${aiPosition}` : ''}`}>
-          <div className="view-stack" ref={viewStackRef}>
-            {activeTab && isNewTab(activeTab.url) && (
-              <div className="ntp-layer">
-                <NewTabPage
-                  onSubmit={navigate}
-                  onNavigate={navigate}
-                  topSites={topSites}
-                  recentlyClosed={closedTabs}
-                  searchEngineName={activeEngine.name}
-                  isPrivate={isPrivate}
-                />
-              </div>
-            )}
-            {!activeTab && (
-              <div className="empty-workspace">
-                <p>No tabs are open.</p>
-                <button className="primary-btn" onClick={() => void createTab()}>
-                  <Icon name="plus" size={15} /> New tab
-                </button>
-              </div>
+          <div className={`view-stack ${splitActive ? 'view-stack-split' : ''}`} ref={viewStackRef}>
+            {splitActive && splitTabs.length > 0 ? (
+              <SplitWorkspace
+                tabs={splitTabs}
+                activeTabId={activeId}
+                orientation={splitOrientation}
+                isNewTab={isNewTab}
+                renderNewTab={renderNewTabFor}
+                onFocus={(id) => {
+                  if (id !== activeIdRef.current) void switchTab(id)
+                }}
+                onExpand={expandPane}
+                onClosePane={closeSplitPane}
+                setPaneRef={setPaneRef}
+              />
+            ) : (
+              <>
+                {activeTab && isNewTab(activeTab.url) && (
+                  <div className="ntp-layer">
+                    <NewTabPage
+                      onSubmit={navigate}
+                      onNavigate={navigate}
+                      topSites={topSites}
+                      recentlyClosed={closedTabs}
+                      searchEngineName={activeEngine.name}
+                      isPrivate={isPrivate}
+                    />
+                  </div>
+                )}
+                {!activeTab && (
+                  <div className="empty-workspace">
+                    <p>No tabs are open.</p>
+                    <button className="primary-btn" onClick={() => void createTab()}>
+                      <Icon name="plus" size={15} /> New tab
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
 
@@ -1195,6 +1529,16 @@ export default function App() {
           <span className={`status-indicator ${activeTab?.loading ? 'loading' : ''}`} />
           <span className="status-url">{activeTab ? (isNewTab(activeTab.url) ? 'New tab' : activeTab.url) : 'Ready'}</span>
           <span className="status-spacer" />
+          {splitActive && (
+            <span className="status-meta split-status">
+              <Icon name="split" size={11} /> {splitTabs.length} panes
+            </span>
+          )}
+          {activeAccount && (
+            <span className="status-meta account-status" title={`Google profile: ${activeAccount.email}`}>
+              <Icon name="user" size={11} /> {activeAccount.email.split('@')[0]}
+            </span>
+          )}
           {activeTab?.crashed && <span className="status-warning">Page crashed — reload to recover</span>}
           {activeTab && (activeTab.zoomFactor || 1) !== 1 && (
             <span className="status-meta">{Math.round((activeTab.zoomFactor || 1) * 100)}%</span>

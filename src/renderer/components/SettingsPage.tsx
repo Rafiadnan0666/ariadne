@@ -1,5 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
-import type { AppInfoDTO, AppSettingsDTO, SearchEngineDTO } from '../types'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type {
+  AccountsStateDTO,
+  AppInfoDTO,
+  AppSettingsDTO,
+  InstalledExtensionDTO,
+  SearchEngineDTO,
+} from '../types'
 import { Icon, type IconName } from './Icon'
 import { Logo } from './Logo'
 
@@ -9,6 +15,8 @@ export type SettingsSection =
   | 'search'
   | 'privacy'
   | 'security'
+  | 'extensions'
+  | 'account'
   | 'shortcuts'
   | 'ai'
   | 'about'
@@ -31,6 +39,8 @@ const SECTIONS: Array<{ id: SettingsSection; label: string; icon: IconName }> = 
   { id: 'search', label: 'Search', icon: 'search' },
   { id: 'privacy', label: 'Privacy', icon: 'shield' },
   { id: 'security', label: 'Security', icon: 'lock' },
+  { id: 'extensions', label: 'Extensions', icon: 'puzzle' },
+  { id: 'account', label: 'Account', icon: 'user' },
   { id: 'shortcuts', label: 'Shortcuts', icon: 'copy' },
   { id: 'ai', label: 'AI', icon: 'sparkle' },
   { id: 'about', label: 'About', icon: 'globe' },
@@ -44,6 +54,9 @@ const SHORTCUTS: Array<[string, string]> = [
   ['Reopen closed tab', 'Ctrl+Shift+T'],
   ['Next tab', 'Ctrl+Tab'],
   ['Previous tab', 'Ctrl+Shift+Tab'],
+  ['Split view', 'Ctrl+Shift+S'],
+  ['Flip split layout', 'Ctrl+Shift+L'],
+  ['Detach tab to new window', 'Ctrl+Shift+M'],
   ['Focus address bar', 'Ctrl+L'],
   ['Find in page', 'Ctrl+F'],
   ['Find next / previous', 'F3 / Shift+F3'],
@@ -82,6 +95,47 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [status, setStatus] = useState<{ kind: 'info' | 'error' | 'success' | 'warning'; text: string } | null>(null)
   const [clearOptions, setClearOptions] = useState({ history: true, cookies: false, cache: true, permissions: false })
   const previousSettings = useRef(settings)
+  const [extensions, setExtensions] = useState<InstalledExtensionDTO[]>([])
+  const [accounts, setAccounts] = useState<AccountsStateDTO | null>(null)
+  const [extensionBusy, setExtensionBusy] = useState<string | null>(null)
+  const [manualEmail, setManualEmail] = useState('')
+  const [manualName, setManualName] = useState('')
+
+  const refreshExtensions = useCallback(async () => {
+    try {
+      setExtensions(await window.electronAPI.extensions.list())
+    } catch (error) {
+      setStatus({ kind: 'error', text: `Could not list extensions: ${String(error)}` })
+    }
+  }, [])
+
+  const refreshAccounts = useCallback(async () => {
+    try {
+      setAccounts(await window.electronAPI.accounts.getState())
+    } catch (error) {
+      setStatus({ kind: 'error', text: `Could not read account profiles: ${String(error)}` })
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!isOpen) return
+    if (section === 'extensions') void refreshExtensions()
+    if (section === 'account') void refreshAccounts()
+  }, [isOpen, section, refreshExtensions, refreshAccounts])
+
+  useEffect(() => {
+    if (!isOpen) return
+    const offExtensions = window.electronAPI.on('extensions-updated', (list: InstalledExtensionDTO[]) =>
+      setExtensions(list)
+    )
+    const offAccounts = window.electronAPI.on('accounts-updated', (state: AccountsStateDTO) =>
+      setAccounts(state)
+    )
+    return () => {
+      offExtensions()
+      offAccounts()
+    }
+  }, [isOpen])
 
   useEffect(() => {
     if (!isOpen) return
@@ -280,6 +334,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <option value="comfortable">Comfortable</option>
                   </select>
                 </label>
+                <div className="field">
+                  <span>Tab sidebar position</span>
+                  <div className="dock-options">
+                    {(['left', 'right', 'top', 'bottom'] as const).map((position) => (
+                      <button
+                        key={position}
+                        className={`dock-option ${draft.tabStripPosition === position ? 'active' : ''}`}
+                        onClick={() => patch({ tabStripPosition: position })}
+                      >
+                        <span className={`dock-preview dock-preview-${position}`} aria-hidden="true" />
+                        {position[0].toUpperCase() + position.slice(1)}
+                      </button>
+                    ))}
+                  </div>
+                  <small>You can also change this from the tab sidebar itself.</small>
+                </div>
                 <p className="settings-note">
                   Ariadne is designed dark-first. The accent color is used for focus rings, active tabs and AI affordances only.
                 </p>
@@ -586,6 +656,401 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <p className="settings-note">
                     Opens the Chromium certificate manager for HTTPS/SSL certificates.
                   </p>
+                </div>
+              </section>
+            )}
+
+            {section === 'extensions' && (
+              <section className="settings-section">
+                <h3>Extensions</h3>
+                <p className="settings-note">
+                  Ariadne loads unpacked Chrome extensions into the persistent browser profile. Chrome Web Store
+                  <code>.crx</code> packages are not supported by Electron, so download and unpack the extension first,
+                  then choose its folder.
+                </p>
+
+                <div className="settings-actions">
+                  <button
+                    className="primary-btn small"
+                    disabled={extensionBusy === 'choose'}
+                    onClick={async () => {
+                      setExtensionBusy('choose')
+                      setStatus(null)
+                      try {
+                        const result = await window.electronAPI.extensions.choose()
+                        if (result.canceled) return
+                        if (!result.success) {
+                          setStatus({ kind: 'error', text: result.error || 'The extension could not be loaded.' })
+                        } else {
+                          setStatus({
+                            kind: 'success',
+                            text: `${result.extension?.name ?? 'Extension'} loaded. Open a new tab to see it in action.`,
+                          })
+                        }
+                        await refreshExtensions()
+                      } catch (error) {
+                        setStatus({ kind: 'error', text: String(error) })
+                      } finally {
+                        setExtensionBusy(null)
+                      }
+                    }}
+                  >
+                    <Icon name="folder" size={13} /> Load unpacked extension…
+                  </button>
+                  <button
+                    className="secondary-btn small"
+                    disabled={extensionBusy === 'refresh'}
+                    onClick={async () => {
+                      setExtensionBusy('refresh')
+                      try {
+                        await refreshExtensions()
+                      } finally {
+                        setExtensionBusy(null)
+                      }
+                    }}
+                  >
+                    <Icon name="reload" size={13} /> Refresh list
+                  </button>
+                </div>
+
+                <div className="extension-list">
+                  {extensions.length === 0 && (
+                    <div className="settings-empty">
+                      <Icon name="puzzle" size={22} />
+                      <p>No extensions installed yet.</p>
+                      <small>Unpacked extensions persist between launches.</small>
+                    </div>
+                  )}
+                  {extensions.map((extension) => (
+                    <div key={extension.id} className={`extension-card ${extension.error ? 'has-error' : ''}`}>
+                      <span className="extension-icon">
+                        {extension.icon ? (
+                          <img src={extension.icon} alt="" />
+                        ) : (
+                          <Icon name="puzzle" size={18} />
+                        )}
+                      </span>
+                      <div className="extension-copy">
+                        <strong>{extension.name}</strong>
+                        <span>
+                          v{extension.version} · {extension.enabled ? 'Enabled' : 'Disabled'}
+                        </span>
+                        <small title={extension.path}>{extension.path}</small>
+                        {extension.error && <span className="extension-error">{extension.error}</span>}
+                      </div>
+                      <div className="extension-actions">
+                        <button
+                          className="secondary-btn small"
+                          disabled={extensionBusy === extension.id}
+                          onClick={async () => {
+                            setExtensionBusy(extension.id)
+                            setStatus(null)
+                            try {
+                              const result = await window.electronAPI.extensions.reload(extension.id)
+                              if (!result.success) {
+                                setStatus({ kind: 'error', text: result.error || 'Could not reload the extension.' })
+                              }
+                              await refreshExtensions()
+                            } catch (error) {
+                              setStatus({ kind: 'error', text: String(error) })
+                            } finally {
+                              setExtensionBusy(null)
+                            }
+                          }}
+                        >
+                          Reload
+                        </button>
+                        <button
+                          className="secondary-btn small danger"
+                          disabled={extensionBusy === extension.id}
+                          onClick={async () => {
+                            if (!window.confirm(`Unload ${extension.name}? It will be removed from this profile.`)) return
+                            setExtensionBusy(extension.id)
+                            setStatus(null)
+                            try {
+                              const result = await window.electronAPI.extensions.unload(extension.id)
+                              if (!result.success) {
+                                setStatus({ kind: 'error', text: result.error || 'Could not unload the extension.' })
+                              }
+                              await refreshExtensions()
+                            } catch (error) {
+                              setStatus({ kind: 'error', text: String(error) })
+                            } finally {
+                              setExtensionBusy(null)
+                            }
+                          }}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {section === 'account' && (
+              <section className="settings-section">
+                <h3>Google accounts</h3>
+                <p className="settings-note">
+                  Ariadne reads the Google accounts already signed in to this profile and keeps a separate settings
+                  snapshot for each one. When you switch accounts, the matching profile is applied automatically.
+                </p>
+
+                <label className="toggle-row">
+                  <span>
+                    <strong>Switch settings automatically</strong>
+                    <small>
+                      Watch Google pages and apply the saved profile for whichever account is active. Settings changed
+                      while signed in are saved back to that profile.
+                    </small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={accounts?.autoApply ?? true}
+                    onChange={async (event) => {
+                      const enabled = event.target.checked
+                      try {
+                        setAccounts(await window.electronAPI.accounts.setAutoApply(enabled))
+                        setStatus({
+                          kind: 'success',
+                          text: enabled
+                            ? 'Automatic profile switching is on.'
+                            : 'Automatic profile switching is off.',
+                        })
+                      } catch (error) {
+                        setStatus({ kind: 'error', text: String(error) })
+                      }
+                    }}
+                  />
+                </label>
+
+                <div className="settings-actions">
+                  <button
+                    className="primary-btn small"
+                    disabled={extensionBusy === 'check-accounts'}
+                    onClick={async () => {
+                      setExtensionBusy('check-accounts')
+                      setStatus(null)
+                      try {
+                        const result = await window.electronAPI.accounts.check()
+                        setAccounts(result.state)
+                        setStatus({
+                          kind: result.appliedEmail ? 'success' : 'info',
+                          text: result.appliedEmail
+                            ? `Applied the profile for ${result.appliedEmail}.`
+                            : result.state.detected.length > 0
+                            ? 'Google accounts detected.'
+                            : 'No signed-in Google account was detected. Sign in on google.com and try again.',
+                        })
+                      } catch (error) {
+                        setStatus({ kind: 'error', text: String(error) })
+                      } finally {
+                        setExtensionBusy(null)
+                      }
+                    }}
+                  >
+                    <Icon name="reload" size={13} /> Detect Google accounts now
+                  </button>
+                  {accounts?.activeEmail && (
+                    <button
+                      className="secondary-btn small"
+                      disabled={extensionBusy === 'save-account'}
+                      onClick={async () => {
+                        setExtensionBusy('save-account')
+                        setStatus(null)
+                        try {
+                          const result = await window.electronAPI.accounts.saveCurrent(accounts.activeEmail!)
+                          if (result.success && result.state) {
+                            setAccounts(result.state)
+                            setStatus({ kind: 'success', text: `Saved current settings to ${accounts.activeEmail}.` })
+                          } else {
+                            setStatus({ kind: 'error', text: result.error || 'Could not save the profile.' })
+                          }
+                        } catch (error) {
+                          setStatus({ kind: 'error', text: String(error) })
+                        } finally {
+                          setExtensionBusy(null)
+                        }
+                      }}
+                    >
+                      <Icon name="check" size={13} /> Save current settings to active account
+                    </button>
+                  )}
+                </div>
+
+                <div className="settings-subsection">
+                  <h4>Active account</h4>
+                  {accounts?.activeEmail ? (
+                    <div className="account-active">
+                      <span className="account-avatar">{accounts.activeEmail.slice(0, 1).toUpperCase()}</span>
+                      <div>
+                        <strong>{accounts.activeEmail}</strong>
+                        <small>
+                          {accounts.profiles.find((profile) => profile.email === accounts.activeEmail)?.name ||
+                            'Google account'}
+                          {' · '}
+                          Profile saved{' '}
+                          {new Date(
+                            accounts.profiles.find((profile) => profile.email === accounts.activeEmail)?.updatedAt ?? 0
+                          ).toLocaleString()}
+                        </small>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="settings-note">
+                      No account is active yet. Visit google.com while signed in, then use Detect now.
+                    </p>
+                  )}
+                </div>
+
+                <div className="settings-subsection">
+                  <h4>Saved profiles</h4>
+                  {accounts && accounts.profiles.length === 0 && (
+                    <p className="settings-note">Profiles appear here after you save the current settings.</p>
+                  )}
+                  <div className="account-list">
+                    {accounts?.profiles.map((profile) => (
+                      <div
+                        key={profile.email}
+                        className={`account-card ${accounts.activeEmail === profile.email ? 'active' : ''}`}
+                      >
+                        <span className="account-avatar">{profile.email.slice(0, 1).toUpperCase()}</span>
+                        <div className="account-copy">
+                          <strong>{profile.email}</strong>
+                          <span>
+                            {profile.name || 'Google account'} · updated{' '}
+                            {new Date(profile.updatedAt).toLocaleString()}
+                          </span>
+                          <small>
+                            {Object.keys(profile.settings).length} settings saved ·{' '}
+                            {profile.settings.defaultSearchEngine
+                              ? `search: ${profile.settings.defaultSearchEngine}`
+                              : 'browser defaults'}
+                          </small>
+                        </div>
+                        <div className="account-actions">
+                          <button
+                            className="secondary-btn small"
+                            onClick={async () => {
+                              setStatus(null)
+                              try {
+                                const result = await window.electronAPI.accounts.apply(profile.email)
+                                if (result.success && result.state) {
+                                  setAccounts(result.state)
+                                  setStatus({ kind: 'success', text: `Applied the profile for ${profile.email}.` })
+                                } else {
+                                  setStatus({ kind: 'error', text: result.error || 'Could not apply the profile.' })
+                                }
+                              } catch (error) {
+                                setStatus({ kind: 'error', text: String(error) })
+                              }
+                            }}
+                          >
+                            Apply
+                          </button>
+                          <button
+                            className="secondary-btn small danger"
+                            onClick={async () => {
+                              if (!window.confirm(`Forget the saved profile for ${profile.email}?`)) return
+                              try {
+                                setAccounts(await window.electronAPI.accounts.forget(profile.email))
+                                setStatus({ kind: 'info', text: `Removed the profile for ${profile.email}.` })
+                              } catch (error) {
+                                setStatus({ kind: 'error', text: String(error) })
+                              }
+                            }}
+                          >
+                            Forget
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {accounts && accounts.detected.length > 0 && (
+                  <div className="settings-subsection">
+                    <h4>Signed in on Google</h4>
+                    <div className="account-list">
+                      {accounts.detected.map((identity) => (
+                        <div key={identity.email} className="account-card detected">
+                          <span className="account-avatar">{identity.email.slice(0, 1).toUpperCase()}</span>
+                          <div className="account-copy">
+                            <strong>{identity.email}</strong>
+                            <span>{identity.name || 'Google account'}</span>
+                          </div>
+                          <div className="account-actions">
+                            <button
+                              className="secondary-btn small"
+                              onClick={async () => {
+                                setStatus(null)
+                                try {
+                                  const result = await window.electronAPI.accounts.saveCurrent(identity.email, identity.name)
+                                  if (result.success && result.state) {
+                                    setAccounts(result.state)
+                                    setStatus({
+                                      kind: 'success',
+                                      text: `Saved the current settings as the profile for ${identity.email}.`,
+                                    })
+                                  } else {
+                                    setStatus({ kind: 'error', text: result.error || 'Could not save the profile.' })
+                                  }
+                                } catch (error) {
+                                  setStatus({ kind: 'error', text: String(error) })
+                                }
+                              }}
+                            >
+                              Save current settings
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="settings-subsection">
+                  <h4>Add a profile manually</h4>
+                  <p className="settings-note">
+                    Useful for accounts you use in another window. This stores the current settings under the address you
+                    enter.
+                  </p>
+                  <div className="account-manual">
+                    <input
+                      type="email"
+                      value={manualEmail}
+                      placeholder="you@gmail.com"
+                      onChange={(event) => setManualEmail(event.target.value)}
+                    />
+                    <input
+                      value={manualName}
+                      placeholder="Display name (optional)"
+                      onChange={(event) => setManualName(event.target.value)}
+                    />
+                    <button
+                      className="secondary-btn small"
+                      disabled={!manualEmail.includes('@')}
+                      onClick={async () => {
+                        setStatus(null)
+                        try {
+                          const result = await window.electronAPI.accounts.addManual(manualEmail, manualName)
+                          if (result.success && result.state) {
+                            setAccounts(result.state)
+                            setManualEmail('')
+                            setManualName('')
+                            setStatus({ kind: 'success', text: 'Profile saved.' })
+                          } else {
+                            setStatus({ kind: 'error', text: result.error || 'Could not save the profile.' })
+                          }
+                        } catch (error) {
+                          setStatus({ kind: 'error', text: String(error) })
+                        }
+                      }}
+                    >
+                      Save profile
+                    </button>
+                  </div>
                 </div>
               </section>
             )}

@@ -73,6 +73,52 @@ export interface AppSettingsDTO {
   downloadScanning: boolean
   downloadPath: string
   aiSidebarOpen: boolean
+  tabStripPosition: TabStripPosition
+}
+
+export type TabStripPosition = 'left' | 'right' | 'top' | 'bottom'
+
+export interface ViewLayoutEntryDTO {
+  tabId: string
+  bounds: { x: number; y: number; width: number; height: number }
+}
+
+export interface WindowSummaryDTO {
+  id: number
+  isPrivate: boolean
+  tabCount: number
+  title: string
+  url: string
+}
+
+export interface InstalledExtensionDTO {
+  id: string
+  name: string
+  version: string
+  path: string
+  enabled: boolean
+  icon?: string
+  error?: string
+}
+
+export interface GoogleIdentityDTO {
+  email: string
+  name: string
+}
+
+export interface AccountProfileDTO {
+  email: string
+  name: string
+  settings: Partial<AppSettingsDTO>
+  updatedAt: number
+}
+
+export interface AccountsStateDTO {
+  autoApply: boolean
+  activeEmail: string | null
+  profiles: AccountProfileDTO[]
+  detected: GoogleIdentityDTO[]
+  lastCheckedAt: number | null
 }
 
 export interface SearchEngineDTO {

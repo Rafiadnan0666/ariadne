@@ -47,6 +47,8 @@ import {
   printTab,
   reorderTab,
   closeTabsForWindow,
+  moveTabToWindow,
+  ensureActiveTab,
   type CreateTabOptions,
   type TabState,
 } from './tabs'
@@ -57,6 +59,28 @@ import { contextService } from './context/service'
 import { openDocument, detectDocumentType } from './documents'
 import { search as ariadneSearch } from './search-engine'
 import { downloadManager, type DownloadRecord } from './downloads'
+import {
+  initExtensions,
+  installExtension,
+  listExtensions,
+  reloadExtension,
+  uninstallExtension,
+  type InstalledExtension,
+} from './extensions'
+import {
+  detectGoogleAccounts,
+  didLastCheckFail,
+  getAccountsState,
+  getProfile,
+  removeProfile,
+  setActiveAccount,
+  setAutoApply,
+  setDetectedAccounts,
+  updateProfileSettings,
+  upsertProfile,
+  isGoogleAccountEmail,
+  type AccountsState,
+} from './accounts'
 import {
   initPermissions,
   configureSessionPermissions,
@@ -129,6 +153,7 @@ interface AppSettings {
   downloadScanning: boolean
   downloadPath: string
   aiSidebarOpen: boolean
+  tabStripPosition: 'left' | 'right' | 'top' | 'bottom'
 }
 
 interface WindowState {
@@ -194,6 +219,35 @@ const DEFAULT_SETTINGS: AppSettings = {
   downloadScanning: true,
   downloadPath: '',
   aiSidebarOpen: false,
+  tabStripPosition: 'left',
+}
+
+/**
+ * Only these settings travel with a Google-account profile. Window state,
+ * downloads and AI keys stay tied to the device (and keychain) instead.
+ */
+const ACCOUNT_SETTING_KEYS: Array<keyof AppSettings> = [
+  'theme',
+  'accentColor',
+  'density',
+  'showBookmarksBar',
+  'homePage',
+  'defaultSearchEngine',
+  'dnsOverHttps',
+  'dnsProvider',
+  'safeBrowsing',
+  'httpsOnly',
+  'warnInsecure',
+  'passwordBreachCheck',
+  'blockAds',
+  'blockTrackers',
+  'tabStripPosition',
+]
+
+function accountSettingsSnapshot(settings: AppSettings): Record<string, unknown> {
+  const snapshot: Record<string, unknown> = {}
+  for (const key of ACCOUNT_SETTING_KEYS) snapshot[key] = settings[key]
+  return snapshot
 }
 
 const windows = new Map<number, WindowState>()
@@ -209,6 +263,11 @@ const tabContents = new Map<number, string>()
 const tabViews = new Map<string, WebContentsView>()
 const windowViewBounds = new Map<number, Electron.Rectangle>()
 const windowViewHidden = new Set<number>()
+interface ViewLayoutEntry {
+  tabId: string
+  bounds: Electron.Rectangle
+}
+const windowViewLayouts = new Map<number, ViewLayoutEntry[]>()
 const agentTabs = new Set<string>()
 const htmlFullscreenBounds = new Map<string, Electron.Rectangle>()
 const privatePartitions = new Set<string>()
@@ -390,6 +449,17 @@ function saveSettings(patch: Partial<AppSettings>): AppSettings {
   settingsStore.set('settings', next)
   applySettings(next)
   broadcast('settings-updated', next)
+
+  // Keep the signed-in Google account's preset in sync with live edits, so
+  // switching accounts restores the configuration that belonged to each one.
+  try {
+    const accounts = getAccountsState()
+    if (accounts.autoApply && accounts.activeEmail) {
+      updateProfileSettings(accounts.activeEmail, accountSettingsSnapshot(next))
+    }
+  } catch (error) {
+    log.warn('[Accounts] Could not update the active profile:', error)
+  }
 
   // DoH configuration is applied when the app starts, so only warn when the
   // value actually changed (the settings form submits the full object).
@@ -636,12 +706,28 @@ function updateAllViewVisibility(windowId: number): void {
   const active = tabs.find((tab) => tab.active)
   const hidden = windowViewHidden.has(windowId)
   const bounds = currentViewBounds(windowId)
+  const layout = windowViewLayouts.get(windowId)
   for (const tab of tabs) {
     const view = getTabView(tab.id)
     if (!view) continue
-    const visible = !hidden && tab.id === active?.id && !isNewTabUrl(tab.url)
+
+    let visible = false
+    let targetBounds: Electron.Rectangle | undefined
+    if (!hidden && !isNewTabUrl(tab.url)) {
+      if (layout && layout.length > 0) {
+        const entry = layout.find((candidate) => candidate.tabId === tab.id)
+        if (entry) {
+          visible = true
+          targetBounds = entry.bounds
+        }
+      } else if (tab.id === active?.id) {
+        visible = true
+        targetBounds = bounds
+      }
+    }
+
     try {
-      if (visible) view.setBounds(bounds)
+      if (visible && targetBounds) view.setBounds(targetBounds)
       view.setVisible(visible)
     } catch {
       // The window or view can disappear between the state read and this call.
@@ -649,15 +735,72 @@ function updateAllViewVisibility(windowId: number): void {
   }
 }
 
-function setViewBoundsForWindow(windowId: number, bounds: Electron.Rectangle): void {
+function clampViewBounds(windowId: number, bounds: Electron.Rectangle): Electron.Rectangle | null {
   const state = windows.get(windowId)
-  if (!state) return
+  if (!state) return null
+  if (
+    !bounds ||
+    !Number.isFinite(bounds.x) ||
+    !Number.isFinite(bounds.y) ||
+    !Number.isFinite(bounds.width) ||
+    !Number.isFinite(bounds.height)
+  ) {
+    return null
+  }
   const [maxWidth, maxHeight] = state.window.getContentSize()
   const x = Math.max(0, Math.min(Math.round(bounds.x), Math.max(0, maxWidth - 1)))
   const y = Math.max(0, Math.min(Math.round(bounds.y), Math.max(0, maxHeight - 1)))
   const width = Math.max(1, Math.min(Math.round(bounds.width), maxWidth - x))
   const height = Math.max(1, Math.min(Math.round(bounds.height), maxHeight - y))
-  windowViewBounds.set(windowId, { x, y, width, height })
+  return { x, y, width, height }
+}
+
+function setViewLayoutForWindow(
+  windowId: number,
+  entries: Array<{ tabId?: unknown; bounds?: Electron.Rectangle }>
+): void {
+  const state = windows.get(windowId)
+  if (!state) return
+  if (!Array.isArray(entries) || entries.length === 0) {
+    windowViewLayouts.delete(windowId)
+    updateAllViewVisibility(windowId)
+    return
+  }
+
+  const windowTabs = new Set(getTabs(windowId).map((tab) => tab.id))
+  const seen = new Set<string>()
+  const layout: ViewLayoutEntry[] = []
+  for (const entry of entries) {
+    if (!entry || typeof entry.tabId !== 'string' || !windowTabs.has(entry.tabId)) continue
+    if (seen.has(entry.tabId)) continue
+    const clamped = entry.bounds ? clampViewBounds(windowId, entry.bounds) : null
+    if (!clamped) continue
+    seen.add(entry.tabId)
+    layout.push({ tabId: entry.tabId, bounds: clamped })
+  }
+
+  if (layout.length === 0) windowViewLayouts.delete(windowId)
+  else windowViewLayouts.set(windowId, layout)
+  updateAllViewVisibility(windowId)
+}
+
+function removeTabFromLayouts(tabId: string): void {
+  for (const [windowId, layout] of windowViewLayouts) {
+    const next = layout.filter((entry) => entry.tabId !== tabId)
+    if (next.length === layout.length) continue
+    if (next.length === 0) windowViewLayouts.delete(windowId)
+    else windowViewLayouts.set(windowId, next)
+  }
+}
+
+function setViewBoundsForWindow(windowId: number, bounds: Electron.Rectangle): void {
+  const state = windows.get(windowId)
+  if (!state) return
+  const clamped = clampViewBounds(windowId, bounds)
+  if (!clamped) return
+  // A single global rectangle means split layout is off.
+  windowViewLayouts.delete(windowId)
+  windowViewBounds.set(windowId, clamped)
   updateAllViewVisibility(windowId)
 }
 
@@ -788,6 +931,7 @@ async function closeTabAndView(id: string, windowId: number): Promise<string | n
   if (!tab || tab.windowId !== windowId) return null
   aiSystem.unregisterTab(id)
   contextService.removeTab(id)
+  removeTabFromLayouts(id)
   destroyTabView(id)
   const next = await closeTab(id, windowId)
   sendTabs(windowId)
@@ -836,6 +980,132 @@ function recordNavigation(tab: TabState): void {
   }
 }
 
+function isGoogleAccountSurface(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    const host = parsed.hostname.toLowerCase()
+    if (host === 'accounts.google.com' || host === 'myaccount.google.com') return true
+    // Other Google services carry `authuser=N` when the user explicitly
+    // switched to a secondary account.
+    return (
+      (host === 'google.com' || host.endsWith('.google.com')) &&
+      parsed.searchParams.has('authuser')
+    )
+  } catch {
+    return false
+  }
+}
+
+/** Google puts the zero-based account slot in `authuser` on multi-account links. */
+function googleAuthUserIndex(url: string): number | null {
+  try {
+    const value = new URL(url).searchParams.get('authuser')
+    if (value === null || value === '') return null
+    const index = Number.parseInt(value, 10)
+    return Number.isFinite(index) && index >= 0 ? index : null
+  } catch {
+    return null
+  }
+}
+
+function scheduleGoogleAccountCheck(delayMs = 1500, authUserIndex: number | null = null): void {
+  if (googleCheckTimer) clearTimeout(googleCheckTimer)
+  googleCheckTimer = setTimeout(() => {
+    googleCheckTimer = null
+    void checkGoogleAccounts({ authUserIndex })
+  }, delayMs)
+  googleCheckTimer.unref()
+}
+
+let googleCheckTimer: NodeJS.Timeout | null = null
+let googleCheckInFlight: Promise<{ state: AccountsState; appliedEmail: string | null }> | null = null
+
+function broadcastAccounts(): void {
+  broadcast('accounts-updated', getAccountsState())
+}
+
+/**
+ * Read the signed-in Google identity from the normal browser partition and
+ * switch to that account's saved configuration. Called after Google pages
+ * load, on startup and from Settings → Account.
+ */
+async function checkGoogleAccounts(
+  options: { manual?: boolean; quiet?: boolean; authUserIndex?: number | null } = {}
+): Promise<{ state: AccountsState; appliedEmail: string | null }> {
+  if (googleCheckInFlight) return googleCheckInFlight
+  googleCheckInFlight = (async () => {
+    const previous = getAccountsState()
+    const identities = await detectGoogleAccounts()
+    if (didLastCheckFail()) {
+      // Never discard the active profile because of a transient network error.
+      if (options.manual) {
+        broadcast('toast', {
+          text: 'Could not reach Google to check the signed-in account. Check your connection and try again.',
+          kind: 'warning',
+        })
+      }
+      broadcastAccounts()
+      return { state: getAccountsState(), appliedEmail: null }
+    }
+    setDetectedAccounts(identities)
+    // `authuser` follows Google's account-list order, so prefer that slot when
+    // the user switched accounts through a Google service URL.
+    const preferred =
+      options.authUserIndex !== null && options.authUserIndex !== undefined
+        ? identities[options.authUserIndex]
+        : undefined
+    const primary = preferred ?? identities[0] ?? null
+    let appliedEmail: string | null = null
+
+    if (!primary) {
+      if (previous.activeEmail) setActiveAccount(null)
+      if (options.manual) {
+        broadcast('toast', {
+          text: 'No signed-in Google account was found. Sign in at google.com in a normal tab, then check again.',
+          kind: 'warning',
+        })
+      }
+      const state = getAccountsState()
+      broadcastAccounts()
+      return { state, appliedEmail }
+    }
+
+    setActiveAccount(primary.email)
+    let profile = getProfile(primary.email)
+    if (!profile) {
+      profile =
+        upsertProfile(primary.email, accountSettingsSnapshot(getSettings()), primary.name) ?? undefined
+      if (profile && !options.quiet) {
+        broadcast('toast', {
+          text: `Created a profile for ${primary.email}. Changes you make now are saved to it automatically.`,
+          kind: 'success',
+        })
+      }
+    }
+
+    if (profile && getAccountsState().autoApply) {
+      const shouldApply = options.manual || previous.activeEmail !== primary.email
+      if (shouldApply) {
+        saveSettings(profile.settings as Partial<AppSettings>)
+        appliedEmail = primary.email
+        if (!options.quiet) {
+          broadcast('toast', {
+            text: `Applied ${primary.email}'s Ariadne configuration`,
+            kind: 'success',
+          })
+        }
+      }
+    }
+
+    const state = getAccountsState()
+    broadcastAccounts()
+    return { state, appliedEmail }
+  })().finally(() => {
+    googleCheckInFlight = null
+  })
+  return googleCheckInFlight
+}
+
 function attachTabEvents(tabId: string, contents: Electron.WebContents): void {
   if (tabContents.get(contents.id) === tabId) return
   tabContents.set(contents.id, tabId)
@@ -859,6 +1129,10 @@ function attachTabEvents(tabId: string, contents: Electron.WebContents): void {
   contents.on('did-stop-loading', () => {
     setTabLoading(tabId, false)
     refresh({ title: true })
+    const tab = getTabById(tabId)
+    if (tab && !tab.isPrivate && isGoogleAccountSurface(tab.url)) {
+      scheduleGoogleAccountCheck(1500, googleAuthUserIndex(tab.url))
+    }
   })
 
   contents.on('did-navigate', (_event, url) => {
@@ -866,6 +1140,9 @@ function attachTabEvents(tabId: string, contents: Electron.WebContents): void {
     if (!tab) return
     setUrl(tabId, url)
     refresh({ title: true, history: true })
+    if (!tab.isPrivate && isGoogleAccountSurface(url)) {
+      scheduleGoogleAccountCheck(1500, googleAuthUserIndex(url))
+    }
   })
 
   contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
@@ -874,6 +1151,9 @@ function attachTabEvents(tabId: string, contents: Electron.WebContents): void {
     if (!tab) return
     setUrl(tabId, url)
     refresh({ history: true })
+    if (!tab.isPrivate && isGoogleAccountSurface(url)) {
+      scheduleGoogleAccountCheck(1500, googleAuthUserIndex(url))
+    }
   })
 
   contents.on('page-title-updated', (_event, title) => {
@@ -931,6 +1211,21 @@ function attachTabEvents(tabId: string, contents: Electron.WebContents): void {
     }
   })
 
+  // Clicking a page inside a split pane should make that pane (and its
+  // address bar) the active one, exactly like Chrome's tab groups.
+  contents.on('focus', () => {
+    const tab = getTabById(tabId)
+    if (!tab || tab.active || tab.windowId === undefined) return
+    const layout = windowViewLayouts.get(tab.windowId)
+    if (!layout || !layout.some((entry) => entry.tabId === tabId)) return
+    void setActiveTab(tabId, tab.windowId).then(() => {
+      if (tab.windowId !== undefined) {
+        sendTabs(tab.windowId)
+        sendToWindow(tab.windowId, 'tab-action', { action: 'focus', tabId })
+      }
+    })
+  })
+
   contents.on('destroyed', () => {
     tabContents.delete(contents.id)
   })
@@ -979,7 +1274,9 @@ function registerSecurityHandlers(): void {
   })
 }
 
-function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}): BrowserWindow {
+function createBrowserWindow(
+  options: { isPrivate?: boolean; url?: string; initialTab?: boolean } = {}
+): BrowserWindow {
   const isPrivate = options.isPrivate === true
   const partition = isPrivate ? `ariadne-private-${randomUUID()}` : 'persist:ariadne'
   if (isPrivate) privatePartitions.add(partition)
@@ -1049,11 +1346,19 @@ function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}
     }
   })
 
+  window.webContents.on('did-finish-load', () => {
+    if (window.isDestroyed()) return
+    sendTabs(window.id)
+    updateAllViewVisibility(window.id)
+  })
+
   window.on('resize', () => {
     if (!window.isDestroyed()) updateAllViewVisibility(window.id)
   })
 
-  void createTabWithView(options.url || 'about:blank', { windowId: window.id, isPrivate })
+  if (options.initialTab !== false) {
+    void createTabWithView(options.url || 'about:blank', { windowId: window.id, isPrivate })
+  }
   } catch (e) {
     log.error('[createBrowserWindow] BrowserWindow creation failed:', e)
     throw e
@@ -1075,6 +1380,7 @@ function createBrowserWindow(options: { isPrivate?: boolean; url?: string } = {}
     }
     windowViewBounds.delete(window.id)
     windowViewHidden.delete(window.id)
+    windowViewLayouts.delete(window.id)
     windows.delete(window.id)
     if (isPrivate) {
       void ses.clearStorageData().catch(() => undefined)
@@ -1093,6 +1399,167 @@ function broadcastDownload(record: DownloadRecord): void {
     if (state.isPrivate !== (record.isPrivate === true)) continue
     state.window.webContents.send('download-updated', record)
   }
+}
+
+interface WindowSummary {
+  id: number
+  isPrivate: boolean
+  tabCount: number
+  title: string
+  url: string
+}
+
+function summarizeWindow(state: WindowState): WindowSummary {
+  const tabs = getTabs(state.id)
+  const active = tabs.find((tab) => tab.active) ?? tabs[0]
+  return {
+    id: state.id,
+    isPrivate: state.isPrivate,
+    tabCount: tabs.length,
+    title: active?.title || active?.url || 'New tab',
+    url: active?.url || '',
+  }
+}
+
+function mergeableWindows(owner: WindowState): WindowSummary[] {
+  return Array.from(windows.values())
+    .filter(
+      (candidate) =>
+        candidate.id !== owner.id &&
+        !candidate.window.isDestroyed() &&
+        candidate.partition === owner.partition &&
+        candidate.isPrivate === owner.isPrivate
+    )
+    .map(summarizeWindow)
+}
+
+/**
+ * Re-parent a live WebContentsView. Chrome/Electron keeps the whole page
+ * (history, scroll position, media, devtools) alive across the move.
+ */
+function transferTabView(tabId: string, source: WindowState, target: WindowState): boolean {
+  const view = getTabView(tabId)
+  if (!view) return true
+  try {
+    source.window.contentView.removeChildView(view)
+    target.window.contentView.addChildView(view)
+    view.setVisible(false)
+    return true
+  } catch (error) {
+    log.warn('[Tabs] Could not re-parent tab view:', error)
+    return false
+  }
+}
+
+async function moveTabBetweenWindows(
+  tabId: string,
+  sourceWindowId: number,
+  targetWindowId: number,
+  options: { activate?: boolean } = {}
+): Promise<boolean> {
+  const source = windows.get(sourceWindowId)
+  const target = windows.get(targetWindowId)
+  const tab = getTabById(tabId)
+  if (!source || !target || !tab || tab.windowId !== sourceWindowId) return false
+  if (source.partition !== target.partition) return false
+
+  const view = getTabView(tabId)
+  if (view && !transferTabView(tabId, source, target)) return false
+
+  removeTabFromLayouts(tabId)
+  const moved = moveTabToWindow(tabId, targetWindowId, { activate: options.activate !== false })
+  if (!moved) return false
+
+  ensureActiveTab(sourceWindowId)
+  sendTabs(sourceWindowId)
+  sendTabs(targetWindowId)
+  updateAllViewVisibility(sourceWindowId)
+  updateAllViewVisibility(targetWindowId)
+  if (target.window.isMinimized()) target.window.restore()
+  target.window.show()
+  target.window.focus()
+  return true
+}
+
+async function detachTabToNewWindow(tabId: string, sourceWindowId: number): Promise<number | null> {
+  const source = windows.get(sourceWindowId)
+  const tab = getTabById(tabId)
+  if (!source || !tab || tab.windowId !== sourceWindowId) return null
+
+  const targetWindow = createBrowserWindow({
+    isPrivate: tab.isPrivate === true,
+    initialTab: false,
+  })
+  const target = windows.get(targetWindow.id)
+  if (!target) {
+    targetWindow.close()
+    return null
+  }
+
+  if (source.partition === target.partition) {
+    const moved = await moveTabBetweenWindows(tabId, sourceWindowId, targetWindow.id, { activate: true })
+    if (moved) {
+      // Keep the old window usable instead of leaving it with an empty workspace.
+      if (getTabs(sourceWindowId).length === 0) {
+        await createTabWithView('about:blank', { windowId: sourceWindowId, isPrivate: source.isPrivate })
+        sendTabs(sourceWindowId)
+        updateAllViewVisibility(sourceWindowId)
+      }
+      return targetWindow.id
+    }
+    targetWindow.close()
+    return null
+  }
+
+  // Private windows each use an isolated, in-memory partition, so a live
+  // renderer cannot cross. Re-open the tab inside the new private window.
+  const url = tab.url
+  await createTabWithView(isNewTabUrl(url) ? 'about:blank' : url, {
+    windowId: targetWindow.id,
+    isPrivate: true,
+  })
+  await closeTabAndView(tabId, sourceWindowId)
+  if (getTabs(sourceWindowId).length === 0) {
+    await createTabWithView('about:blank', { windowId: sourceWindowId, isPrivate: true })
+  }
+  ensureActiveTab(sourceWindowId)
+  sendTabs(sourceWindowId)
+  sendTabs(targetWindow.id)
+  updateAllViewVisibility(sourceWindowId)
+  updateAllViewVisibility(targetWindow.id)
+  targetWindow.show()
+  targetWindow.focus()
+  return targetWindow.id
+}
+
+async function mergeWindowInto(sourceWindowId: number, targetWindowId: number): Promise<boolean> {
+  const source = windows.get(sourceWindowId)
+  const target = windows.get(targetWindowId)
+  if (!source || !target || sourceWindowId === targetWindowId) return false
+  if (source.partition !== target.partition) return false
+
+  const sourceTabs = getTabs(sourceWindowId)
+  const targetHasActive = getTabs(targetWindowId).some((tab) => tab.active)
+  let index = 0
+  for (const tab of sourceTabs) {
+    const view = getTabView(tab.id)
+    if (view) transferTabView(tab.id, source, target)
+    removeTabFromLayouts(tab.id)
+    moveTabToWindow(tab.id, targetWindowId, {
+      activate: !targetHasActive && index === 0,
+    })
+    index += 1
+  }
+
+  windowViewLayouts.delete(sourceWindowId)
+  ensureActiveTab(targetWindowId)
+  sendTabs(targetWindowId)
+  updateAllViewVisibility(targetWindowId)
+  if (target.window.isMinimized()) target.window.restore()
+  target.window.show()
+  target.window.focus()
+  source.window.close()
+  return true
 }
 
 function registerIpc(): void {
@@ -1131,6 +1598,15 @@ function registerIpc(): void {
     return window.id
   })
 
+  handle('window:list', async (event) => mergeableWindows(ownerWindow(event)))
+
+  handle('window:merge-into', async (event, targetWindowId: number) => {
+    const source = ownerWindow(event)
+    if (!Number.isFinite(targetWindowId)) return { success: false, error: 'Invalid target window' }
+    const merged = await mergeWindowInto(source.id, Number(targetWindowId))
+    return merged ? { success: true } : { success: false, error: 'Windows cannot be merged' }
+  })
+
   handle('window:close', async (event) => {
     ownerWindow(event).window.close()
   })
@@ -1148,33 +1624,79 @@ function registerIpc(): void {
   handle('settings:get', async () => ({ ...getSettings(), searchEngines: SEARCH_ENGINES }))
   handle('settings:set', async (_event, patch: Partial<AppSettings>) => saveSettings(patch))
 
-  // Chrome extensions ---------------------------------------------------------
-  handle('extension:load', async (_event, path: string) => {
-    try {
-      const ext = await session.defaultSession.loadExtension(path)
-      log.log(`[Extensions] Loaded: ${ext.name} (${ext.id})`)
-      return { success: true, id: ext.id, name: ext.name }
-    } catch (e) {
-      log.error('[Extensions] Failed to load:', e)
-      return { success: false, error: String(e) }
+  // Google account profiles ------------------------------------------------
+  handle('accounts:get-state', async () => getAccountsState())
+  handle('accounts:check', async () => checkGoogleAccounts({ manual: true }))
+  handle('accounts:set-auto-apply', async (_event, enabled: boolean) => {
+    const state = setAutoApply(enabled === true)
+    broadcastAccounts()
+    return state
+  })
+  handle('accounts:save-current', async (event, email: string, name?: string) => {
+    if (typeof email !== 'string' || !isGoogleAccountEmail(email)) {
+      return { success: false, error: 'That does not look like an email address.' }
     }
+    const key = email.trim().toLowerCase()
+    const active = getAccountsState().activeEmail
+    if (name) upsertProfile(key, accountSettingsSnapshot(getSettings()), name)
+    else upsertProfile(key, accountSettingsSnapshot(getSettings()), getProfile(key)?.name)
+    if (!active) setActiveAccount(key)
+    broadcastAccounts()
+    return { success: true, state: getAccountsState() }
+  })
+  handle('accounts:apply', async (_event, email: string) => {
+    const profile = getProfile(String(email))
+    if (!profile) return { success: false, error: 'No saved profile for that account.' }
+    setActiveAccount(profile.email)
+    saveSettings(profile.settings as Partial<AppSettings>)
+    broadcastAccounts()
+    return { success: true, state: getAccountsState() }
+  })
+  handle('accounts:forget', async (_event, email: string) => {
+    removeProfile(String(email))
+    broadcastAccounts()
+    return getAccountsState()
+  })
+  handle('accounts:add-manual', async (_event, email: string, name?: string) => {
+    const key = String(email || '').trim().toLowerCase()
+    if (!isGoogleAccountEmail(key)) {
+      return { success: false, error: 'Enter a valid email address.' }
+    }
+    upsertProfile(key, accountSettingsSnapshot(getSettings()), name)
+    setActiveAccount(key)
+    broadcastAccounts()
+    return { success: true, state: getAccountsState() }
+  })
+
+  // Chrome extensions ---------------------------------------------------------
+  handle('extension:load', async (_event, folderPath: string) => {
+    const result = await installExtension(folderPath)
+    broadcast('extensions-updated', listExtensions())
+    return result
+  })
+  handle('extension:choose', async (event) => {
+    const owner = ownerWindow(event)
+    const pick = await dialog.showOpenDialog(owner.window, {
+      title: 'Select an unpacked Chrome extension folder',
+      buttonLabel: 'Install extension',
+      properties: ['openDirectory'],
+    })
+    if (pick.canceled || !pick.filePaths[0]) return { success: false, canceled: true }
+    const result = await installExtension(pick.filePaths[0])
+    broadcast('extensions-updated', listExtensions())
+    return result
+  })
+  handle('extension:reload', async (_event, id: string) => {
+    const result = await reloadExtension(id)
+    broadcast('extensions-updated', listExtensions())
+    return result
   })
   handle('extension:unload', async (_event, id: string) => {
-    try {
-      await session.defaultSession.removeExtension(id)
-      return { success: true }
-    } catch (e) {
-      return { success: false, error: String(e) }
-    }
+    const result = await uninstallExtension(id)
+    broadcast('extensions-updated', listExtensions())
+    return result
   })
-  handle('extension:list', async () => {
-    try {
-      const exts = session.defaultSession.getAllExtensions()
-      return Object.values(exts).map((e: any) => ({ id: e.id, name: e.name, version: e.version, enabled: e.enabled }))
-    } catch {
-      return []
-    }
-  })
+  handle('extension:list', async (): Promise<InstalledExtension[]> => listExtensions())
 
   handle('privacy:clear-data', async (event, options?: { history?: boolean; cookies?: boolean; cache?: boolean; permissions?: boolean }) => {
     const state = ownerWindow(event)
@@ -1253,6 +1775,31 @@ function registerIpc(): void {
     setViewBoundsForWindow(state.id, bounds)
   })
 
+  handle(
+    'tab:set-view-layout',
+    async (event, layout: Array<{ tabId: string; bounds: Electron.Rectangle }>) => {
+      const state = ownerWindow(event)
+      setViewLayoutForWindow(state.id, Array.isArray(layout) ? layout : [])
+    }
+  )
+
+  handle('tab:detach', async (event, id: string) => {
+    const state = ownerWindow(event)
+    tabForEvent(event, id)
+    return detachTabToNewWindow(id, state.id)
+  })
+
+  handle('tab:move-to-window', async (event, id: string, targetWindowId: number) => {
+    const state = ownerWindow(event)
+    tabForEvent(event, id)
+    const target = windows.get(Number(targetWindowId))
+    if (!target || target.partition !== state.partition) {
+      return { success: false, error: 'That window cannot receive this tab.' }
+    }
+    const moved = await moveTabBetweenWindows(id, state.id, target.id, { activate: true })
+    return moved ? { success: true } : { success: false, error: 'Could not move the tab.' }
+  })
+
   handle('tab:set-overlay', async (event, hidden: boolean) => {
     const state = ownerWindow(event)
     if (hidden) windowViewHidden.add(state.id)
@@ -1297,6 +1844,29 @@ function registerIpc(): void {
         },
       },
       {
+        label: 'Open in split view',
+        click: () => {
+          sendToWindow(state.id, 'tab-action', { action: 'split', tabId: id })
+        },
+      },
+      {
+        label: 'Move tab to new window',
+        click: () => {
+          void detachTabToNewWindow(id, state.id)
+        },
+      },
+      {
+        label: 'Move tab to window',
+        enabled: mergeableWindows(state).length > 0,
+        submenu: mergeableWindows(state).map((target) => ({
+          label: `${target.title} — ${target.tabCount} tab${target.tabCount === 1 ? '' : 's'}`,
+          click: () => {
+            void moveTabBetweenWindows(id, state.id, target.id, { activate: true })
+          },
+        })),
+      },
+      { type: 'separator' },
+      {
         label: tab.pinned ? 'Unpin tab' : 'Pin tab',
         click: () => {
           pinTab(id)
@@ -1337,6 +1907,23 @@ function registerIpc(): void {
               if (candidate.id !== id) await closeTabAndView(candidate.id, state.id)
             }
           })()
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'Merge this window into…',
+        enabled: mergeableWindows(state).length > 0,
+        submenu: mergeableWindows(state).map((target) => ({
+          label: `${target.title} — ${target.tabCount} tab${target.tabCount === 1 ? '' : 's'}`,
+          click: () => {
+            void mergeWindowInto(state.id, target.id)
+          },
+        })),
+      },
+      {
+        label: 'New window',
+        click: () => {
+          createBrowserWindow()
         },
       },
     ])
@@ -1966,12 +2553,16 @@ if (!hasLock) {
   app.whenReady().then(async () => {
     initPermissions()
     await initTabs()
+    await initExtensions()
     await aiSystem.getRegistry().initialize()
     registerAgentToolHandlers()
     installApplicationMenu()
     registerIpc()
     initSafeBrowsing()
     createBrowserWindow()
+    // Restore the Google-account preset in the background. This is a single
+    // same-session request; it silently no-ops when nobody is signed in.
+    void checkGoogleAccounts({ quiet: true })
     // Auto-updater (checks for updates on startup)
     // Disabled until GitHub releases are configured
     // if (app.isPackaged) {

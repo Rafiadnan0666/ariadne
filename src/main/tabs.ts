@@ -327,6 +327,56 @@ export async function duplicateTab(id: string): Promise<string | null> {
   return newId
 }
 
+/**
+ * Move a tab between windows while keeping its live TabState. The caller is
+ * responsible for moving the WebContentsView; this only updates the ownership
+ * map so `getTabs()` immediately reflects the new window.
+ */
+export function moveTabToWindow(
+  id: string,
+  windowId: number,
+  options: { activate?: boolean } = {}
+): boolean {
+  const tab = tabs.get(id)
+  if (!tab || tab.windowId === windowId) return false
+
+  const sourceWindowId = tab.windowId
+  const siblings = sourceWindowId === undefined ? [] : getTabs(sourceWindowId)
+  const index = siblings.findIndex((candidate) => candidate.id === id)
+  const remaining = siblings.filter((candidate) => candidate.id !== id)
+
+  // Never leave a source window with no active tab.
+  if (tab.active && remaining.length > 0) {
+    const nextActive = remaining[Math.min(index, remaining.length - 1)] ?? remaining[0]
+    for (const candidate of remaining) candidate.active = candidate.id === nextActive.id
+  }
+
+  if (options.activate !== false) {
+    for (const candidate of tabs.values()) {
+      if (candidate.windowId === windowId) candidate.active = false
+    }
+    tab.active = true
+  } else {
+    tab.active = false
+  }
+
+  tab.windowId = windowId
+  const destination = getTabs(windowId)
+  const maxOrder = destination.reduce((max, candidate) => Math.max(max, candidate.order), 0)
+  tab.order = maxOrder + 1
+  return true
+}
+
+/** Remove all active flags from a window and activate the requested tab. */
+export function ensureActiveTab(windowId: number): string | null {
+  const list = getTabs(windowId)
+  if (list.length === 0) return null
+  const current = list.find((tab) => tab.active)
+  if (current) return current.id
+  list[0].active = true
+  return list[0].id
+}
+
 export function pinTab(id: string): boolean {
   const tab = tabs.get(id)
   if (!tab) return false

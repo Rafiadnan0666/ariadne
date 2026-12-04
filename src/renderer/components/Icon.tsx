@@ -38,6 +38,11 @@ export type IconName =
   | 'alert-triangle'
   | 'logo'
   | 'help'
+  | 'expand'
+  | 'split'
+  | 'puzzle'
+  | 'user'
+  | 'windows'
   | 'search'
   | 'folder'
   | 'shield'
@@ -262,6 +267,38 @@ const PATHS: Record<IconName, React.ReactNode> = {
     </>
   ),
   help: <polyline points="12 17 18 11 12 5" />,
+  expand: (
+    <>
+      <polyline points="9 4 4 4 4 9" />
+      <polyline points="15 4 20 4 20 9" />
+      <polyline points="9 20 4 20 4 15" />
+      <polyline points="15 20 20 20 20 15" />
+    </>
+  ),
+  split: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <line x1="12" y1="4" x2="12" y2="20" />
+      <path d="M7 9h2M7 12h2M7 15h2M15 9h2M15 12h2M15 15h2" />
+    </>
+  ),
+  puzzle: (
+    <>
+      <path d="M9 4a2 2 0 0 1 4 0v1h3a1 1 0 0 1 1 1v3h1a2 2 0 0 1 0 4h-1v3a1 1 0 0 1-1 1h-3v1a2 2 0 0 1-4 0v-1H6a1 1 0 0 1-1-1v-3H4a2 2 0 0 1 0-4h1V6a1 1 0 0 1 1-1h3V4Z" />
+    </>
+  ),
+  user: (
+    <>
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4 21a8 8 0 0 1 16 0" />
+    </>
+  ),
+  windows: (
+    <>
+      <rect x="3" y="5" width="13" height="12" rx="2" />
+      <path d="M9 21h9a2 2 0 0 0 2-2V9" />
+    </>
+  ),
 }
 
 export const Icon: React.FC<{ name: IconName; size?: number; className?: string; filled?: boolean }> = ({

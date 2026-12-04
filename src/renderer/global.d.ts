@@ -6,16 +6,22 @@ import type {
   QAAnswer,
 } from '../context/types'
 import type {
+  AccountProfileDTO,
+  AccountsStateDTO,
   AppInfoDTO,
   AppSettingsDTO,
   BookmarkDTO,
   DownloadDTO,
+  GoogleIdentityDTO,
   HistoryEntryDTO,
+  InstalledExtensionDTO,
   ModelInfoDTO,
   ProviderConfigDTO,
   SearchEngineDTO,
   StreamChunkDTO,
   TabDTO,
+  ViewLayoutEntryDTO,
+  WindowSummaryDTO,
 } from './types'
 
 export {}
@@ -30,10 +36,13 @@ declare global {
         getAll: () => Promise<TabDTO[]>
         navigate: (id: string, url: string) => Promise<void>
         setBounds: (bounds: { x: number; y: number; width: number; height: number }) => Promise<void>
+        setViewLayout: (layout: ViewLayoutEntryDTO[]) => Promise<void>
         setOverlay: (hidden: boolean) => Promise<void>
         focus: () => Promise<void>
         getSelection: () => Promise<string>
         showContextMenu: (id: string, x: number, y: number) => Promise<void>
+        detach: (id: string) => Promise<number | null>
+        moveToWindow: (id: string, targetWindowId: number) => Promise<{ success: boolean; error?: string }>
         back: () => Promise<void>
         forward: () => Promise<void>
         reload: () => Promise<void>
@@ -76,9 +85,31 @@ declare global {
         set: (patch: Partial<AppSettingsDTO>) => Promise<AppSettingsDTO>
       }
       extensions: {
-        load: (path: string) => Promise<{ success: boolean; id?: string; name?: string; error?: string }>
+        load: (path: string) => Promise<{ success: boolean; extension?: InstalledExtensionDTO; error?: string }>
+        choose: () => Promise<{
+          success: boolean
+          canceled?: boolean
+          extension?: InstalledExtensionDTO
+          error?: string
+        }>
+        reload: (id: string) => Promise<{ success: boolean; error?: string }>
         unload: (id: string) => Promise<{ success: boolean; error?: string }>
-        list: () => Promise<Array<{ id: string; name: string; version: string; enabled: boolean }>>
+        list: () => Promise<InstalledExtensionDTO[]>
+      }
+      accounts: {
+        getState: () => Promise<AccountsStateDTO>
+        check: () => Promise<{ state: AccountsStateDTO; appliedEmail: string | null }>
+        setAutoApply: (enabled: boolean) => Promise<AccountsStateDTO>
+        saveCurrent: (
+          email: string,
+          name?: string
+        ) => Promise<{ success: boolean; state?: AccountsStateDTO; error?: string }>
+        apply: (email: string) => Promise<{ success: boolean; state?: AccountsStateDTO; error?: string }>
+        forget: (email: string) => Promise<AccountsStateDTO>
+        addManual: (
+          email: string,
+          name?: string
+        ) => Promise<{ success: boolean; state?: AccountsStateDTO; error?: string }>
       }
       history: {
         get: () => Promise<HistoryEntryDTO[]>
@@ -108,6 +139,8 @@ declare global {
         maximize: () => Promise<void>
         isMaximized: () => Promise<boolean>
         getInfo: () => Promise<{ id: number; isPrivate: boolean; partition: string }>
+        list: () => Promise<WindowSummaryDTO[]>
+        mergeInto: (targetWindowId: number) => Promise<{ success: boolean; error?: string }>
       }
       ai: {
         getConfig: () => Promise<any>

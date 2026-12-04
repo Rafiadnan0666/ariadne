@@ -22,6 +22,9 @@ export type ShortcutAction =
   | 'open-history'
   | 'toggle-bookmarks'
   | 'toggle-ai'
+  | 'split-view'
+  | 'split-orientation'
+  | 'detach-tab'
   | 'devtools'
   | 'zoom-in'
   | 'zoom-out'
@@ -89,6 +92,10 @@ export function installApplicationMenu(): void {
         item('Toggle Full Screen', 'F11', 'fullscreen'),
         item('Toggle Bookmarks Bar', 'CmdOrCtrl+Shift+B', 'toggle-bookmarks'),
         item('Toggle AI Sidebar', 'CmdOrCtrl+Shift+A', 'toggle-ai'),
+        { type: 'separator' },
+        item('Split View', 'CmdOrCtrl+Shift+S', 'split-view'),
+        item('Flip Split Layout', 'CmdOrCtrl+Shift+L', 'split-orientation'),
+        item('Detach Tab to New Window', 'CmdOrCtrl+Shift+M', 'detach-tab'),
         { type: 'separator' },
         item('Developer Tools', 'F12', 'devtools'),
       ],

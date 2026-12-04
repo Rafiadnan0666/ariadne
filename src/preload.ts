@@ -22,6 +22,9 @@ const EVENT_CHANNELS = new Set([
   'open-settings',
   'memory-stats',
   'safe-browsing-warning',
+  'tab-action',
+  'extensions-updated',
+  'accounts-updated',
 ])
 
 function invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T> {
@@ -49,10 +52,15 @@ const tab = {
   navigate: (id: string, url: string) => invoke<void>('tab:navigate', id, url),
   setBounds: (bounds: { x: number; y: number; width: number; height: number }) =>
     invoke<void>('tab:set-bounds', bounds),
+  setViewLayout: (layout: Array<{ tabId: string; bounds: { x: number; y: number; width: number; height: number } }>) =>
+    invoke<void>('tab:set-view-layout', layout),
   setOverlay: (hidden: boolean) => invoke<void>('tab:set-overlay', hidden),
   focus: () => invoke<void>('tab:focus'),
   getSelection: () => invoke<string>('tab:get-selection'),
   showContextMenu: (id: string, x: number, y: number) => invoke<void>('tab:context-menu', id, x, y),
+  detach: (id: string) => invoke<number | null>('tab:detach', id),
+  moveToWindow: (id: string, targetWindowId: number) =>
+    invoke<{ success: boolean; error?: string }>('tab:move-to-window', id, targetWindowId),
   back: () => invoke<void>('tab:back'),
   forward: () => invoke<void>('tab:forward'),
   reload: () => invoke<void>('tab:reload'),
@@ -95,9 +103,12 @@ const settings = {
 }
 
 const extensions = {
-  load: (path: string) => invoke<{ success: boolean; id?: string; name?: string; error?: string }>('extension:load', path),
+  load: (path: string) => invoke<{ success: boolean; extension?: any; error?: string }>('extension:load', path),
+  choose: () =>
+    invoke<{ success: boolean; canceled?: boolean; extension?: any; error?: string }>('extension:choose'),
+  reload: (id: string) => invoke<{ success: boolean; error?: string }>('extension:reload', id),
   unload: (id: string) => invoke<{ success: boolean; error?: string }>('extension:unload', id),
-  list: () => invoke<Array<{ id: string; name: string; version: string; enabled: boolean }>>('extension:list'),
+  list: () => invoke<Array<any>>('extension:list'),
 }
 
 const history = {
@@ -132,6 +143,20 @@ const windowApi = {
   maximize: () => invoke<void>('window:maximize'),
   isMaximized: () => invoke<boolean>('window:is-maximized'),
   getInfo: () => invoke<{ id: number; isPrivate: boolean; partition: string }>('window:info'),
+  list: () =>
+    invoke<Array<{ id: number; isPrivate: boolean; tabCount: number; title: string; url: string }>>('window:list'),
+  mergeInto: (targetWindowId: number) =>
+    invoke<{ success: boolean; error?: string }>('window:merge-into', targetWindowId),
+}
+
+const accounts = {
+  getState: () => invoke<any>('accounts:get-state'),
+  check: () => invoke<any>('accounts:check'),
+  setAutoApply: (enabled: boolean) => invoke<any>('accounts:set-auto-apply', enabled),
+  saveCurrent: (email: string, name?: string) => invoke<any>('accounts:save-current', email, name),
+  apply: (email: string) => invoke<any>('accounts:apply', email),
+  forget: (email: string) => invoke<any>('accounts:forget', email),
+  addManual: (email: string, name?: string) => invoke<any>('accounts:add-manual', email, name),
 }
 
 const ai = {
@@ -259,6 +284,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   downloads,
   settings,
   extensions,
+  accounts,
   history,
   bookmarks,
   permissions,
