@@ -92,6 +92,22 @@ declare global {
           extension?: InstalledExtensionDTO
           error?: string
         }>
+        choosePackage: () => Promise<{
+          success: boolean
+          canceled?: boolean
+          extension?: InstalledExtensionDTO
+          error?: string
+        }>
+        installPackage: (filePath: string) => Promise<{
+          success: boolean
+          extension?: InstalledExtensionDTO
+          error?: string
+        }>
+        cwsSearch: (query: string) => Promise<Array<{ id: string; name: string; description: string; icon: string; rating: number; userCount: number; category: string }>>
+        cwsDetail: (extensionId: string) => Promise<{ id: string; name: string; version: string; description: string; detailedDescription: string; icon: string; images: string[]; rating: number; userCount: number; category: string; developerName: string; website?: string; homepage?: string; manifestVersion: number; size: number; crxUrl: string; permissions: string[] } | null>
+        cwsInstall: (extensionId: string) => Promise<{ success: boolean; extension?: InstalledExtensionDTO; error?: string }>
+        openPopup: (id: string) => Promise<{ success: boolean; windowId: number }>
+        openOptions: (id: string) => Promise<{ success: boolean; windowId: number }>
         reload: (id: string) => Promise<{ success: boolean; error?: string }>
         unload: (id: string) => Promise<{ success: boolean; error?: string }>
         list: () => Promise<InstalledExtensionDTO[]>
@@ -121,7 +137,7 @@ declare global {
         get: () => Promise<BookmarkDTO[]>
         add: (bookmark: { title: string; url: string; folderId?: string }) => Promise<BookmarkDTO>
         addFolder: (title: string, parentId?: string) => Promise<BookmarkDTO>
-        update: (id: string, updates: { title?: string; url?: string }) => Promise<BookmarkDTO | null>
+        update: (id: string, updates: { title?: string; url?: string; folderId?: string | null }) => Promise<BookmarkDTO | null>
         remove: (id: string) => Promise<void>
         move: (id: string, parentId: string, index?: number) => Promise<BookmarkDTO | null>
         import: (html: string) => Promise<{ imported: number }>
@@ -173,6 +189,10 @@ declare global {
         getTabsContext: (tabIds: string[]) => Promise<string>
         contextRetrieve: (query: string, tabIds?: string[]) => Promise<any>
         contextFormat: (query: string, tabIds?: string[]) => Promise<string>
+        ragContext: (
+          query: string,
+          tabIds?: string[]
+        ) => Promise<{ context: string; sources: Array<{ tabId: string; title: string; url: string }>; totalChunks: number }>
         contextIngest: (tabId: string) => Promise<void>
         getUsage: (providerId?: string, since?: number) => Promise<any[]>
         getTotalUsage: (since?: number) => Promise<any>
@@ -242,10 +262,23 @@ declare global {
       }
       searchEngine: {
         search: (query: string) => Promise<any>
+        suggest: (query: string, engineId?: string) => Promise<string[]>
+      }
+      translate: {
+        languages: () => Promise<Array<{ code: string; name: string }>>
+        text: (text: string, target?: string) => Promise<{ text: string; detectedSource: string; target: string }>
+        page: (tabId: string, target?: string) => Promise<{ translated: number; skipped: number; target: string }>
+        restore: (tabId: string) => Promise<number>
+        onProgress: (
+          callback: (payload: { tabId: string; done: number; total: number; phase: string }) => void
+        ) => () => void
       }
       security: {
         checkUrl: (url: string) => Promise<{ safe: boolean; threatType?: string }>
         checkPassword: (password: string) => Promise<{ breached: boolean; count: number }>
+        testDns: () => Promise<{ ok: boolean; millis: number; addresses?: string[]; provider: string; error?: string }>
+        getStatus: () => Promise<{ feeds: number; urls: number; hosts: number; updatedAt: number | null; lastError?: string }>
+        updateThreats: () => Promise<{ success: boolean; feeds?: number; urls?: number; hosts?: number; error?: string }>
         refreshAdBlock: () => Promise<{ success: boolean }>
         adblock: {
           getAllowlist: () => Promise<string[]>

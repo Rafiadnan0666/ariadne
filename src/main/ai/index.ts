@@ -65,6 +65,9 @@ export class AISystem {
     this.pageExtractor = pageExtractor;
     this.embeddingStore = embeddingStore;
     this.sessionContext = sessionContext;
+    // Tabs are registered on the shared extractor; the context service must use
+    // the same instance or ingestion silently finds no live tab to read.
+    this.sessionContext.setPageExtractor(this.pageExtractor);
     this.config = this.loadConfig();
     this.initializeProviders();
     this.initializeContext();
@@ -339,6 +342,33 @@ export class AISystem {
   async formatContextForLLM(query: string, tabIds?: string[]): Promise<string> {
     const result = await this.sessionContext.retrieve(query, tabIds);
     return this.sessionContext.formatForLLM(result);
+  }
+
+  /**
+   * Retrieve ranked chunks and return both the formatted prompt block and the
+   * source list so the UI can cite pages that actually contributed context.
+   */
+  async getRagContext(
+    query: string,
+    tabIds?: string[]
+  ): Promise<{
+    context: string;
+    sources: Array<{ tabId: string; title: string; url: string }>;
+    totalChunks: number;
+  }> {
+    const result = await this.sessionContext.retrieve(query, tabIds);
+    const sources: Array<{ tabId: string; title: string; url: string }> = [];
+    const seen = new Set<string>();
+    for (const chunk of result.chunks) {
+      if (!chunk.tabId || seen.has(chunk.tabId)) continue;
+      seen.add(chunk.tabId);
+      sources.push({ tabId: chunk.tabId, title: chunk.title, url: chunk.url });
+    }
+    return {
+      context: this.sessionContext.formatForLLM(result),
+      sources,
+      totalChunks: result.totalChunks,
+    };
   }
 
   async getTabsContext(tabIds: string[]): Promise<string> {

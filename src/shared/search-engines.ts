@@ -15,12 +15,16 @@ export const SEARCH_ENGINES: SearchEngine[] = [
   { id: 'wikipedia', name: 'Wikipedia', url: 'https://en.wikipedia.org/w/index.php?search=%s', keyword: 'w' },
 ]
 
-export function getSearchEngine(id: string | undefined): SearchEngine {
-  return SEARCH_ENGINES.find((engine) => engine.id === id) || SEARCH_ENGINES[0]
+export function getSearchEngine(id: string | undefined, engines: SearchEngine[] = SEARCH_ENGINES): SearchEngine {
+  return engines.find((engine) => engine.id === id) || engines[0] || SEARCH_ENGINES[0]
 }
 
-export function buildSearchUrl(engineId: string | undefined, query: string): string {
-  return getSearchEngine(engineId).url.replace('%s', encodeURIComponent(query))
+export function buildSearchUrl(
+  engineId: string | undefined,
+  query: string,
+  engines: SearchEngine[] = SEARCH_ENGINES
+): string {
+  return getSearchEngine(engineId, engines).url.replace('%s', encodeURIComponent(query))
 }
 
 export interface NavigationTarget {
@@ -32,7 +36,11 @@ export interface NavigationTarget {
  * Turn omnibox input into a URL or a search. This intentionally requires a
  * dot/host shape before treating text as a URL, so "hello world" searches.
  */
-export function resolveNavigationInput(raw: string, engineId?: string): NavigationTarget {
+export function resolveNavigationInput(
+  raw: string,
+  engineId?: string,
+  engines: SearchEngine[] = SEARCH_ENGINES
+): NavigationTarget {
   const input = raw.trim()
   if (!input) return { url: 'about:blank', isSearch: false }
 
@@ -49,7 +57,11 @@ export function resolveNavigationInput(raw: string, engineId?: string): Navigati
     return { url: `https://${input}`, isSearch: false }
   }
 
-  return { url: buildSearchUrl(engineId, input), isSearch: true }
+  return { url: buildSearchUrl(engineId, input, engines), isSearch: true }
+}
+
+export function engineById(engines: SearchEngine[], id: string | undefined): SearchEngine {
+  return getSearchEngine(id, engines)
 }
 
 export function isHttpUrl(raw: string): boolean {

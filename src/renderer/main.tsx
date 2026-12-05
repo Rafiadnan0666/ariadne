@@ -9,6 +9,8 @@ import { DownloadsPanel } from './components/DownloadsPanel'
 import { HistoryPage } from './components/HistoryPage'
 import { SettingsPage, type SettingsSection } from './components/SettingsPage'
 import { NewTabPage } from './components/NewTabPage'
+import { TranslatePanel } from './components/TranslatePanel'
+import { ExtensionsMenu } from './components/ExtensionsMenu'
 import { ContextPicker } from '../ui/sidebar/context-picker/ContextPicker'
 import { Icon } from './components/Icon'
 import { Logo } from './components/Logo'
@@ -53,6 +55,10 @@ const DEFAULT_SETTINGS: AppSettingsDTO = {
   blockTrackers: true,
   downloadScanning: true,
   downloadPath: '',
+  safeBrowsingApiKey: '',
+  customSearchEngines: [],
+  translateTargetLanguage: 'en',
+  ragMode: 'off',
   aiSidebarOpen: false,
   tabStripPosition: 'left',
 }
@@ -95,7 +101,6 @@ export default function App() {
   const [activeId, setActiveId] = useState<string | null>(null)
   const [closedTabs, setClosedTabs] = useState<Array<{ id: string; url: string; title: string }>>([])
   const [settings, setSettings] = useState<AppSettingsDTO>(DEFAULT_SETTINGS)
-  const [searchEngines, setSearchEngines] = useState<SearchEngineDTO[]>(SEARCH_ENGINES)
   const [bookmarks, setBookmarks] = useState<BookmarkDTO[]>([])
   const [downloads, setDownloads] = useState<DownloadDTO[]>([])
   const [history, setHistory] = useState<HistoryEntryDTO[]>([])
@@ -119,11 +124,15 @@ export default function App() {
   const [preDetachPosition, setPreDetachPosition] = useState<SidebarPosition | null>(null)
   const [contextOpen, setContextOpen] = useState(false)
   const [downloadsOpen, setDownloadsOpen] = useState(false)
+  const [translateOpen, setTranslateOpen] = useState(false)
+  const [translateAction, setTranslateAction] = useState<'page' | 'selection' | null>(null)
+  const [extensionsOpen, setExtensionsOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general')
 
   const [addressQuery, setAddressQuery] = useState('')
+  const [remoteSuggestions, setRemoteSuggestions] = useState<string[]>([])
   const [addressFocusToken, setAddressFocusToken] = useState(0)
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
@@ -156,7 +165,11 @@ export default function App() {
   aiHeightRef.current = aiHeight
 
   const activeTab = tabs.find((tab) => tab.id === activeId) || null
-  const activeEngine = getSearchEngine(settings.defaultSearchEngine)
+  const searchEngines = useMemo<SearchEngineDTO[]>(
+    () => [...SEARCH_ENGINES, ...(settings.customSearchEngines || [])],
+    [settings.customSearchEngines]
+  )
+  const activeEngine = getSearchEngine(settings.defaultSearchEngine, searchEngines)
   const splitActive = splitTabIds.length > 1
   const splitTabs = useMemo(
     () =>
@@ -235,7 +248,6 @@ export default function App() {
         setAppInfo(version)
         setExtensions(extensionList)
         setAccountsState(accountSnapshot)
-        setSearchEngines(config.searchEngines?.length ? config.searchEngines : SEARCH_ENGINES)
         const { searchEngines: _engines, ...rest } = config
         setSettings({ ...DEFAULT_SETTINGS, ...rest })
         setAiOpen(config.aiSidebarOpen === true)
@@ -268,8 +280,10 @@ export default function App() {
       window.electronAPI.on('tab-load-error', (payload: { tabId: string; url: string; errorDescription: string }) => {
         setLoadError(payload)
       }),
-      window.electronAPI.on('settings-updated', (next: AppSettingsDTO) => setSettings(next)),
-      window.electronAPI.on('dns-restart-required', () => notify('DNS settings changed — restart Ariadne to apply', 'warning')),
+      window.electronAPI.on('settings-updated', (next: AppSettingsDTO & { searchEngines?: unknown }) => {
+        const { searchEngines: _engines, ...rest } = next
+        setSettings({ ...DEFAULT_SETTINGS, ...rest })
+      }),
       window.electronAPI.on('safe-browsing-warning', (payload: { url: string; threatType: string }) => {
         notify(`Safe Browsing blocked ${payload.threatType}: ${payload.url}`, 'error')
       }),
@@ -298,6 +312,11 @@ export default function App() {
         if (!payload?.tabId) return
         if (payload.action === 'split') splitTabRef.current(payload.tabId)
         else if (payload.action === 'focus') focusTabRef.current(payload.tabId)
+        else if (payload.action === 'translate-page' || payload.action === 'translate-selection') {
+          if (payload.tabId !== activeIdRef.current) void switchTab(payload.tabId)
+          setTranslateAction(payload.action === 'translate-page' ? 'page' : 'selection')
+          setTranslateOpen(true)
+        }
       }),
       window.electronAPI.on('extensions-updated', (list: InstalledExtensionDTO[]) => setExtensions(list)),
       window.electronAPI.on('accounts-updated', (state: AccountsStateDTO) => setAccountsState(state)),
@@ -411,7 +430,7 @@ export default function App() {
   // HTML overlays cannot paint above a WebContentsView, so hide the native
   // view while a modal, menu or suggestion dropdown needs the content area.
   const overlayOpen =
-    settingsOpen || historyOpen || downloadsOpen || contextOpen || suggestionsOpen || permission !== null
+    settingsOpen || historyOpen || downloadsOpen || contextOpen || translateOpen || extensionsOpen || suggestionsOpen || permission !== null
   useEffect(() => {
     if (!ready) return
     void window.electronAPI.tab.setOverlay(overlayOpen).catch(() => undefined)
@@ -425,12 +444,36 @@ export default function App() {
     }
   }, [ready, windowInfo, tabs.length, notify])
 
+  // Live engine suggestions, debounced so typing stays responsive ----------
+  useEffect(() => {
+    const query = addressQuery.trim()
+    if (!query || !settings.searchSuggestions) {
+      setRemoteSuggestions([])
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void window.electronAPI.searchEngine
+        .suggest(query, settings.defaultSearchEngine)
+        .then((values) => {
+          if (!cancelled) setRemoteSuggestions(Array.isArray(values) ? values : [])
+        })
+        .catch(() => {
+          if (!cancelled) setRemoteSuggestions([])
+        })
+    }, 160)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [addressQuery, settings.searchSuggestions, settings.defaultSearchEngine])
+
   // Address suggestions --------------------------------------------------
   const suggestions = useMemo<AddressSuggestion[]>(() => {
     const query = addressQuery.trim()
     if (!query || !settings.searchSuggestions) return []
     const lower = query.toLowerCase()
-    const resolved = resolveNavigationInput(query, settings.defaultSearchEngine)
+    const resolved = resolveNavigationInput(query, settings.defaultSearchEngine, searchEngines)
     const output: AddressSuggestion[] = []
     const seen = new Set<string>()
 
@@ -440,6 +483,16 @@ export default function App() {
         label: `Search ${activeEngine.name} for “${query}”`,
         value: query,
       })
+      for (const suggestion of remoteSuggestions) {
+        if (output.length >= 8) break
+        if (suggestion.trim().toLowerCase() === lower) continue
+        output.push({
+          kind: 'search',
+          label: suggestion,
+          detail: activeEngine.name,
+          value: suggestion,
+        })
+      }
     } else {
       output.push({ kind: 'url', label: resolved.url, detail: 'Open address', value: resolved.url })
       seen.add(resolved.url)
@@ -485,7 +538,17 @@ export default function App() {
     }
 
     return output
-  }, [addressQuery, settings.searchSuggestions, settings.defaultSearchEngine, activeEngine.name, tabs, bookmarks, history])
+  }, [
+    addressQuery,
+    settings.searchSuggestions,
+    settings.defaultSearchEngine,
+    activeEngine.name,
+    searchEngines,
+    remoteSuggestions,
+    tabs,
+    bookmarks,
+    history,
+  ])
 
   const topSites = useMemo(() => {
     const counts = new Map<string, { url: string; title: string; count: number }>()
@@ -528,7 +591,7 @@ export default function App() {
   // Navigation -----------------------------------------------------------
   const navigateTab = useCallback(
     (tabId: string, raw: string) => {
-      const target = resolveNavigationInput(raw, settings.defaultSearchEngine)
+      const target = resolveNavigationInput(raw, settings.defaultSearchEngine, searchEngines)
       setAddressQuery('')
       setLoadError(null)
       if (tabId !== activeIdRef.current) void switchTab(tabId)
@@ -536,12 +599,12 @@ export default function App() {
         .navigate(tabId, target.url)
         .catch((error) => notify(errorMessage(error), 'error'))
     },
-    [settings.defaultSearchEngine, switchTab, notify]
+    [settings.defaultSearchEngine, searchEngines, switchTab, notify]
   )
 
   const navigate = useCallback(
     (raw: string) => {
-      const target = resolveNavigationInput(raw, settings.defaultSearchEngine)
+      const target = resolveNavigationInput(raw, settings.defaultSearchEngine, searchEngines)
       setAddressQuery('')
       setLoadError(null)
       const current = tabs.find((tab) => tab.id === activeIdRef.current)
@@ -551,7 +614,7 @@ export default function App() {
       }
       void window.electronAPI.tab.navigate(current.id, target.url).catch((error) => notify(errorMessage(error), 'error'))
     },
-    [settings.defaultSearchEngine, notify]
+    [settings.defaultSearchEngine, searchEngines, notify]
   )
 
   const createTab = useCallback(
@@ -1073,7 +1136,7 @@ export default function App() {
   )
 
   const handleBookmarkUpdate = useCallback(
-    async (id: string, updates: { title?: string; url?: string }) => {
+    async (id: string, updates: { title?: string; url?: string; folderId?: string | null }) => {
       try {
         await window.electronAPI.bookmarks.update(id, updates)
         await refreshBookmarks()
@@ -1319,6 +1382,16 @@ export default function App() {
               <Icon name="history" />
             </button>
             <button
+              className={`icon-btn ${translateOpen ? 'active' : ''}`}
+              onClick={() => setTranslateOpen((open) => !open)}
+              title="Translate selection or page"
+              aria-label="Translate"
+              aria-pressed={translateOpen}
+              disabled={!activeTab || isNewTab(activeTab.url)}
+            >
+              <Icon name="languages" />
+            </button>
+            <button
               className={`icon-btn ${settingsOpen ? 'active' : ''}`}
               onClick={() => openSettings('general')}
               title="Settings"
@@ -1327,10 +1400,11 @@ export default function App() {
               <Icon name="settings" />
             </button>
             <button
-              className="icon-btn"
-              onClick={() => openSettings('extensions')}
-              title="Chrome extensions"
-              aria-label="Chrome extensions"
+              className={`icon-btn ${extensionsOpen ? 'active' : ''}`}
+              onClick={() => setExtensionsOpen((open) => !open)}
+              title="Extensions"
+              aria-label="Extensions"
+              aria-pressed={extensionsOpen}
             >
               <Icon name="puzzle" />
               {extensionCount > 0 && <span className="icon-badge">{extensionCount}</span>}
@@ -1575,6 +1649,29 @@ export default function App() {
           onShowInFolder={(id) => handleDownloadAction('show-in-folder', id)}
           onClearAll={clearDownloads}
           onRetry={(id) => handleDownloadAction('retry', id)}
+        />
+      )}
+
+      {translateOpen && (
+        <TranslatePanel
+          isOpen={translateOpen}
+          onClose={() => setTranslateOpen(false)}
+          tab={activeTab}
+          targetLanguage={settings.translateTargetLanguage}
+          onTargetLanguageChange={(language) => void updateSettings({ translateTargetLanguage: language })}
+          autoAction={translateAction}
+          onAutoActionHandled={() => setTranslateAction(null)}
+          notify={notify}
+        />
+      )}
+
+      {extensionsOpen && (
+        <ExtensionsMenu
+          isOpen={extensionsOpen}
+          extensions={extensions}
+          onClose={() => setExtensionsOpen(false)}
+          onManage={() => openSettings('extensions')}
+          notify={notify}
         />
       )}
 

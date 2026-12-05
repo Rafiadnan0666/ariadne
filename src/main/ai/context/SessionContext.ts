@@ -56,7 +56,12 @@ export class SessionContext {
 
     // Chunk the content
     const chunks = await this.embeddingStore.chunkContent(page.readableText, this.config.maxContextTokens / 4);
-    
+    if (chunks.length === 0) return;
+
+    // Re-ingesting a tab should replace its previous chunks instead of
+    // accumulating duplicates on every navigation or refresh.
+    this.embeddingStore.deleteByTabId(page.tabId);
+
     // Store each chunk with embedding
     for (const chunk of chunks) {
       const embedding = await this.embeddingStore.generateEmbedding(chunk.content);

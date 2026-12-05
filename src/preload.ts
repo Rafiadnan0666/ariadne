@@ -11,6 +11,7 @@ const EVENT_CHANNELS = new Set([
   'permission-request',
   'settings-updated',
   'dns-restart-required',
+  'translate-progress',
   'toast',
   'history-cleared',
   'ai:stream-chunk',
@@ -106,6 +107,16 @@ const extensions = {
   load: (path: string) => invoke<{ success: boolean; extension?: any; error?: string }>('extension:load', path),
   choose: () =>
     invoke<{ success: boolean; canceled?: boolean; extension?: any; error?: string }>('extension:choose'),
+  choosePackage: () =>
+    invoke<{ success: boolean; canceled?: boolean; extension?: any; error?: string }>('extension:choose-package'),
+  installPackage: (filePath: string) =>
+    invoke<{ success: boolean; extension?: any; error?: string }>('extension:install-package', filePath),
+  // Chrome Web Store
+  cwsSearch: (query: string) => invoke<Array<{ id: string; name: string; description: string; icon: string; rating: number; userCount: number; category: string }>>('extension:cws:search', query),
+  cwsDetail: (extensionId: string) => invoke<{ id: string; name: string; version: string; description: string; detailedDescription: string; icon: string; images: string[]; rating: number; userCount: number; category: string; developerName: string; website?: string; homepage?: string; manifestVersion: number; size: number; crxUrl: string; permissions: string[] } | null>('extension:cws:detail', extensionId),
+  cwsInstall: (extensionId: string) => invoke<{ success: boolean; extension?: any; error?: string }>('extension:cws:install', extensionId),
+  openPopup: (id: string) => invoke<{ success: boolean; windowId: number }>('extension:open-popup', id),
+  openOptions: (id: string) => invoke<{ success: boolean; windowId: number }>('extension:open-options', id),
   reload: (id: string) => invoke<{ success: boolean; error?: string }>('extension:reload', id),
   unload: (id: string) => invoke<{ success: boolean; error?: string }>('extension:unload', id),
   list: () => invoke<Array<any>>('extension:list'),
@@ -195,6 +206,12 @@ const ai = {
   getTabsContext: (tabIds: string[]) => invoke<string>('ai:get-tabs-context', tabIds),
   contextRetrieve: (query: string, tabIds?: string[]) => invoke<any>('ai:context:retrieve', query, tabIds),
   contextFormat: (query: string, tabIds?: string[]) => invoke<string>('ai:context:format', query, tabIds),
+  ragContext: (query: string, tabIds?: string[]) =>
+    invoke<{ context: string; sources: Array<{ tabId: string; title: string; url: string }>; totalChunks: number }>(
+      'ai:rag:context',
+      query,
+      tabIds
+    ),
   contextIngest: (tabId: string) => invoke<void>('ai:context:ingest', tabId),
   getUsage: (providerId?: string, since?: number) => invoke<any[]>('ai:usage', providerId, since),
   getTotalUsage: (since?: number) => invoke<any>('ai:usage-total', since),
@@ -240,6 +257,18 @@ const document = {
 
 const searchEngine = {
   search: (query: string) => invoke<any>('search:ariadne', query),
+  suggest: (query: string, engineId?: string) => invoke<string[]>('search:suggest', query, engineId),
+}
+
+const translate = {
+  languages: () => invoke<Array<{ code: string; name: string }>>('translate:languages'),
+  text: (text: string, target?: string) =>
+    invoke<{ text: string; detectedSource: string; target: string }>('translate:text', text, target),
+  page: (tabId: string, target?: string) =>
+    invoke<{ translated: number; skipped: number; target: string }>('translate:page', tabId, target),
+  restore: (tabId: string) => invoke<number>('translate:restore', tabId),
+  onProgress: (callback: (payload: { tabId: string; done: number; total: number; phase: string }) => void) =>
+    on('translate-progress', callback),
 }
 
 const context = {
@@ -261,7 +290,17 @@ const context = {
 const security = {
   checkUrl: (url: string) => invoke<{ safe: boolean; threatType?: string }>('security:check-url', url),
   checkPassword: (password: string) => invoke<{ breached: boolean; count: number }>('security:check-password', password),
+  testDns: () =>
+    invoke<{ ok: boolean; millis: number; addresses?: string[]; provider: string; error?: string }>('dns:test'),
   refreshAdBlock: () => invoke<{ success: boolean }>('security:refresh-adblock'),
+  getStatus: () =>
+    invoke<{ feeds: number; urls: number; hosts: number; updatedAt: number | null; lastError?: string }>(
+      'security:status'
+    ),
+  updateThreats: () =>
+    invoke<{ success: boolean; feeds?: number; urls?: number; hosts?: number; error?: string }>(
+      'security:update-threats'
+    ),
   adblock: {
     getAllowlist: () => invoke<string[]>('security:adblock:allowlist:get'),
     addAllowlistSite: (domain: string) => invoke<{ success: boolean }>('security:adblock:allowlist:add', domain),
@@ -295,6 +334,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   security,
   document,
   searchEngine,
+  translate,
   app: appApi,
 
   // Backwards-compatible flat aliases used by older components.

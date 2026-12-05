@@ -4,6 +4,7 @@ import { EventEmitter } from 'events'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as crypto from 'crypto'
+import { execFile } from 'child_process'
 import { log } from './safe-logger'
 
 export interface DownloadRecord {
@@ -49,6 +50,60 @@ function isRisky(filename: string): boolean {
   return RISKY_EXTENSIONS.has(path.extname(filename).toLowerCase())
 }
 
+function findDefenderExecutable(): string | null {
+  if (process.platform !== 'win32') return null
+  const candidates = [
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Windows Defender', 'MpCmdRun.exe'),
+    path.join(
+      process.env.ProgramData || 'C:\\ProgramData',
+      'Microsoft',
+      'Windows Defender',
+      'Platform'
+    ),
+  ]
+  if (fs.existsSync(candidates[0])) return candidates[0]
+  const platformRoot = candidates[1]
+  try {
+    const versions = fs
+      .readdirSync(platformRoot)
+      .filter((entry) => /^\d+\.\d+/.test(entry))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+      .reverse()
+    for (const version of versions) {
+      const executable = path.join(platformRoot, version, 'MpCmdRun.exe')
+      if (fs.existsSync(executable)) return executable
+    }
+  } catch {
+    /* Defender platform directory is absent on systems without Defender */
+  }
+  return null
+}
+
+/**
+ * Scan a completed download with Microsoft Defender when available. Exit code
+ * 2 is Defender's "threat found" result; 0 is clean. Anything else is treated
+ * as an unavailable scanner so the fallback heuristics still apply.
+ */
+function scanWithDefender(filePath: string): Promise<'clean' | 'malicious' | null> {
+  const executable = findDefenderExecutable()
+  if (!executable) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    execFile(
+      executable,
+      ['-Scan', '-ScanType', '3', '-File', filePath, '-DisableRemediation'],
+      { timeout: 120_000, windowsHide: true, maxBuffer: 1024 * 1024 },
+      (error) => {
+        if (!error) return resolve('clean')
+        const code: unknown = (error as NodeJS.ErrnoException & { code?: unknown }).code
+        if (code === 2) return resolve('malicious')
+        if (code === 0) return resolve('clean')
+        log.warn('[Downloads] Defender scan unavailable:', error.message)
+        resolve(null)
+      }
+    )
+  })
+}
+
 async function scanFile(filePath: string): Promise<'clean' | 'malicious' | 'suspicious' | 'error'> {
   try {
     const hash = crypto.createHash('sha256')
@@ -62,7 +117,13 @@ async function scanFile(filePath: string): Promise<'clean' | 'malicious' | 'susp
       return 'malicious'
     }
 
-    // Check extension risk
+    const defender = await scanWithDefender(filePath)
+    if (defender === 'malicious') return 'malicious'
+    if (defender === 'clean') return 'clean'
+
+    // Defender is missing or disabled (e.g. a stripped Windows image). Keep the
+    // extension heuristic as a conservative fallback instead of claiming the
+    // file is clean when nothing actually inspected it.
     if (isRisky(filePath)) {
       return 'suspicious'
     }

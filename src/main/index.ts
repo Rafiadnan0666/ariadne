@@ -58,14 +58,24 @@ import { storeCredential } from './ai/credentials'
 import { contextService } from './context/service'
 import { openDocument, detectDocumentType } from './documents'
 import { search as ariadneSearch } from './search-engine'
+import { fetchSearchSuggestions } from './search-suggestions'
+import { translateText, translatePage, restorePage, TRANSLATE_LANGUAGES } from './translate'
 import { downloadManager, type DownloadRecord } from './downloads'
 import {
   initExtensions,
   installExtension,
+  installExtensionPackage,
+  extensionPage,
   listExtensions,
   reloadExtension,
   uninstallExtension,
+  searchCws,
+  getCwsDetail,
+  installFromCws,
+  EXTENSION_PARTITION,
   type InstalledExtension,
+  type CwsSearchResult,
+  type CwsExtensionDetail,
 } from './extensions'
 import {
   detectGoogleAccounts,
@@ -90,7 +100,7 @@ import {
   getPermissionDecisions,
 } from './permissions'
 import { installApplicationMenu, type ShortcutAction } from './menu'
-import { SEARCH_ENGINES } from '../shared/search-engines'
+import { SEARCH_ENGINES, type SearchEngine } from '../shared/search-engines'
 import {
   initSafeBrowsing,
   applyHttpsOnly,
@@ -100,6 +110,8 @@ import {
   shutdownSecurity,
   checkUrlSafe,
   checkPasswordBreach,
+  getSecurityStatus,
+  refreshThreatFeeds,
   type SecurityConfig,
 getAdBlockAllowlist,
   addAdBlockAllowlistSite,
@@ -152,6 +164,10 @@ interface AppSettings {
   blockTrackers: boolean
   downloadScanning: boolean
   downloadPath: string
+  safeBrowsingApiKey: string
+  customSearchEngines: SearchEngine[]
+  translateTargetLanguage: string
+  ragMode: 'off' | 'active' | 'all'
   aiSidebarOpen: boolean
   tabStripPosition: 'left' | 'right' | 'top' | 'bottom'
 }
@@ -166,6 +182,9 @@ interface WindowState {
 /** Pending agent tool approvals, keyed by tool call id. */
 const pendingAgentApprovals = new Map<string, (approved: boolean) => void>()
 
+/** Last time each tab was ingested for retrieval-augmented chat. */
+const ragIngestedAt = new Map<string, number>()
+
 const settingsStore = new Store({ name: 'settings' }) as unknown as {
   get(key: string): unknown
   set(key: string, value: unknown): void
@@ -176,17 +195,12 @@ try {
   const stored = settingsStore.get('settings') as { dnsOverHttps?: boolean; dnsProvider?: string } | undefined
   const dnsOverHttps = stored?.dnsOverHttps ?? true
   const dnsProvider = stored?.dnsProvider ?? 'google'
+  // The actual resolver is selected at runtime through
+  // app.configureHostResolver(); this switch only makes sure Chromium exposes
+  // secure DNS support in this build.
   if (dnsOverHttps) {
-    const dohServers: Record<string, string> = {
-      google: 'https://dns.google/dns-query',
-      cloudflare: 'https://cloudflare-dns.com/dns-query',
-      quad9: 'https://dns.quad9.net/dns-query',
-    }
-    const server = dohServers[dnsProvider] || dohServers.google
-    app.commandLine.appendSwitch('enable-features', 'DnsOverHttps<DoHTrial')
-    app.commandLine.appendSwitch('force-fieldtrials', 'DoHTrial/Enabled')
-    app.commandLine.appendSwitch('force-fieldtrial-params', `DoHTrial.Enabled:server/${server}`)
-    log.log(`[DNS] DoH enabled: ${dnsProvider} (${server})`)
+    app.commandLine.appendSwitch('enable-features', 'DnsOverHttps')
+    log.log(`[DNS] DoH capability enabled; provider ${dnsProvider} will be applied after startup`)
   } else {
     log.log('[DNS] DoH disabled, using system DNS')
   }
@@ -218,6 +232,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   blockTrackers: true,
   downloadScanning: true,
   downloadPath: '',
+  safeBrowsingApiKey: '',
+  customSearchEngines: [],
+  translateTargetLanguage: 'en',
+  ragMode: 'off',
   aiSidebarOpen: false,
   tabStripPosition: 'left',
 }
@@ -241,6 +259,7 @@ const ACCOUNT_SETTING_KEYS: Array<keyof AppSettings> = [
   'passwordBreachCheck',
   'blockAds',
   'blockTrackers',
+  'ragMode',
   'tabStripPosition',
 ]
 
@@ -422,9 +441,67 @@ function isTabDiscarded(tabId: string): boolean {
   return discardedTabs.has(tabId)
 }
 
+function sanitizeSearchEngines(value: unknown): SearchEngine[] {
+  if (!Array.isArray(value)) return []
+  const seen = new Set(SEARCH_ENGINES.map((engine) => engine.id))
+  const cleaned: SearchEngine[] = []
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') continue
+    const candidate = raw as Partial<SearchEngine>
+    const name = typeof candidate.name === 'string' ? candidate.name.trim() : ''
+    const url = typeof candidate.url === 'string' ? candidate.url.trim() : ''
+    const keyword = typeof candidate.keyword === 'string' ? candidate.keyword.trim().toLowerCase().slice(0, 12) : ''
+    if (!name || !url.includes('%s') || !/^https?:\/\//i.test(url)) continue
+    let id = typeof candidate.id === 'string' && candidate.id.trim() ? candidate.id.trim() : ''
+    if (!/^custom-[a-z0-9-]+$/i.test(id)) {
+      id = `custom-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || Date.now().toString(36)}`
+    }
+    while (seen.has(id)) id = `${id}-2`
+    seen.add(id)
+    cleaned.push({ id, name, url, keyword: keyword || name.slice(0, 2).toLowerCase() })
+  }
+  return cleaned
+}
+
+function allSearchEngines(settings: AppSettings = getSettings()): SearchEngine[] {
+  return [...SEARCH_ENGINES, ...sanitizeSearchEngines(settings.customSearchEngines)]
+}
+
+const DOH_SERVERS: Record<string, string> = {
+  google: 'https://dns.google/dns-query',
+  cloudflare: 'https://cloudflare-dns.com/dns-query',
+  quad9: 'https://dns.quad9.net/dns-query',
+}
+
+/**
+ * Chromium can change its secure-DNS configuration while the app is running,
+ * so toggling DoH or switching provider does not require a restart.
+ */
+function applyDnsSettings(settings: AppSettings): void {
+  const enabled = settings.dnsOverHttps && settings.dnsProvider !== 'system'
+  const server = DOH_SERVERS[settings.dnsProvider]
+  try {
+    app.configureHostResolver({
+      // "automatic" still uses the selected resolver first but falls back to
+      // the system resolver if it is unreachable. "secure" would make a
+      // blocked DoH provider look like a total network outage.
+      secureDnsMode: enabled ? 'automatic' : 'off',
+      secureDnsServers: enabled && server ? [server] : [],
+    })
+    log.log(
+      enabled
+        ? `[DNS] DoH active: ${settings.dnsProvider} (${server})`
+        : '[DNS] System resolver active'
+    )
+  } catch (error) {
+    log.warn('[DNS] Could not apply host resolver settings:', error)
+  }
+}
+
 export function getSettings(): AppSettings {
   const stored = settingsStore.get('settings')
   const merged = { ...DEFAULT_SETTINGS, ...(stored && typeof stored === 'object' ? stored : {}) } as AppSettings
+  merged.customSearchEngines = sanitizeSearchEngines(merged.customSearchEngines)
   if (!merged.downloadPath) {
     try {
       merged.downloadPath = app.getPath('downloads')
@@ -440,15 +517,31 @@ function saveSettings(patch: Partial<AppSettings>): AppSettings {
   const next: AppSettings = { ...current }
   for (const [key, value] of Object.entries(patch)) {
     if (!(key in DEFAULT_SETTINGS)) continue
+    if (key === 'customSearchEngines') {
+      next.customSearchEngines = sanitizeSearchEngines(value)
+      continue
+    }
+    if (key === 'ragMode' && (value !== 'off' && value !== 'active' && value !== 'all')) continue
+    if (
+      key === 'translateTargetLanguage' &&
+      !/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(String(value))
+    ) {
+      continue
+    }
     const expected = typeof DEFAULT_SETTINGS[key as keyof AppSettings]
     if (typeof value !== expected) continue
     ;(next as unknown as Record<string, unknown>)[key] = value
   }
-  const dnsRestartNeeded =
+  const dnsChanged =
     next.dnsOverHttps !== current.dnsOverHttps || next.dnsProvider !== current.dnsProvider
+  const safeBrowsingChanged =
+    next.safeBrowsing !== current.safeBrowsing || next.safeBrowsingApiKey !== current.safeBrowsingApiKey
   settingsStore.set('settings', next)
   applySettings(next)
-  broadcast('settings-updated', next)
+  if (dnsChanged) applyDnsSettings(next)
+  if (safeBrowsingChanged) initSafeBrowsing()
+  const withEngines = { ...next, searchEngines: allSearchEngines(next) }
+  broadcast('settings-updated', withEngines)
 
   // Keep the signed-in Google account's preset in sync with live edits, so
   // switching accounts restores the configuration that belonged to each one.
@@ -460,10 +553,6 @@ function saveSettings(patch: Partial<AppSettings>): AppSettings {
   } catch (error) {
     log.warn('[Accounts] Could not update the active profile:', error)
   }
-
-  // DoH configuration is applied when the app starts, so only warn when the
-  // value actually changed (the settings form submits the full object).
-  if (dnsRestartNeeded) broadcast('dns-restart-required')
 
   return next
 }
@@ -1621,8 +1710,37 @@ function registerIpc(): void {
   handle('window:is-maximized', async (event) => ownerWindow(event).window.isMaximized())
 
   // Settings --------------------------------------------------------------
-  handle('settings:get', async () => ({ ...getSettings(), searchEngines: SEARCH_ENGINES }))
+  handle('settings:get', async () => ({ ...getSettings(), searchEngines: allSearchEngines() }))
   handle('settings:set', async (_event, patch: Partial<AppSettings>) => saveSettings(patch))
+  handle('dns:test', async (event) => {
+    const settings = getSettings()
+    const state = ownerWindow(event)
+    const started = Date.now()
+    try {
+      const resolver = session.fromPartition(state.partition)
+      let timer: NodeJS.Timeout | undefined
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('DNS lookup timed out after 8 seconds')), 8000)
+      })
+      const resolved = await Promise.race([resolver.resolveHost('example.com'), timeout]).finally(() => {
+        if (timer) clearTimeout(timer)
+      })
+      const addresses = (resolved.endpoints || []).map((endpoint) => endpoint.address)
+      return {
+        ok: addresses.length > 0,
+        millis: Date.now() - started,
+        addresses,
+        provider: settings.dnsOverHttps ? settings.dnsProvider : 'system',
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        millis: Date.now() - started,
+        error: error instanceof Error ? error.message : String(error),
+        provider: settings.dnsOverHttps ? settings.dnsProvider : 'system',
+      }
+    }
+  })
 
   // Google account profiles ------------------------------------------------
   handle('accounts:get-state', async () => getAccountsState())
@@ -1685,6 +1803,109 @@ function registerIpc(): void {
     const result = await installExtension(pick.filePaths[0])
     broadcast('extensions-updated', listExtensions())
     return result
+  })
+  handle('extension:choose-package', async (event) => {
+    const owner = ownerWindow(event)
+    const pick = await dialog.showOpenDialog(owner.window, {
+      title: 'Install a Chrome extension package',
+      buttonLabel: 'Install',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Chrome extension packages', extensions: ['crx', 'zip'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+    })
+    if (pick.canceled || !pick.filePaths[0]) return { success: false, canceled: true }
+    const result = await installExtensionPackage(pick.filePaths[0])
+    broadcast('extensions-updated', listExtensions())
+    return result
+  })
+  handle('extension:install-package', async (_event, filePath: string) => {
+    const result = await installExtensionPackage(String(filePath))
+    broadcast('extensions-updated', listExtensions())
+    return result
+  })
+
+  // Chrome Web Store search/install
+  handle('extension:cws:search', async (_event, query: string) => {
+    return searchCws(query)
+  })
+  handle('extension:cws:detail', async (_event, extensionId: string) => {
+    return getCwsDetail(extensionId)
+  })
+  handle('extension:cws:install', async (_event, extensionId: string) => {
+    const result = await installFromCws(extensionId)
+    if (result.success) {
+      broadcast('extensions-updated', listExtensions())
+    }
+    return result
+  })
+
+  handle('extension:open-popup', async (event, id: string) => {
+    const page = extensionPage(id, 'popup')
+    if (!page) throw new Error('This extension has no popup page.')
+    const owner = ownerWindow(event)
+    const popup = new BrowserWindow({
+      width: 400,
+      height: 600,
+      parent: owner.window,
+      autoHideMenuBar: true,
+      show: false,
+      title: page.name,
+      backgroundColor: '#111215',
+      webPreferences: {
+        session: session.fromPartition(EXTENSION_PARTITION),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    })
+    popup.setMenuBarVisibility(false)
+    popup.once('ready-to-show', () => popup.show())
+    popup.webContents.setWindowOpenHandler(({ url }) => {
+      void shell.openExternal(url)
+      return { action: 'deny' }
+    })
+    try {
+      await popup.loadURL(page.url)
+    } catch (error) {
+      popup.destroy()
+      throw error
+    }
+    return { success: true, windowId: popup.id }
+  })
+  handle('extension:open-options', async (event, id: string) => {
+    const page = extensionPage(id, 'options')
+    if (!page) throw new Error('This extension has no options page.')
+    const owner = ownerWindow(event)
+    const window = new BrowserWindow({
+      width: 960,
+      height: 720,
+      parent: owner.window,
+      autoHideMenuBar: true,
+      show: false,
+      title: `${page.name} options`,
+      backgroundColor: '#111215',
+      webPreferences: {
+        session: session.fromPartition(EXTENSION_PARTITION),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    })
+    window.setMenuBarVisibility(false)
+    window.once('ready-to-show', () => window.show())
+    window.webContents.setWindowOpenHandler(({ url }) => {
+      void shell.openExternal(url)
+      return { action: 'deny' }
+    })
+    try {
+      await window.loadURL(page.url)
+    } catch (error) {
+      window.destroy()
+      throw error
+    }
+    return { success: true, windowId: window.id }
   })
   handle('extension:reload', async (_event, id: string) => {
     const result = await reloadExtension(id)
@@ -1825,6 +2046,34 @@ function registerIpc(): void {
     }
   })
 
+  // Translation ----------------------------------------------------------
+  handle('translate:languages', async () => TRANSLATE_LANGUAGES)
+  handle('translate:text', async (_event, text: string, target?: string) =>
+    translateText(String(text ?? ''), String(target || getSettings().translateTargetLanguage || 'en'))
+  )
+  handle('translate:page', async (event, id: string, target?: string) => {
+    const state = ownerWindow(event)
+    const tab = tabForEvent(event, id)
+    const contents = contentsForTab(id)
+    if (!contents) throw new Error('This tab cannot be translated.')
+    const targetCode = String(target || getSettings().translateTargetLanguage || 'en')
+    const result = await translatePage(contents, targetCode, (done, total) => {
+      sendToWindow(state.id, 'translate-progress', { tabId: tab.id, done, total, phase: 'translate' })
+    })
+    sendToWindow(state.id, 'translate-progress', {
+      tabId: tab.id,
+      done: result.translated,
+      total: result.translated,
+      phase: 'done',
+    })
+    return result
+  })
+  handle('translate:restore', async (_event, id: string) => {
+    const contents = contentsForTab(id)
+    if (!contents) return 0
+    return restorePage(contents)
+  })
+
   handle('tab:context-menu', async (event, id: string, x: number, y: number) => {
     const state = ownerWindow(event)
     const tab = getTabById(id)
@@ -1884,6 +2133,23 @@ function registerIpc(): void {
         },
       },
       { label: 'Copy link', click: () => clipboard.writeText(tab.url) },
+      {
+        label: 'Translate',
+        submenu: [
+          {
+            label: 'Translate this page',
+            click: () => {
+              sendToWindow(state.id, 'tab-action', { action: 'translate-page', tabId: id })
+            },
+          },
+          {
+            label: 'Translate selected text',
+            click: () => {
+              sendToWindow(state.id, 'tab-action', { action: 'translate-selection', tabId: id })
+            },
+          },
+        ],
+      },
       { type: 'separator' },
       {
         label: 'Inspect element',
@@ -2109,14 +2375,40 @@ function registerIpc(): void {
     saveBookmarks(bookmarks)
     return entry
   })
-  handle('bookmarks:update', async (_event, id: string, updates: { title?: string; url?: string }) => {
-    const bookmarks = getBookmarks()
-    const index = bookmarks.findIndex((bookmark) => bookmark.id === id)
-    if (index < 0) return null
-    bookmarks[index] = { ...bookmarks[index], ...updates, dateModified: Date.now() }
-    saveBookmarks(bookmarks)
-    return bookmarks[index]
-  })
+  handle(
+    'bookmarks:update',
+    async (_event, id: string, updates: { title?: string; url?: string; folderId?: string | null }) => {
+      const bookmarks = getBookmarks()
+      const index = bookmarks.findIndex((bookmark) => bookmark.id === id)
+      if (index < 0) return null
+      const current = bookmarks[index]
+      const next = { ...current }
+
+      if (typeof updates.title === 'string' && updates.title.trim()) next.title = updates.title.trim()
+      if (typeof updates.url === 'string' && !current.isFolder) next.url = updates.url.trim()
+      if (updates.folderId !== undefined) {
+        const parentId = updates.folderId ? String(updates.folderId) : undefined
+        if (parentId === id) return null
+        if (current.isFolder && parentId) {
+          // Refuse to move a folder inside one of its own descendants.
+          let cursor: string | undefined = parentId
+          while (cursor) {
+            if (cursor === id) return null
+            cursor = bookmarks.find((bookmark) => bookmark.id === cursor)?.parentId
+          }
+        }
+        if (parentId && !bookmarks.some((bookmark) => bookmark.id === parentId && bookmark.isFolder)) {
+          return null
+        }
+        next.parentId = parentId
+        next.folderId = parentId
+      }
+
+      bookmarks[index] = { ...next, dateModified: Date.now() }
+      saveBookmarks(bookmarks)
+      return bookmarks[index]
+    }
+  )
   handle('bookmarks:delete', async (_event, id: string) => {
     let bookmarks = getBookmarks()
     const remove = (target: string): void => {
@@ -2130,8 +2422,20 @@ function registerIpc(): void {
     const bookmarks = getBookmarks()
     const bookmark = bookmarks.find((candidate) => candidate.id === id)
     if (!bookmark) return null
-    bookmark.parentId = parentId || undefined
-    bookmark.folderId = parentId || undefined
+    const targetParent = parentId || undefined
+    if (targetParent === id) return null
+    if (bookmark.isFolder && targetParent) {
+      let cursor: string | undefined = targetParent
+      while (cursor) {
+        if (cursor === id) return null
+        cursor = bookmarks.find((candidate) => candidate.id === cursor)?.parentId
+      }
+    }
+    if (targetParent && !bookmarks.some((candidate) => candidate.id === targetParent && candidate.isFolder)) {
+      return null
+    }
+    bookmark.parentId = targetParent
+    bookmark.folderId = targetParent
     bookmark.dateModified = Date.now()
     if (typeof index === 'number') {
       bookmarks.splice(bookmarks.indexOf(bookmark), 1)
@@ -2438,6 +2742,9 @@ function registerIpc(): void {
   });
 
   // Ariadne Search Engine -----------------------------------------------
+  handle('search:suggest', async (_event, query: string, engineId?: string) =>
+    fetchSearchSuggestions(String(query || ''), String(engineId || 'google'))
+  )
   handle('search:ariadne', async (_event, query: string) => {
     return ariadneSearch(query);
   });
@@ -2450,8 +2757,19 @@ function registerIpc(): void {
   handle('tab:is-discarded', async (_event, tabId: string) => isTabDiscarded(tabId))
 
   // Security ----------------------------------------------------------------
-  handle('security:check-url', async (_event, url: string) => checkUrlSafe(url))
+  handle('security:check-url', async (_event, url: string) =>
+    checkUrlSafe(String(url), { online: true })
+  )
   handle('security:check-password', async (_event, password: string) => checkPasswordBreach(password))
+  handle('security:status', async () => getSecurityStatus())
+  handle('security:update-threats', async () => {
+    try {
+      const status = await refreshThreatFeeds()
+      return { success: true, ...status }
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
   handle('security:refresh-adblock', async () => {
     const { refreshAdBlockLists } = await import('./security')
     await refreshAdBlockLists()
@@ -2473,7 +2791,9 @@ function registerIpc(): void {
 
   handle('ai:extract-page', async (event, tabId: string) => {
     tabForEvent(event, tabId)
-    return aiSystem.extractPage(tabId)
+    const result = await aiSystem.extractPage(tabId)
+    log.log(`[Main] extractPage for ${tabId} returned:`, result ? { title: result.title, len: result.readableText?.length } : 'null')
+    return result
   })
   handle('ai:get-tabs-context', async (event, tabIds: string[]) => {
     const allowed = new Set(getTabs(ownerWindow(event).id).map((tab) => tab.id))
@@ -2489,7 +2809,30 @@ function registerIpc(): void {
   })
   handle('ai:context:ingest', async (event, tabId: string) => {
     tabForEvent(event, tabId)
-    return aiSystem.ingestTab(tabId)
+    await aiSystem.ingestTab(tabId)
+    ragIngestedAt.set(tabId, Date.now())
+  })
+  handle('ai:rag:context', async (event, query: string, tabIds?: string[]) => {
+    const tabs = getTabs(ownerWindow(event).id)
+    const allowed = new Set(tabs.filter((tab) => !tab.isPrivate).map((tab) => tab.id))
+    const requested =
+      tabIds && tabIds.length > 0
+        ? tabIds
+        : tabs.filter((tab) => !tab.isPrivate).map((tab) => tab.id)
+    const scoped = requested.filter((id): id is string => typeof id === 'string' && allowed.has(id))
+    if (scoped.length === 0) return { context: '', sources: [], totalChunks: 0 }
+
+    const now = Date.now()
+    for (const tabId of scoped) {
+      if (now - (ragIngestedAt.get(tabId) || 0) < 2 * 60 * 1000) continue
+      try {
+        await aiSystem.ingestTab(tabId)
+        ragIngestedAt.set(tabId, Date.now())
+      } catch (error) {
+        log.warn(`[RAG] Could not ingest tab ${tabId}:`, error)
+      }
+    }
+    return aiSystem.getRagContext(String(query || ''), scoped)
   })
 
   // Cross-tab context -----------------------------------------------------
@@ -2551,6 +2894,7 @@ if (!hasLock) {
   })
 
   app.whenReady().then(async () => {
+    applyDnsSettings(getSettings())
     initPermissions()
     await initTabs()
     await initExtensions()

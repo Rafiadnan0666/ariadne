@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { BookmarkDTO } from '../types'
 import { Icon } from './Icon'
 
@@ -7,7 +7,7 @@ interface BookmarksBarProps {
   onNavigate: (url: string) => void
   onAdd: (bookmark: { title: string; url: string; folderId?: string }) => void
   onAddFolder: (title: string, parentId?: string) => void
-  onUpdate: (id: string, updates: { title?: string; url?: string }) => void
+  onUpdate: (id: string, updates: { title?: string; url?: string; folderId?: string | null }) => void
   onDelete: (id: string) => void
   onToggle: () => void
 }
@@ -26,6 +26,20 @@ interface MenuState {
   bookmark: BookmarkDTO
 }
 
+type EditorMode = 'bookmark' | 'folder' | 'edit'
+
+interface EditorState {
+  mode: EditorMode
+  bookmark?: BookmarkDTO
+  parentId?: string
+}
+
+interface FolderOption {
+  id: string
+  title: string
+  depth: number
+}
+
 export const BookmarksBar: React.FC<BookmarksBarProps> = ({
   bookmarks,
   onNavigate,
@@ -38,6 +52,12 @@ export const BookmarksBar: React.FC<BookmarksBarProps> = ({
   const [openFolderId, setOpenFolderId] = useState<string | null>(null)
   const [menu, setMenu] = useState<MenuState | null>(null)
   const [addMenuOpen, setAddMenuOpen] = useState(false)
+  const [editor, setEditor] = useState<EditorState | null>(null)
+  const [formTitle, setFormTitle] = useState('')
+  const [formUrl, setFormUrl] = useState('')
+  const [formFolder, setFormFolder] = useState('')
+  const [formError, setFormError] = useState('')
+  const titleInputRef = useRef<HTMLInputElement>(null)
   const barRef = useRef<HTMLDivElement>(null)
 
   const roots = bookmarks.filter((bookmark) => !bookmark.parentId)
@@ -60,6 +80,7 @@ export const BookmarksBar: React.FC<BookmarksBarProps> = ({
         setOpenFolderId(null)
         setAddMenuOpen(false)
         setMenu(null)
+        setEditor(null)
       }
     }
     document.addEventListener('mousedown', dismiss)
@@ -70,32 +91,108 @@ export const BookmarksBar: React.FC<BookmarksBarProps> = ({
     }
   }, [])
 
-  const promptEdit = (bookmark: BookmarkDTO) => {
-    const title = window.prompt('Bookmark name', bookmark.title)
-    if (title === null) return
-    if (bookmark.isFolder) {
-      if (title.trim()) onUpdate(bookmark.id, { title: title.trim() })
-      return
+  useEffect(() => {
+    if (!editor) return
+    const timer = window.setTimeout(() => {
+      titleInputRef.current?.focus()
+      titleInputRef.current?.select()
+    }, 30)
+    return () => window.clearTimeout(timer)
+  }, [editor])
+
+  const folderOptions = useMemo<FolderOption[]>(() => {
+    const excluded = new Set<string>()
+    if (editor?.bookmark?.isFolder) {
+      const mark = (id: string) => {
+        excluded.add(id)
+        for (const child of bookmarks) {
+          if (child.parentId === id) mark(child.id)
+        }
+      }
+      mark(editor.bookmark.id)
     }
-    const url = window.prompt('Bookmark URL', bookmark.url)
-    if (url === null) return
-    if (title.trim() && url.trim()) onUpdate(bookmark.id, { title: title.trim(), url: url.trim() })
+    const options: FolderOption[] = []
+    const walk = (parentId: string | undefined, depth: number) => {
+      for (const bookmark of bookmarks) {
+        if (!bookmark.isFolder || bookmark.parentId !== parentId || excluded.has(bookmark.id)) continue
+        options.push({ id: bookmark.id, title: bookmark.title || 'Folder', depth })
+        walk(bookmark.id, depth + 1)
+      }
+    }
+    walk(undefined, 0)
+    return options
+  }, [bookmarks, editor?.bookmark?.id, editor?.bookmark?.isFolder])
+
+  const openEditor = (next: EditorState, title = '', url = '', folder = '') => {
+    setEditor(next)
+    setFormTitle(title)
+    setFormUrl(url)
+    setFormFolder(folder)
+    setFormError('')
+    setMenu(null)
+    setAddMenuOpen(false)
+  }
+
+  const promptEdit = (bookmark: BookmarkDTO) => {
+    openEditor({ mode: 'edit', bookmark }, bookmark.title, bookmark.url, bookmark.parentId || '')
   }
 
   const promptNewBookmark = (folderId?: string) => {
-    const title = window.prompt('Bookmark name')
-    if (title === null || !title.trim()) return
-    const url = window.prompt('Bookmark URL', 'https://')
-    if (url === null || !url.trim()) return
-    onAdd({ title: title.trim(), url: url.trim(), folderId })
-    setAddMenuOpen(false)
+    openEditor({ mode: 'bookmark', parentId: folderId }, '', 'https://', folderId || '')
   }
 
   const promptNewFolder = (parentId?: string) => {
-    const title = window.prompt('Folder name')
-    if (title === null || !title.trim()) return
-    onAddFolder(title.trim(), parentId)
-    setAddMenuOpen(false)
+    openEditor({ mode: 'folder', parentId }, '', '', parentId || '')
+  }
+
+  const closeEditor = () => {
+    setEditor(null)
+    setFormError('')
+  }
+
+  const submitEditor = () => {
+    if (!editor) return
+    const title = formTitle.trim()
+    if (!title) {
+      setFormError(editor.mode === 'folder' ? 'Enter a folder name.' : 'Enter a bookmark name.')
+      titleInputRef.current?.focus()
+      return
+    }
+
+    if (editor.mode === 'folder') {
+      if (editor.bookmark) onUpdate(editor.bookmark.id, { title, folderId: formFolder || null })
+      else onAddFolder(title, formFolder || undefined)
+      closeEditor()
+      return
+    }
+
+    const raw = formUrl.trim()
+    if (!raw) {
+      setFormError('Enter a URL.')
+      return
+    }
+    const candidate = /^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`
+    let normalized: string
+    try {
+      const parsed = new URL(candidate)
+      if (!['http:', 'https:', 'file:', 'about:'].includes(parsed.protocol)) {
+        throw new Error('unsupported protocol')
+      }
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.hostname) {
+        throw new Error('missing host')
+      }
+      normalized = parsed.href
+    } catch {
+      setFormError('Enter a valid web address, for example https://example.com.')
+      return
+    }
+
+    if (editor.mode === 'edit' && editor.bookmark) {
+      onUpdate(editor.bookmark.id, { title, url: normalized, folderId: formFolder || null })
+    } else {
+      onAdd({ title, url: normalized, folderId: formFolder || undefined })
+    }
+    closeEditor()
   }
 
   const openMenu = (bookmark: BookmarkDTO, event: React.MouseEvent) => {
@@ -212,6 +309,9 @@ export const BookmarksBar: React.FC<BookmarksBarProps> = ({
             <button className="text-btn" onClick={() => promptNewBookmark(openFolder.id)}>
               <Icon name="plus" size={12} /> Add bookmark
             </button>
+            <button className="text-btn" onClick={() => promptNewFolder(openFolder.id)}>
+              <Icon name="folder" size={12} /> New folder
+            </button>
           </div>
         </div>
       )}
@@ -271,6 +371,86 @@ export const BookmarksBar: React.FC<BookmarksBarProps> = ({
             </button>
           </div>
         </>
+      )}
+
+      {editor && (
+        <div className="bookmark-editor-overlay" onMouseDown={closeEditor}>
+          <form
+            className="bookmark-editor"
+            role="dialog"
+            aria-modal="true"
+            aria-label={editor.mode === 'folder' ? 'Folder settings' : 'Bookmark settings'}
+            onMouseDown={(event) => event.stopPropagation()}
+            onSubmit={(event) => {
+              event.preventDefault()
+              submitEditor()
+            }}
+          >
+            <header className="bookmark-editor-head">
+              <span>
+                <Icon name={editor.mode === 'folder' ? 'folder' : 'star'} size={16} filled={editor.mode !== 'folder'} />
+                <strong>
+                  {editor.mode === 'edit'
+                    ? editor.bookmark?.isFolder
+                      ? 'Edit folder'
+                      : 'Edit bookmark'
+                    : editor.mode === 'folder'
+                      ? 'New folder'
+                      : 'Add bookmark'}
+                </strong>
+              </span>
+              <button type="button" className="icon-btn" onClick={closeEditor} aria-label="Close">
+                <Icon name="close" size={14} />
+              </button>
+            </header>
+
+            <label className="field">
+              <span>{editor.mode === 'folder' ? 'Folder name' : 'Name'}</span>
+              <input
+                ref={titleInputRef}
+                value={formTitle}
+                onChange={(event) => setFormTitle(event.target.value)}
+                placeholder={editor.mode === 'folder' ? 'Research' : 'Page title'}
+              />
+            </label>
+
+            {editor.mode !== 'folder' && (
+              <label className="field">
+                <span>URL</span>
+                <input
+                  value={formUrl}
+                  onChange={(event) => setFormUrl(event.target.value)}
+                  placeholder="https://example.com"
+                  spellCheck={false}
+                />
+              </label>
+            )}
+
+            <label className="field">
+              <span>Folder</span>
+              <select value={formFolder} onChange={(event) => setFormFolder(event.target.value)}>
+                <option value="">Bookmarks bar</option>
+                {folderOptions.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.depth > 0 ? `${'— '.repeat(option.depth)}` : ''}
+                    {option.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {formError && <div className="bookmark-editor-error">{formError}</div>}
+
+            <footer className="bookmark-editor-actions">
+              <button type="button" className="text-btn" onClick={closeEditor}>
+                Cancel
+              </button>
+              <button type="submit" className="primary-btn small">
+                {editor.mode === 'edit' ? 'Save changes' : editor.mode === 'folder' ? 'Create folder' : 'Add bookmark'}
+              </button>
+            </footer>
+          </form>
+        </div>
       )}
     </div>
   )

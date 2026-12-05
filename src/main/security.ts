@@ -1,6 +1,7 @@
 import { session, Session, app, safeStorage, BrowserWindow } from 'electron'
 import * as path from 'path'
 import * as fs from 'fs'
+import * as crypto from 'crypto'
 import { getSettings } from './index'
 import { log } from './safe-logger'
 
@@ -30,15 +31,65 @@ export interface ThreatMatch {
   cacheDuration: string
 }
 
-// --- Safe Browsing (Google Safe Browsing API v4 compatible) ---
+// --- Safe Browsing (Google hash lists + public keyless threat feeds) -----
 const SAFE_BROWSING_API = 'https://safebrowsing.googleapis.com/v4'
 const SB_CACHE_DIR = path.join(app.getPath('userData'), 'safe-browsing')
 const SB_UPDATE_INTERVAL = 30 * 60 * 1000 // 30 min
+const FEED_CACHE_FILE = path.join(SB_CACHE_DIR, 'threat-feeds.json')
+const THREAT_FEEDS = [
+  // URLhaus retired its public CSV exports in October 2026. The malware-filter
+  // project republishes the same intelligence as keyless domain lists.
+  {
+    name: 'URLhaus domains',
+    url: 'https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-domains.txt',
+    kind: 'hosts',
+  },
+  {
+    name: 'Phishing domains',
+    url: 'https://malware-filter.gitlab.io/malware-filter/phishing-filter-domains.txt',
+    kind: 'hosts',
+  },
+  { name: 'OpenPhish', url: 'https://openphish.com/feed.txt', kind: 'openphish' },
+] as const
 
 let sbEnabled = false
 let sbMode: SafeBrowsingMode = 'standard'
 let sbUpdateTimer: NodeJS.Timeout | null = null
 let threatLists: Map<string, Set<string>> = new Map()
+const feedUrls = new Set<string>()
+const feedHosts = new Set<string>()
+const googleVerdicts = new Map<string, { expires: number; safe: boolean; threatType?: string }>()
+let feedState: {
+  feeds: number
+  urls: number
+  hosts: number
+  updatedAt: number | null
+  lastError?: string
+} = { feeds: 0, urls: 0, hosts: 0, updatedAt: null }
+
+export function getSecurityStatus(): {
+  feeds: number
+  urls: number
+  hosts: number
+  updatedAt: number | null
+  lastError?: string
+} {
+  return { ...feedState }
+}
+
+/** Force a refresh of the public threat feeds and (when configured) Google lists. */
+export async function refreshThreatFeeds(): Promise<ReturnType<typeof getSecurityStatus>> {
+  await updateSafeBrowsingLists()
+  return getSecurityStatus()
+}
+
+function safeBrowsingApiKey(): string {
+  try {
+    return String(getSettings().safeBrowsingApiKey || '').trim() || String(process.env.GOOGLE_SAFE_BROWSING_API_KEY || '').trim()
+  } catch {
+    return String(process.env.GOOGLE_SAFE_BROWSING_API_KEY || '').trim()
+  }
+}
 
 function getSbConfig(): SecurityConfig {
   const s = getSettings()
@@ -54,6 +105,10 @@ function getSbConfig(): SecurityConfig {
 }
 
 export function initSafeBrowsing(): void {
+  if (sbUpdateTimer) {
+    clearInterval(sbUpdateTimer)
+    sbUpdateTimer = null
+  }
   const cfg = getSbConfig()
   sbMode = cfg.safeBrowsing
   sbEnabled = sbMode !== 'none'
@@ -62,11 +117,14 @@ export function initSafeBrowsing(): void {
 
   if (!fs.existsSync(SB_CACHE_DIR)) fs.mkdirSync(SB_CACHE_DIR, { recursive: true })
 
-  // Load cached threat lists
+  // Load cached hash lists and public-feed entries before the first request.
   loadCachedThreatLists()
+  loadCachedFeeds()
 
-  sbUpdateTimer = setInterval(updateSafeBrowsingLists, SB_UPDATE_INTERVAL)
-  updateSafeBrowsingLists().catch(log.error)
+  sbUpdateTimer = setInterval(() => {
+    void updateSafeBrowsingLists().catch((error) => log.warn('[SafeBrowsing] Refresh failed:', error))
+  }, SB_UPDATE_INTERVAL)
+  void updateSafeBrowsingLists().catch((error) => log.warn('[SafeBrowsing] Initial refresh failed:', error))
 }
 
 async function loadCachedThreatLists(): Promise<void> {
@@ -93,112 +151,313 @@ async function saveCachedThreatLists(): Promise<void> {
   fs.writeFileSync(cacheFile, JSON.stringify(data))
 }
 
-async function updateSafeBrowsingLists(): Promise<void> {
-  const apiKey = process.env.GOOGLE_SAFE_BROWSING_API_KEY
-  if (!apiKey) {
-    log.log('[SafeBrowsing] No API key, using cached lists only')
-    return
+function loadCachedFeeds(): void {
+  try {
+    if (!fs.existsSync(FEED_CACHE_FILE)) return
+    const data = JSON.parse(fs.readFileSync(FEED_CACHE_FILE, 'utf-8')) as {
+      urls?: string[]
+      hosts?: string[]
+      feeds?: number
+      updatedAt?: number | null
+    }
+    if (Array.isArray(data.urls)) for (const url of data.urls) if (typeof url === 'string') feedUrls.add(url)
+    if (Array.isArray(data.hosts)) for (const host of data.hosts) if (typeof host === 'string') feedHosts.add(host)
+    feedState = {
+      feeds: Number(data.feeds) || 0,
+      urls: feedUrls.size,
+      hosts: feedHosts.size,
+      updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : null,
+    }
+    log.log(`[SafeBrowsing] Loaded ${feedUrls.size} feed URLs and ${feedHosts.size} hosts`)
+  } catch (error) {
+    log.warn('[SafeBrowsing] Could not load cached threat feeds:', error)
   }
+}
 
-  const threatTypes = ['MALWARE', 'SOCIAL_ENGINEERING', 'UNWANTED_SOFTWARE', 'POTENTIALLY_HARMFUL_APPLICATION']
-  const platformTypes = ['ANY_PLATFORM']
-  const threatEntryTypes = ['URL']
-
-  for (const threatType of threatTypes) {
-    try {
-      const response = await fetch(`${SAFE_BROWSING_API}/threatListUpdates:fetch?key=${apiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client: { clientId: 'ariadne', clientVersion: '0.3.0' },
-          listUpdateRequests: [{
-            threatType,
-            platformType: platformTypes[0],
-            threatEntryType: threatEntryTypes[0],
-            constraints: { supportedCompressions: ['RAW'] }
-          }]
-        })
+function saveCachedFeeds(): void {
+  try {
+    fs.writeFileSync(
+      FEED_CACHE_FILE,
+      JSON.stringify({
+        urls: Array.from(feedUrls),
+        hosts: Array.from(feedHosts),
+        feeds: feedState.feeds,
+        updatedAt: feedState.updatedAt,
       })
+    )
+  } catch (error) {
+    log.warn('[SafeBrowsing] Could not persist threat feeds:', error)
+  }
+}
 
-      if (!response.ok) {
-        log.warn(`[SafeBrowsing] Failed to fetch ${threatType}: ${response.status}`)
-        continue
-      }
+function normalizeFeedUrl(raw: string): { url: string; host: string } | null {
+  try {
+    const parsed = new URL(raw.trim())
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    parsed.hash = ''
+    let normalized = parsed.href
+    if (normalized.endsWith('/')) normalized = normalized.slice(0, -1)
+    return { url: normalized.toLowerCase(), host: parsed.hostname.toLowerCase() }
+  } catch {
+    return null
+  }
+}
 
-      const data = (await response.json()) as {
-        listUpdateResponses?: Array<{
-          threatType?: string
-          platformType?: string
-          threatEntryType?: string
-          additions?: Array<{ rawHashes?: { toString(encoding: string): string } }>
-        }>
+function addThreatEntry(rawUrl: string, rawHost?: string): boolean {
+  let added = false
+  if (rawHost) {
+    const host = rawHost.trim().toLowerCase()
+    if (host && host.includes('.') && !feedHosts.has(host)) {
+      feedHosts.add(host)
+      added = true
+    }
+  }
+  if (rawUrl) {
+    const normalized = normalizeFeedUrl(rawUrl)
+    if (normalized) {
+      if (!feedUrls.has(normalized.url)) {
+        feedUrls.add(normalized.url)
+        added = true
       }
-      for (const update of data.listUpdateResponses || []) {
-        if (update.threatType && update.additions) {
+      if (normalized.host && !feedHosts.has(normalized.host)) {
+        feedHosts.add(normalized.host)
+      }
+    }
+  }
+  return added
+}
+
+async function fetchFeed(
+  feed: (typeof THREAT_FEEDS)[number]
+): Promise<{ name: string; added: number; error?: string }> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 20_000)
+  try {
+    const response = await fetch(feed.url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Ariadne/0.3 (+https://github.com/ariadne-browser)', Accept: 'text/plain,text/csv,*/*' },
+    })
+    if (!response.ok) return { name: feed.name, added: 0, error: `HTTP ${response.status}` }
+    const text = await response.text()
+    let added = 0
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) continue
+      if (feed.kind === 'hosts') {
+        // Domain lists are either plain hosts, Adblock `||host^` rules, or
+        // hosts-file rows such as `0.0.0.0 evil.example`.
+        let host = trimmed
+        if (host.startsWith('||')) host = host.slice(2)
+        if (host.endsWith('^')) host = host.slice(0, -1)
+        if (/^0\.0\.0\.0\s+/.test(host)) host = host.replace(/^0\.0\.0\.0\s+/, '')
+        host = host.split(/[\s/]/)[0].toLowerCase()
+        if (/^[a-z0-9._:-]+$/.test(host) && host.includes('.') && addThreatEntry('', host)) added += 1
+      } else if (feed.kind === 'openphish') {
+        if (/^https?:\/\//i.test(trimmed) && addThreatEntry(trimmed)) added += 1
+      }
+    }
+    return { name: feed.name, added }
+  } catch (error) {
+    return {
+      name: feed.name,
+      added: 0,
+      error: error instanceof Error ? error.message : String(error),
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function updatePublicFeeds(): Promise<void> {
+  let feeds = 0
+  const errors: string[] = []
+  for (const feed of THREAT_FEEDS) {
+    const result = await fetchFeed(feed)
+    if (result.error) errors.push(`${result.name}: ${result.error}`)
+    else {
+      feeds += 1
+      if (result.added === 0) log.log(`[SafeBrowsing] ${result.name}: no new entries`)
+    }
+  }
+  feedState = {
+    feeds,
+    urls: feedUrls.size,
+    hosts: feedHosts.size,
+    updatedAt: Date.now(),
+    lastError: errors.length ? errors.join('; ') : undefined,
+  }
+  saveCachedFeeds()
+  log.log(`[SafeBrowsing] Threat feeds ready: ${feedUrls.size} URLs, ${feedHosts.size} hosts`)
+}
+
+async function updateSafeBrowsingLists(): Promise<void> {
+  const apiKey = safeBrowsingApiKey()
+  if (apiKey) {
+    const threatTypes = ['MALWARE', 'SOCIAL_ENGINEERING', 'UNWANTED_SOFTWARE', 'POTENTIALLY_HARMFUL_APPLICATION']
+    for (const threatType of threatTypes) {
+      try {
+        const response = await fetch(`${SAFE_BROWSING_API}/threatListUpdates:fetch?key=${encodeURIComponent(apiKey)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            client: { clientId: 'ariadne', clientVersion: app.getVersion() },
+            listUpdateRequests: [{
+              threatType,
+              platformType: 'ANY_PLATFORM',
+              threatEntryType: 'URL',
+              constraints: { supportedCompressions: ['RAW'] },
+            }],
+          }),
+        })
+
+        if (!response.ok) {
+          log.warn(`[SafeBrowsing] Failed to fetch ${threatType}: ${response.status}`)
+          continue
+        }
+
+        const data = (await response.json()) as {
+          listUpdateResponses?: Array<{
+            threatType?: string
+            platformType?: string
+            threatEntryType?: string
+            additions?: Array<{ rawHashes?: { prefixSize?: number; rawHashes?: string } }>
+          }>
+        }
+        for (const update of data.listUpdateResponses || []) {
+          if (!update.threatType || !update.additions) continue
           const listName = `${update.threatType}_${update.platformType}_${update.threatEntryType}`
           const prefixes = new Set<string>()
           for (const addition of update.additions) {
-            if (addition.rawHashes) {
-              // Raw hashes are 4-byte prefixes
-              const hashPrefix = addition.rawHashes.toString('hex').substring(0, 8)
-              prefixes.add(hashPrefix)
+            const raw = addition.rawHashes
+            if (!raw?.rawHashes) continue
+            const prefixSize = Number(raw.prefixSize) || 4
+            const bytes = Buffer.from(raw.rawHashes, 'base64')
+            for (let offset = 0; offset + prefixSize <= bytes.length; offset += prefixSize) {
+              prefixes.add(bytes.subarray(offset, offset + prefixSize).toString('hex'))
             }
           }
           threatLists.set(listName, prefixes)
         }
+      } catch (e) {
+        log.error(`[SafeBrowsing] Error updating ${threatType}:`, e)
       }
-    } catch (e) {
-      log.error(`[SafeBrowsing] Error updating ${threatType}:`, e)
     }
+
+    if (threatLists.size > 0) await saveCachedThreatLists()
+    log.log(`[SafeBrowsing] Updated ${threatLists.size} Google threat lists`)
+  } else {
+    log.log('[SafeBrowsing] No Google API key configured; using keyless public feeds')
   }
 
-  await saveCachedThreatLists()
-  log.log(`[SafeBrowsing] Updated ${threatLists.size} threat lists`)
+  await updatePublicFeeds()
 }
 
 function hashUrlPrefix(url: string, prefixSize: number = 4): string {
-  // SHA-256 prefix matching per Safe Browsing API v4
-  const crypto = require('crypto')
+  // SHA-256 prefix matching per Safe Browsing API v4. `prefixSize` is bytes,
+  // and hex output uses two characters per byte.
   const hash = crypto.createHash('sha256').update(url).digest('hex')
-  return hash.substring(0, prefixSize)
+  return hash.substring(0, prefixSize * 2)
 }
 
-export async function checkUrlSafe(url: string): Promise<{ safe: boolean; threatType?: string }> {
-  return new Promise((resolve) => {
-    const cfg = getSbConfig()
-    if (cfg.safeBrowsing === 'none') return resolve({ safe: true })
+function checkLocalFeeds(url: URL): string | null {
+  let normalized = url.href
+  if (normalized.endsWith('/')) normalized = normalized.slice(0, -1)
+  if (feedUrls.has(normalized.toLowerCase())) return 'phishing'
+  const host = url.hostname.toLowerCase()
+  const parts = host.split('.')
+  for (let index = 0; index < parts.length - 1; index += 1) {
+    const candidate = parts.slice(index).join('.')
+    if (feedHosts.has(candidate)) return 'phishing'
+  }
+  return null
+}
 
-    // Check all threat lists
+async function lookupGoogleSafeBrowsing(url: string): Promise<{ safe: boolean; threatType?: string } | null> {
+  const apiKey = safeBrowsingApiKey()
+  if (!apiKey) return null
+  const cached = googleVerdicts.get(url)
+  if (cached && cached.expires > Date.now()) return { safe: cached.safe, threatType: cached.threatType }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 4000)
+  try {
+    const response = await fetch(`${SAFE_BROWSING_API}/threatMatches:find?key=${encodeURIComponent(apiKey)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        client: { clientId: 'ariadne', clientVersion: app.getVersion() },
+        threatInfo: {
+          threatTypes: ['MALWARE', 'SOCIAL_ENGINEERING', 'UNWANTED_SOFTWARE', 'POTENTIALLY_HARMFUL_APPLICATION'],
+          platformTypes: ['ANY_PLATFORM'],
+          threatEntryTypes: ['URL'],
+          threatEntries: [{ url }],
+        },
+      }),
+    })
+    if (!response.ok) return null
+    const data = (await response.json()) as {
+      matches?: Array<{ threatType?: string }>
+    }
+    const threatType = data.matches?.[0]?.threatType?.toLowerCase()
+    const verdict = threatType ? { safe: false, threatType } : { safe: true }
+    googleVerdicts.set(url, { ...verdict, expires: Date.now() + 10 * 60 * 1000 })
+    if (googleVerdicts.size > 500) {
+      const now = Date.now()
+      for (const [key, value] of googleVerdicts) if (value.expires <= now) googleVerdicts.delete(key)
+    }
+    return verdict
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function checkUrlSafe(
+  url: string,
+  options: { online?: boolean } = {}
+): Promise<{ safe: boolean; threatType?: string }> {
+  const cfg = getSbConfig()
+  if (cfg.safeBrowsing === 'none') return { safe: true }
+
+  let threatType: string | null = null
+  try {
+    threatType = checkLocalFeeds(new URL(url))
+  } catch {
+    return { safe: true }
+  }
+
+  if (!threatType) {
+    const prefix = hashUrlPrefix(url, 4)
+    const fullHash = crypto.createHash('sha256').update(url).digest('hex')
     for (const [listName, prefixes] of threatLists.entries()) {
-      const prefix = hashUrlPrefix(url, 4)
       if (prefixes.has(prefix)) {
-        const threatType = listName.split('_')[0].toLowerCase()
-        if (cfg.safeBrowsing === 'enhanced') {
-          resolve({ safe: false, threatType })
-        } else {
-          // Standard mode: warn but don't block
-          resolve({ safe: true, threatType })
-        }
-        return
+        threatType = listName.split('_')[0].toLowerCase()
+        break
       }
     }
-
-    // Also check full URL hash (32 bytes) if we have those cached
-    const fullHash = require('crypto').createHash('sha256').update(url).digest('hex')
-    for (const [listName, prefixes] of threatLists.entries()) {
-      if (prefixes.has(fullHash)) {
-        const threatType = listName.split('_')[0].toLowerCase()
-        if (cfg.safeBrowsing === 'enhanced') {
-          resolve({ safe: false, threatType })
-        } else {
-          resolve({ safe: true, threatType })
+    if (!threatType) {
+      for (const [listName, prefixes] of threatLists.entries()) {
+        if (prefixes.has(fullHash)) {
+          threatType = listName.split('_')[0].toLowerCase()
+          break
         }
-        return
       }
     }
+  }
 
-    resolve({ safe: true })
-  })
+  // Real-time Google lookup is only worth the latency for top-level
+  // navigations, and only when the user supplied an API key.
+  if (!threatType && options.online) {
+    const verdict = await lookupGoogleSafeBrowsing(url)
+    if (verdict && !verdict.safe) threatType = verdict.threatType || 'malware'
+  }
+
+  if (!threatType) return { safe: true }
+  return sbMode === 'enhanced'
+    ? { safe: false, threatType }
+    : { safe: true, threatType }
 }
 
 // --- HTTPS-Only, DNT, ad/tracker blocking and insecure warnings ------------
@@ -435,12 +694,13 @@ function installNetworkHandlers(ses: Session): void {
 
       // Safe Browsing check (enhanced mode blocks, standard mode warns)
       if (cfg.safeBrowsing !== 'none' && (url.protocol === 'http:' || url.protocol === 'https:')) {
-        checkUrlSafe(details.url).then(({ safe, threatType }) => {
-          if (!safe) {
-            log.warn(`[SafeBrowsing] Blocked ${threatType}: ${details.url}`)
-            callback({ cancel: true })
-            // Notify renderer to show warning page
+        checkUrlSafe(details.url, { online: details.resourceType === 'mainFrame' }).then(({ safe, threatType }) => {
+          if (threatType) {
+            log.warn(`[SafeBrowsing] ${safe ? 'Warning' : 'Blocked'} ${threatType}: ${details.url}`)
             broadcast('safe-browsing-warning', { url: details.url, threatType })
+          }
+          if (!safe) {
+            callback({ cancel: true })
             return
           }
           // Continue with other checks

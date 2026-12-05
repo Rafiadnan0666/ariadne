@@ -72,6 +72,10 @@ export interface AppSettingsDTO {
   blockTrackers: boolean
   downloadScanning: boolean
   downloadPath: string
+  safeBrowsingApiKey: string
+  customSearchEngines: SearchEngineDTO[]
+  translateTargetLanguage: string
+  ragMode: 'off' | 'active' | 'all'
   aiSidebarOpen: boolean
   tabStripPosition: TabStripPosition
 }
@@ -99,6 +103,9 @@ export interface InstalledExtensionDTO {
   enabled: boolean
   icon?: string
   error?: string
+  description?: string
+  popup?: string
+  optionsPage?: string
 }
 
 export interface GoogleIdentityDTO {
@@ -165,6 +172,18 @@ export interface AppInfoDTO {
 export interface StreamChunkDTO {
   choices?: Array<{ delta?: { content?: string }; finishReason?: string }>
   usage?: unknown
+}
+
+export interface RagSourceDTO {
+  tabId: string
+  url: string
+  title: string
+}
+
+export interface RagContextDTO {
+  text: string
+  sources: RagSourceDTO[]
+  chunks: number
 }
 
 export interface AddressSuggestion {

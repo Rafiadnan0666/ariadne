@@ -197,7 +197,9 @@ export class PageExtractor {
     try {
       const started = Date.now();
       const page = await this.extractFromContents(contents, tab.url, tabId, false);
-      if (page) page.extractionMs = Date.now() - started;
+      if (page) {
+        page.extractionMs = Date.now() - started;
+      }
       return page;
     } catch (error) {
       log.error(`[PageExtractor] Failed to extract page for tab ${tabId}:`, error);
@@ -295,8 +297,15 @@ export class PageExtractor {
   ): Promise<ExtractedPage | null> {
     if (contents.isDestroyed()) return null;
     const script = this.getExtractionScript();
-    // The extraction script now returns a Promise, so we need to handle it
-    const raw = await contents.executeJavaScript(`(${script})()`, true);
+    // The extraction script is an IIFE that auto-invokes (ends with })()).
+    // Do not add extra () when executing.
+    let raw: unknown;
+    try {
+      raw = await contents.executeJavaScript(script, true);
+    } catch (execError: any) {
+      log.error(`[PageExtractor] Script execution failed for tab ${tabId}:`, execError?.message || execError, execError?.stack);
+      return null;
+    }
     const parsed = this.parseRaw(raw);
     if (!parsed) return null;
 

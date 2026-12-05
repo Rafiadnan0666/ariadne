@@ -63,6 +63,12 @@ interface PendingToolCall {
   resolve: (approved: boolean) => void
 }
 
+interface RagResult {
+  context: string
+  sources: Array<{ tabId: string; title: string; url: string }>
+  totalChunks: number
+}
+
 interface ChatMessage {
   id: string
   role: 'user' | 'assistant' | 'system' | 'tool'
@@ -228,6 +234,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const [agentRunning, setAgentRunning] = useState(false)
   const [pendingToolCall, setPendingToolCall] = useState<PendingToolCall | null>(null)
   const [pendingToolCalls, setPendingToolCalls] = useState<PendingToolCall[]>([])
+  const [ragMode, setRagMode] = useState<'off' | 'active' | 'all'>('off')
+  const [ragBusy, setRagBusy] = useState(false)
+  const [ragInfo, setRagInfo] = useState<{ sources: number; chunks: number } | null>(null)
+  const [ragError, setRagError] = useState('')
   const messagesRef = useRef<ChatMessage[]>([])
 
   messagesRef.current = messages
@@ -300,6 +310,69 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
     // Only reload when the panel opens or the page changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen])
+
+  // Retrieval-augmented generation is opt-in and persisted with the rest of
+  // the browser settings, so the same choice follows docked and detached use.
+  useEffect(() => {
+    if (!isOpen) return
+    let cancelled = false
+    void window.electronAPI.settings
+      .get()
+      .then((config) => {
+        if (!cancelled && config.ragMode) setRagMode(config.ragMode)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [isOpen])
+
+  const changeRagMode = useCallback(
+    (mode: 'off' | 'active' | 'all') => {
+      setRagMode(mode)
+      setRagInfo(null)
+      setRagError('')
+      void window.electronAPI.settings.set({ ragMode: mode }).catch((error) => {
+        notify(`Could not save the RAG setting: ${errorText(error)}`, 'error')
+      })
+    },
+    [notify]
+  )
+
+  const retrieveRag = useCallback(
+    async (query: string): Promise<RagResult | null> => {
+      if (ragMode === 'off') {
+        setRagInfo(null)
+        return null
+      }
+      if (isPrivate) return null
+      if (ragMode === 'active') {
+        if (!activeTab || isNewTab(activeTab.url)) return null
+      }
+      setRagBusy(true)
+      setRagError('')
+      try {
+        const result = await window.electronAPI.ai.ragContext(
+          query,
+          ragMode === 'active' && activeTab ? [activeTab.id] : undefined
+        )
+        if (!result.context) {
+          setRagInfo(null)
+          setRagError(result.totalChunks === 0 ? 'No matching passages in the selected tabs.' : '')
+          return result
+        }
+        setRagInfo({ sources: result.sources.length, chunks: result.totalChunks })
+        return result
+      } catch (error) {
+        setRagInfo(null)
+        setRagError(errorText(error))
+        return null
+      } finally {
+        setRagBusy(false)
+      }
+    },
+    [ragMode, isPrivate, activeTab]
+  )
 
   // Opening the provider form must not leave it hidden below the fold.
   useEffect(() => {
@@ -398,7 +471,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const budgetRatio = Math.min(1, usedTokens / contextWindow)
 
   const buildRequest = useCallback(
-    (text: string, history: ChatMessage[]) => {
+    (text: string, history: ChatMessage[], ragContext?: string) => {
       if (!currentModel) return null
       const chatMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = []
       if (systemPrompt.trim()) chatMessages.push({ role: 'system', content: systemPrompt.trim() })
@@ -423,6 +496,17 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         })
       }
 
+      if (ragContext && ragContext.trim()) {
+        chatMessages.push({
+          role: 'system',
+          content: [
+            'The following passages were retrieved from the tabs the user explicitly scoped for this question.',
+            'Prefer them when they answer the question, and cite the source title or URL. Say when they do not contain the answer.',
+            ragContext,
+          ].join('\n\n'),
+        })
+      }
+
       for (const message of history) {
         if (!message.content.trim() || message.error) continue
         if (message.role !== 'user' && message.role !== 'assistant') continue
@@ -443,28 +527,33 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const sendMessage = useCallback(
     async (text: string, baseMessages: ChatMessage[] = messagesRef.current) => {
       const trimmed = text.trim()
-      if (!trimmed || loading) return
+      if (!trimmed || loading || ragBusy) return
       if (!currentModel) {
         notify('Choose a model for this task before sending a message.', 'error')
         setShowSettings(true)
         return
       }
 
-      const request = buildRequest(trimmed, baseMessages)
+      const rag = await retrieveRag(trimmed)
+      const request = buildRequest(trimmed, baseMessages, rag?.context || undefined)
       if (!request) return
 
       const assistantId = uid()
       const requestId = uid()
       const userMessage: ChatMessage = { id: uid(), role: 'user', content: trimmed }
+      const sourceMap = new Map<string, { tabId: string; title: string; url: string }>()
+      if (includePage && pageContext) {
+        sourceMap.set(pageContext.tabId, { tabId: pageContext.tabId, title: pageContext.title, url: pageContext.url })
+      }
+      for (const source of rag?.sources || []) {
+        if (source.tabId && !sourceMap.has(source.tabId)) sourceMap.set(source.tabId, source)
+      }
       const assistantMessage: ChatMessage = {
         id: assistantId,
         role: 'assistant',
         content: '',
         streaming: true,
-        sources:
-          includePage && pageContext
-            ? [{ tabId: pageContext.tabId, title: pageContext.title, url: pageContext.url }]
-            : undefined,
+        sources: sourceMap.size > 0 ? Array.from(sourceMap.values()) : undefined,
       }
 
       setMessages([...baseMessages, userMessage, assistantMessage])
@@ -528,7 +617,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         }
       }
     },
-    [loading, currentModel, buildRequest, includePage, pageContext, notify]
+    [loading, ragBusy, currentModel, buildRequest, retrieveRag, includePage, pageContext, notify]
   )
 
   const stopGeneration = useCallback(async () => {
@@ -563,7 +652,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const runAgent = useCallback(
     async (text: string, baseMessages: ChatMessage[] = messagesRef.current) => {
       const trimmed = text.trim()
-      if (!trimmed || loading) return
+      if (!trimmed || loading || ragBusy) return
       if (!currentModel) {
         notify('Choose a model for this task before sending a message.', 'error')
         setShowSettings(true)
@@ -574,7 +663,8 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         return
       }
 
-      const request = buildRequest(trimmed, baseMessages)
+      const rag = await retrieveRag(trimmed)
+      const request = buildRequest(trimmed, baseMessages, rag?.context || undefined)
       if (!request) return
 
       const assistantId = uid()
@@ -586,6 +676,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         streaming: false,
         toolCalls: [],
         toolResults: [],
+        sources: rag?.sources.length ? rag.sources : undefined,
       }
 
       setMessages([...baseMessages, userMessage, assistantMessage])
@@ -635,7 +726,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         setAgentRunning(false)
       }
     },
-    [loading, currentModel, buildRequest, activeTab, isPrivate, notify]
+    [loading, ragBusy, currentModel, buildRequest, retrieveRag, activeTab, isPrivate, notify]
   )
 
   // Agent: handle tool approval
@@ -1279,6 +1370,41 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         >
           <Icon name="retry" size={13} />
         </button>
+      </div>
+
+      <div className="ai-rag-bar" title="Retrieval-augmented generation: retrieve matching passages before answering or running the agent.">
+        <span className="ai-rag-label">
+          <Icon name="layers" size={12} /> Advanced RAG
+        </span>
+        <div className="ai-rag-options" role="group" aria-label="Advanced RAG scope">
+          {(
+            [
+              ['off', 'Off'],
+              ['active', 'This tab'],
+              ['all', 'All tabs'],
+            ] as const
+          ).map(([mode, label]) => (
+            <button
+              key={mode}
+              className={ragMode === mode ? 'active' : ''}
+              onClick={() => changeRagMode(mode)}
+              aria-pressed={ragMode === mode}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <span className={`ai-rag-status ${ragError ? 'error' : ''}`}>
+          {ragBusy
+            ? 'Retrieving…'
+            : ragError
+              ? ragError
+              : ragInfo
+                ? `${ragInfo.sources} sources · ${ragInfo.chunks} passages`
+                : ragMode === 'off'
+                  ? 'Off'
+                  : 'Ready'}
+        </span>
       </div>
 
       {extractState === 'error' && (

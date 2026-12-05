@@ -98,8 +98,112 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [extensions, setExtensions] = useState<InstalledExtensionDTO[]>([])
   const [accounts, setAccounts] = useState<AccountsStateDTO | null>(null)
   const [extensionBusy, setExtensionBusy] = useState<string | null>(null)
+  const [cwsQuery, setCwsQuery] = useState('')
+  const [cwsResults, setCwsResults] = useState<Array<{ id: string; name: string; description: string; icon: string; rating: number; userCount: number; category: string }>>([])
+  const [cwsSearching, setCwsSearching] = useState(false)
+  const [cwsInstalling, setCwsInstalling] = useState<string | null>(null)
+  const [cwsError, setCwsError] = useState<string | null>(null)
+
+  const doCwsSearch = useCallback(async () => {
+    if (!cwsQuery.trim() || cwsSearching) return
+    setCwsSearching(true)
+    setCwsError(null)
+    setCwsResults([])
+    try {
+      const results = await window.electronAPI.extensions.cwsSearch(cwsQuery.trim())
+      setCwsResults(results)
+    } catch (error) {
+      setCwsError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setCwsSearching(false)
+    }
+  }, [cwsQuery, cwsSearching])
+
+  const doCwsInstall = useCallback(async (extensionId: string, extensionName: string) => {
+    setCwsInstalling(extensionId)
+    setStatus(null)
+    try {
+      const result = await window.electronAPI.extensions.cwsInstall(extensionId)
+      if (result.success) {
+        setStatus({ kind: 'success', text: `${extensionName} installed from Chrome Web Store.` })
+        await refreshExtensions()
+      } else {
+        setStatus({ kind: 'error', text: result.error || 'Installation failed.' })
+      }
+    } catch (error) {
+      setStatus({ kind: 'error', text: String(error) })
+    } finally {
+      setCwsInstalling(null)
+    }
+  }, [])
   const [manualEmail, setManualEmail] = useState('')
   const [manualName, setManualName] = useState('')
+  const [languages, setLanguages] = useState<Array<{ code: string; name: string }>>([])
+  const [engineName, setEngineName] = useState('')
+  const [engineUrl, setEngineUrl] = useState('https://example.com/search?q=%s')
+  const [engineKeyword, setEngineKeyword] = useState('')
+  const [dnsTest, setDnsTest] = useState<{
+    ok: boolean
+    millis: number
+    addresses?: string[]
+    provider: string
+    error?: string
+  } | null>(null)
+  const [dnsTesting, setDnsTesting] = useState(false)
+  const [threatStatus, setThreatStatus] = useState<{
+    feeds: number
+    urls: number
+    hosts: number
+    updatedAt: number | null
+    lastError?: string
+  } | null>(null)
+  const [threatBusy, setThreatBusy] = useState(false)
+
+  const refreshThreatStatus = useCallback(async () => {
+    try {
+      setThreatStatus(await window.electronAPI.security.getStatus())
+    } catch {
+      setThreatStatus(null)
+    }
+  }, [])
+
+  const testDns = useCallback(async () => {
+    setDnsTesting(true)
+    try {
+      setDnsTest(await window.electronAPI.security.testDns())
+    } catch (error) {
+      setDnsTest({
+        ok: false,
+        millis: 0,
+        provider: draft.dnsProvider,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      setDnsTesting(false)
+    }
+  }, [draft.dnsProvider])
+
+  const refreshThreats = useCallback(async () => {
+    setThreatBusy(true)
+    try {
+      const result = await window.electronAPI.security.updateThreats()
+      if (result.success) {
+        setThreatStatus({
+          feeds: result.feeds || 0,
+          urls: result.urls || 0,
+          hosts: result.hosts || 0,
+          updatedAt: Date.now(),
+        })
+        setStatus({ kind: 'success', text: 'Threat feeds updated.' })
+      } else {
+        setStatus({ kind: 'error', text: result.error || 'Threat feeds could not be updated.' })
+      }
+    } catch (error) {
+      setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+    } finally {
+      setThreatBusy(false)
+    }
+  }, [])
 
   const refreshExtensions = useCallback(async () => {
     try {
@@ -121,7 +225,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     if (!isOpen) return
     if (section === 'extensions') void refreshExtensions()
     if (section === 'account') void refreshAccounts()
-  }, [isOpen, section, refreshExtensions, refreshAccounts])
+    if (section === 'security') void refreshThreatStatus()
+    if ((section === 'general' || section === 'security') && languages.length === 0) {
+      void window.electronAPI.translate
+        .languages()
+        .then(setLanguages)
+        .catch(() => undefined)
+    }
+  }, [isOpen, section, refreshExtensions, refreshAccounts, refreshThreatStatus, languages.length])
 
   useEffect(() => {
     if (!isOpen) return
@@ -158,6 +269,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   }, [settings, isOpen])
 
   const dirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(settings), [draft, settings])
+  const availableEngines = useMemo<SearchEngineDTO[]>(() => {
+    const customIds = new Set(draft.customSearchEngines.map((engine) => engine.id))
+    const current = searchEngines.filter(
+      (engine) => !engine.id.startsWith('custom-') || customIds.has(engine.id)
+    )
+    const known = new Set(current.map((engine) => engine.id))
+    return [...current, ...draft.customSearchEngines.filter((engine) => !known.has(engine.id))]
+  }, [searchEngines, draft.customSearchEngines])
 
   if (!isOpen) return null
 
@@ -196,6 +315,38 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     } finally {
       setSaving(false)
     }
+  }
+
+  const addCustomEngine = () => {
+    const name = engineName.trim()
+    const url = engineUrl.trim()
+    if (!name) {
+      setStatus({ kind: 'error', text: 'Give the search engine a name.' })
+      return
+    }
+    if (!/^https?:\/\//i.test(url) || !url.includes('%s')) {
+      setStatus({ kind: 'error', text: 'The search URL must start with http:// or https:// and contain %s for the query.' })
+      return
+    }
+    let id = `custom-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || Date.now().toString(36)}`
+    const existing = new Set(draft.customSearchEngines.map((engine) => engine.id))
+    while (existing.has(id)) id = `${id}-2`
+    const keyword =
+      engineKeyword.trim().toLowerCase().replace(/\s+/g, '').slice(0, 12) || name.slice(0, 2).toLowerCase()
+    patch({
+      customSearchEngines: [...draft.customSearchEngines, { id, name: name.slice(0, 40), url, keyword }],
+    })
+    setEngineName('')
+    setEngineUrl('https://example.com/search?q=%s')
+    setEngineKeyword('')
+    setStatus({ kind: 'info', text: `“${name}” added. Press Save changes to activate it.` })
+  }
+
+  const removeCustomEngine = (id: string) => {
+    patch({
+      customSearchEngines: draft.customSearchEngines.filter((engine) => engine.id !== id),
+      defaultSearchEngine: draft.defaultSearchEngine === id ? 'google' : draft.defaultSearchEngine,
+    })
   }
 
   return (
@@ -252,7 +403,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     value={draft.defaultSearchEngine}
                     onChange={(event) => patch({ defaultSearchEngine: event.target.value })}
                   >
-                    {searchEngines.map((engine) => (
+                    {availableEngines.map((engine) => (
                       <option key={engine.id} value={engine.id}>
                         {engine.name}
                       </option>
@@ -280,6 +431,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     checked={draft.searchSuggestions}
                     onChange={(event) => patch({ searchSuggestions: event.target.checked })}
                   />
+                </label>
+                <label className="field">
+                  <span>Translation target language</span>
+                  <select
+                    value={draft.translateTargetLanguage}
+                    onChange={(event) => patch({ translateTargetLanguage: event.target.value })}
+                  >
+                    {languages.map((language) => (
+                      <option key={language.code} value={language.code}>
+                        {language.name}
+                      </option>
+                    ))}
+                  </select>
+                  <small>Whole-page and selected-text translation use this language by default.</small>
                 </label>
               </section>
             )}
@@ -358,26 +523,80 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
             {section === 'search' && (
               <section className="settings-section">
-                <h3>Search engines</h3>
+                <h3>Default search engine</h3>
                 <p className="settings-note">
                   The address bar treats input without a host as a search. Choose which engine receives it.
                 </p>
                 <div className="engine-list">
-                  {searchEngines.map((engine) => (
-                    <label key={engine.id} className={`engine-row ${draft.defaultSearchEngine === engine.id ? 'active' : ''}`}>
+                  {availableEngines.map((engine) => {
+                    const isCustom = draft.customSearchEngines.some((custom) => custom.id === engine.id)
+                    return (
+                      <label key={engine.id} className={`engine-row ${draft.defaultSearchEngine === engine.id ? 'active' : ''}`}>
+                        <input
+                          type="radio"
+                          name="default-engine"
+                          checked={draft.defaultSearchEngine === engine.id}
+                          onChange={() => patch({ defaultSearchEngine: engine.id })}
+                        />
+                        <span className="engine-copy">
+                          <strong>{engine.name}</strong>
+                          <span>{engine.url.replace('%s', '…')}</span>
+                        </span>
+                        <span className="engine-keyword">{engine.keyword}</span>
+                        {isCustom && (
+                          <button
+                            className="icon-btn"
+                            title={`Remove ${engine.name}`}
+                            onClick={(event) => {
+                              event.preventDefault()
+                              removeCustomEngine(engine.id)
+                            }}
+                          >
+                            <Icon name="trash" size={13} />
+                          </button>
+                        )}
+                      </label>
+                    )
+                  })}
+                </div>
+
+                <div className="settings-subsection">
+                  <h4>Add a custom search engine</h4>
+                  <p className="settings-note">
+                    Use <code>%s</code> where the encoded query should go. Custom engines are saved locally and become
+                    available in the address bar immediately after saving.
+                  </p>
+                  <div className="engine-editor">
+                    <label className="field">
+                      <span>Name</span>
                       <input
-                        type="radio"
-                        name="default-engine"
-                        checked={draft.defaultSearchEngine === engine.id}
-                        onChange={() => patch({ defaultSearchEngine: engine.id })}
+                        value={engineName}
+                        onChange={(event) => setEngineName(event.target.value)}
+                        placeholder="Startpage"
                       />
-                      <span className="engine-copy">
-                        <strong>{engine.name}</strong>
-                        <span>{engine.url.replace('%s', '…')}</span>
-                      </span>
-                      <span className="engine-keyword">{engine.keyword}</span>
                     </label>
-                  ))}
+                    <label className="field">
+                      <span>Search URL</span>
+                      <input
+                        value={engineUrl}
+                        onChange={(event) => setEngineUrl(event.target.value)}
+                        placeholder="https://www.startpage.com/sp/search?query=%s"
+                        spellCheck={false}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Keyword (optional)</span>
+                      <input
+                        value={engineKeyword}
+                        onChange={(event) => setEngineKeyword(event.target.value)}
+                        placeholder="sp"
+                        spellCheck={false}
+                      />
+                    </label>
+                  </div>
+                  <button className="secondary-btn small" onClick={addCustomEngine}>
+                    <Icon name="plus" size={13} /> Add search engine
+                  </button>
                 </div>
               </section>
             )}
@@ -399,7 +618,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <label className="toggle-row">
                   <span>
                     <strong>DNS over HTTPS (DoH)</strong>
-                    <small>Encrypt DNS queries via your chosen DNS provider. Prevents ISP snooping on domains you visit. Restart required to apply.</small>
+                    <small>Encrypt DNS queries via your chosen provider. Provider changes apply as soon as you save.</small>
                   </span>
                   <input
                     type="checkbox"
@@ -411,7 +630,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <label className="toggle-row">
                     <span>
                       <strong>DNS Provider</strong>
-                      <small>Select the DNS resolver for DoH. Restart required to apply.</small>
+                      <small>Select the encrypted resolver used for new connections.</small>
                     </span>
                     <select
                       value={draft.dnsProvider || 'google'}
@@ -424,6 +643,28 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </select>
                   </label>
                 )}
+                <div className="settings-inline-action">
+                  <button className="secondary-btn small" disabled={dnsTesting} onClick={() => void testDns()}>
+                    {dnsTesting ? (
+                      <>
+                        <span className="button-spinner" /> Testing…
+                      </>
+                    ) : (
+                      <>
+                        <Icon name="reload" size={13} /> Test DNS resolver
+                      </>
+                    )}
+                  </button>
+                  {dnsTest && (
+                    <span className={`inline-result ${dnsTest.ok ? 'ok' : 'error'}`}>
+                      {dnsTest.ok
+                        ? `${dnsTest.provider} resolved example.com in ${dnsTest.millis} ms${
+                            dnsTest.addresses?.length ? ` (${dnsTest.addresses.slice(0, 2).join(', ')})` : ''
+                          }`
+                        : `${dnsTest.provider} failed: ${dnsTest.error || 'unknown error'}`}
+                    </span>
+                  )}
+                </div>
                 <label className="toggle-row">
                   <span>
                     <strong>Clear browsing data on exit</strong>
@@ -474,7 +715,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <div className="settings-subsection">
                   <h4>Safe Browsing</h4>
                   <p className="settings-note">
-                    Protects against dangerous sites, downloads, and extensions. Enhanced mode sends hashed URL prefixes to Safe Browsing API.
+                    Ariadne checks every navigation against local malware and phishing feeds. Enhanced mode blocks
+                    matches; standard mode warns and lets you continue.
                   </p>
                   <div className="radio-group">
                     {(['enhanced', 'standard', 'none'] as const).map((mode) => (
@@ -491,14 +733,55 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           </strong>
                           <small>
                             {mode === 'enhanced'
-                              ? 'Real-time, AI-powered protection. Sends hashed URL prefixes to Safe Browsing API.'
+                              ? 'Blocks known dangerous sites and downloads using local feeds and optional Google Safe Browsing.'
                               : mode === 'standard'
-                              ? 'Protects against known dangerous sites. Sends obfuscated URL portions via privacy server.'
+                              ? 'Warns about known dangerous sites using local feeds and optional Google Safe Browsing.'
                               : 'Does not protect against dangerous websites.'}
                           </small>
                         </div>
                       </label>
                     ))}
+                  </div>
+                  <div className="engine-editor">
+                    <label className="field">
+                      <span>Google Safe Browsing API key (optional)</span>
+                      <input
+                        type="password"
+                        value={draft.safeBrowsingApiKey}
+                        onChange={(event) => patch({ safeBrowsingApiKey: event.target.value })}
+                        placeholder="Leave empty to use keyless public feeds"
+                        spellCheck={false}
+                        autoComplete="off"
+                      />
+                      <small>
+                        A key enables Google's real-time URL lookup for top-level navigations. Keyless URLhaus and
+                        OpenPhish feeds work without it.
+                      </small>
+                    </label>
+                  </div>
+                  <div className="settings-inline-action">
+                    <button className="secondary-btn small" disabled={threatBusy} onClick={() => void refreshThreats()}>
+                      {threatBusy ? (
+                        <>
+                          <span className="button-spinner" /> Updating threat feeds…
+                        </>
+                      ) : (
+                        <>
+                          <Icon name="reload" size={13} /> Update threat feeds now
+                        </>
+                      )}
+                    </button>
+                    {threatStatus && (
+                      <span className={`inline-result ${threatStatus.lastError ? 'error' : 'ok'}`}>
+                        {threatStatus.feeds > 0
+                          ? `${threatStatus.feeds} feeds · ${threatStatus.urls.toLocaleString()} URLs · ${threatStatus.hosts.toLocaleString()} hosts${
+                              threatStatus.updatedAt
+                                ? ` · ${new Date(threatStatus.updatedAt).toLocaleTimeString()}`
+                                : ''
+                            }`
+                          : threatStatus.lastError || 'No threat feeds loaded yet'}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -638,7 +921,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <label className="toggle-row">
                     <span>
                       <strong>Scan downloads for malware</strong>
-                      <small>Checks file hashes against local threat database (placeholder for VirusTotal integration).</small>
+                      <small>Runs Microsoft Defender on completed downloads when available, with extension risk checks as a fallback.</small>
                     </span>
                     <input
                       type="checkbox"
@@ -664,9 +947,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <section className="settings-section">
                 <h3>Extensions</h3>
                 <p className="settings-note">
-                  Ariadne loads unpacked Chrome extensions into the persistent browser profile. Chrome Web Store
-                  <code>.crx</code> packages are not supported by Electron, so download and unpack the extension first,
-                  then choose its folder.
+                  Install unpacked Chrome extensions or local <code>.crx</code>/<code>.zip</code> packages. Ariadne
+                  loads them into its persistent browser profile and opens their popup and options pages natively.
+                  You can also search and install directly from the Chrome Web Store below.
                 </p>
 
                 <div className="settings-actions">
@@ -699,6 +982,33 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </button>
                   <button
                     className="secondary-btn small"
+                    disabled={extensionBusy === 'package'}
+                    onClick={async () => {
+                      setExtensionBusy('package')
+                      setStatus(null)
+                      try {
+                        const result = await window.electronAPI.extensions.choosePackage()
+                        if (result.canceled) return
+                        if (!result.success) {
+                          setStatus({ kind: 'error', text: result.error || 'The package could not be installed.' })
+                        } else {
+                          setStatus({
+                            kind: 'success',
+                            text: `${result.extension?.name ?? 'Extension'} installed from package.`,
+                          })
+                        }
+                        await refreshExtensions()
+                      } catch (error) {
+                        setStatus({ kind: 'error', text: String(error) })
+                      } finally {
+                        setExtensionBusy(null)
+                      }
+                    }}
+                  >
+                    <Icon name="download" size={13} /> Install .crx / .zip…
+                  </button>
+                  <button
+                    className="secondary-btn small"
                     disabled={extensionBusy === 'refresh'}
                     onClick={async () => {
                       setExtensionBusy('refresh')
@@ -711,6 +1021,78 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   >
                     <Icon name="reload" size={13} /> Refresh list
                   </button>
+                </div>
+
+                {/* Chrome Web Store Search */}
+                <div className="cws-search-section">
+                  <div className="cws-search-input">
+                    <Icon name="search" size={16} />
+                    <input
+                      type="text"
+                      placeholder="Search Chrome Web Store…"
+                      value={cwsQuery}
+                      onChange={(e) => setCwsQuery(e.target.value)}
+                      onKeyDown={async (e) => {
+                        if (e.key === 'Enter' && cwsQuery.trim() && !cwsSearching) {
+                          await doCwsSearch()
+                        }
+                      }}
+                    />
+                    <button
+                      className="secondary-btn small"
+                      disabled={cwsSearching || !cwsQuery.trim()}
+                      onClick={doCwsSearch}
+                    >
+                      {cwsSearching ? <Icon name="retry" size={13} /> : <Icon name="search" size={13} />}
+                      Search
+                    </button>
+                  </div>
+
+                  {cwsError && (
+                    <div className="cws-error">
+                      <Icon name="alert-triangle" size={14} />
+                      {cwsError}
+                    </div>
+                  )}
+
+                  {cwsResults.length > 0 && (
+                    <div className="cws-results">
+                      <h4>Chrome Web Store Results</h4>
+                      <div className="cws-results-list">
+                        {cwsResults.map((result) => (
+                          <div key={result.id} className="cws-result-card">
+                            <img src={result.icon} alt="" className="cws-result-icon" />
+                            <div className="cws-result-info">
+                              <div className="cws-result-header">
+                                <strong>{result.name}</strong>
+                                <span className="cws-rating">
+                                  <Icon name="star" size={12} filled />
+                                  {result.rating.toFixed(1)} ({result.userCount.toLocaleString()} users)
+                                </span>
+                              </div>
+                              <p className="cws-result-desc">{result.description || 'No description'}</p>
+                              <span className="cws-result-category">{result.category}</span>
+                            </div>
+                            <button
+                              className="primary-btn small"
+                              disabled={cwsInstalling === result.id}
+                              onClick={() => doCwsInstall(result.id, result.name)}
+                            >
+                              {cwsInstalling === result.id ? (
+                                <>
+                                  <Icon name="retry" size={13} /> Installing…
+                                </>
+                              ) : (
+                                <>
+                                  <Icon name="download" size={13} /> Install
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="extension-list">
@@ -735,10 +1117,35 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         <span>
                           v{extension.version} · {extension.enabled ? 'Enabled' : 'Disabled'}
                         </span>
+                        {extension.description && <small className="extension-description">{extension.description}</small>}
                         <small title={extension.path}>{extension.path}</small>
                         {extension.error && <span className="extension-error">{extension.error}</span>}
                       </div>
                       <div className="extension-actions">
+                        {extension.popup && extension.enabled && (
+                          <button
+                            className="secondary-btn small"
+                            onClick={() => {
+                              void window.electronAPI.extensions
+                                .openPopup(extension.id)
+                                .catch((error) => setStatus({ kind: 'error', text: String(error) }))
+                            }}
+                          >
+                            <Icon name="puzzle" size={13} /> Popup
+                          </button>
+                        )}
+                        {extension.optionsPage && extension.enabled && (
+                          <button
+                            className="secondary-btn small"
+                            onClick={() => {
+                              void window.electronAPI.extensions
+                                .openOptions(extension.id)
+                                .catch((error) => setStatus({ kind: 'error', text: String(error) }))
+                            }}
+                          >
+                            <Icon name="settings" size={13} /> Options
+                          </button>
+                        )}
                         <button
                           className="secondary-btn small"
                           disabled={extensionBusy === extension.id}

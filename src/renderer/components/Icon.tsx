@@ -41,6 +41,7 @@ export type IconName =
   | 'expand'
   | 'split'
   | 'puzzle'
+  | 'languages'
   | 'user'
   | 'windows'
   | 'search'
@@ -285,6 +286,12 @@ const PATHS: Record<IconName, React.ReactNode> = {
   puzzle: (
     <>
       <path d="M9 4a2 2 0 0 1 4 0v1h3a1 1 0 0 1 1 1v3h1a2 2 0 0 1 0 4h-1v3a1 1 0 0 1-1 1h-3v1a2 2 0 0 1-4 0v-1H6a1 1 0 0 1-1-1v-3H4a2 2 0 0 1 0-4h1V6a1 1 0 0 1 1-1h3V4Z" />
+    </>
+  ),
+  languages: (
+    <>
+      <path d="M4 5h8M8 3v2M6 5c0 4 2 7 5 9M11 5c0 4-2 7-5 9" />
+      <path d="M14 19l3.5-9 3.5 9M15.3 16h4.4" />
     </>
   ),
   user: (
