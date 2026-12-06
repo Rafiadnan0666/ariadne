@@ -4,8 +4,10 @@ import type {
   AppInfoDTO,
   AppSettingsDTO,
   InstalledExtensionDTO,
+  InternalPage,
   SearchEngineDTO,
 } from '../types'
+import { DEFAULT_AGENT_PERMISSIONS, type AgentPermissionFlag } from '../../shared/agent'
 import { Icon, type IconName } from './Icon'
 import { Logo } from './Logo'
 
@@ -19,6 +21,7 @@ export type SettingsSection =
   | 'account'
   | 'shortcuts'
   | 'ai'
+  | 'agent'
   | 'about'
 
 interface SettingsPageProps {
@@ -31,6 +34,7 @@ interface SettingsPageProps {
   onSave: (patch: Partial<AppSettingsDTO>) => Promise<boolean>
   onClearData: (options: { history?: boolean; cookies?: boolean; cache?: boolean; permissions?: boolean }) => Promise<boolean>
   onOpenAI: () => void
+  onOpenWorkspace: (page: InternalPage) => void
 }
 
 const SECTIONS: Array<{ id: SettingsSection; label: string; icon: IconName }> = [
@@ -43,6 +47,7 @@ const SECTIONS: Array<{ id: SettingsSection; label: string; icon: IconName }> = 
   { id: 'account', label: 'Account', icon: 'user' },
   { id: 'shortcuts', label: 'Shortcuts', icon: 'copy' },
   { id: 'ai', label: 'AI', icon: 'sparkle' },
+  { id: 'agent', label: 'Agent', icon: 'bot' },
   { id: 'about', label: 'About', icon: 'globe' },
 ]
 
@@ -78,6 +83,19 @@ const SHORTCUTS: Array<[string, string]> = [
 
 const ACCENTS = ['#7aa2f7', '#8fbf8f', '#d7a86e', '#c98bb9', '#7ec8c8', '#b8b8c8']
 
+const AGENT_CAPABILITIES: Array<{ key: AgentPermissionFlag; label: string; hint: string }> = [
+  { key: 'allowNavigate', label: 'Navigate tabs', hint: 'Go to URLs and follow links.' },
+  { key: 'allowOpenTabs', label: 'Open research tabs', hint: 'Open several real browser tabs in parallel.' },
+  { key: 'allowSearch', label: 'Search the web', hint: 'Run search queries in a tab.' },
+  { key: 'allowClick', label: 'Click elements', hint: 'Press buttons and page controls.' },
+  { key: 'allowType', label: 'Type into fields', hint: 'Fill text inputs and textareas. Login fields stay blocked.' },
+  { key: 'allowSelect', label: 'Use dropdowns', hint: 'Choose options in select menus.' },
+  { key: 'allowCheck', label: 'Check boxes', hint: 'Set checkboxes, radio buttons and multi-selects.' },
+  { key: 'allowSubmit', label: 'Submit forms', hint: 'Press submit controls. Off by default.' },
+  { key: 'allowUpload', label: 'Upload files', hint: 'Attach files to file inputs. Off by default.' },
+  { key: 'allowWorkspace', label: 'Edit research workspace', hint: 'Write summaries, findings, sources and papers.' },
+]
+
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   isOpen,
   onClose,
@@ -88,6 +106,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onSave,
   onClearData,
   onOpenAI,
+  onOpenWorkspace,
 }) => {
   const [section, setSection] = useState<SettingsSection>(initialSection)
   const [draft, setDraft] = useState<AppSettingsDTO>(settings)
@@ -269,6 +288,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   }, [settings, isOpen])
 
   const dirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(settings), [draft, settings])
+  const permissions = draft.agentPermissions || DEFAULT_AGENT_PERMISSIONS
+  const patchPermissions = (updates: Partial<typeof DEFAULT_AGENT_PERMISSIONS>) =>
+    setDraft((current) => ({
+      ...current,
+      agentPermissions: { ...(current.agentPermissions || DEFAULT_AGENT_PERMISSIONS), ...updates },
+    }))
   const availableEngines = useMemo<SearchEngineDTO[]>(() => {
     const customIds = new Set(draft.customSearchEngines.map((engine) => engine.id))
     const current = searchEngines.filter(
@@ -630,15 +655,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <label className="toggle-row">
                     <span>
                       <strong>DNS Provider</strong>
-                      <small>Select the encrypted resolver used for new connections.</small>
+                      <small>Select the encrypted resolver used for new connections. Privacy-focused providers don't log your queries.</small>
                     </span>
                     <select
                       value={draft.dnsProvider || 'google'}
-                      onChange={(event) => patch({ dnsProvider: event.target.value as 'google' | 'cloudflare' | 'quad9' | 'system' })}
+                      onChange={(event) => patch({ dnsProvider: event.target.value as 'google' | 'cloudflare' | 'quad9' | 'nextdns' | 'mullvad' | 'control-d' | 'adguard' | 'adguard-family' | 'quad9-unfiltered' | 'system' })}
                     >
-                      <option value="google">Google (8.8.8.8)</option>
+                      <option value="mullvad">Mullvad (no logs, Sweden)</option>
+                      <option value="nextdns">NextDNS (configurable blocking)</option>
+                      <option value="control-d">Control D (privacy + blocking)</option>
+                      <option value="adguard">AdGuard DNS (blocks ads/trackers)</option>
+                      <option value="adguard-family">AdGuard Family (blocks adult + ads)</option>
                       <option value="cloudflare">Cloudflare (1.1.1.1)</option>
-                      <option value="quad9">Quad9 (9.9.9.9)</option>
+                      <option value="quad9">Quad9 (9.9.9.9, blocks malware)</option>
+                      <option value="quad9-unfiltered">Quad9 Unfiltered (9.9.9.11, no blocking)</option>
+                      <option value="google">Google (8.8.8.8)</option>
                       <option value="system">System DNS (no DoH)</option>
                     </select>
                   </label>
@@ -1493,6 +1524,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <button className="primary-btn small" onClick={onOpenAI}>
                     <Icon name="sparkle" size={14} /> Open AI sidebar
                   </button>
+                  <button
+                    className="secondary-btn small"
+                    onClick={() => {
+                      onOpenWorkspace('ai')
+                    }}
+                  >
+                    <Icon name="expand" size={14} /> Open full workspace
+                  </button>
+                  <button
+                    className="secondary-btn small"
+                    onClick={() => {
+                      onOpenWorkspace('personality')
+                    }}
+                  >
+                    <Icon name="user" size={14} /> Personality vault
+                  </button>
                 </div>
                 <div className="settings-subsection">
                   <h4>How context is handled</h4>
@@ -1502,6 +1549,131 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <li>Private tabs are never extracted, and private windows are excluded from history and downloads.</li>
                     <li>Answers from cross-tab context carry citations with the source tab and URL.</li>
                   </ul>
+                </div>
+              </section>
+            )}
+
+            {section === 'agent' && (
+              <section className="settings-section">
+                <h3>AI Agent</h3>
+                <p className="settings-note">
+                  You decide what Ariadne may do on a page. Research is autonomous by default; anything that changes a
+                  form asks first. Logins, passwords and payment fields are always user-only.
+                </p>
+
+                <div className="settings-subsection">
+                  <h4>Autonomy</h4>
+                  <label className="toggle-row">
+                    <span>
+                      <strong>Enable the browser agent</strong>
+                      <small>Allow autonomous multi-tab research and form assistance.</small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={permissions.enabled}
+                      onChange={(event) => patchPermissions({ enabled: event.target.checked })}
+                    />
+                  </label>
+                  <label className="toggle-row">
+                    <span>
+                      <strong>Research without prompts</strong>
+                      <small>Navigation, searches and opening research tabs run without asking.</small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={permissions.autoApproveResearch}
+                      onChange={(event) => patchPermissions({ autoApproveResearch: event.target.checked })}
+                    />
+                  </label>
+                  <label className="toggle-row">
+                    <span>
+                      <strong>Ask before every form action</strong>
+                      <small>Click, type, select and check actions ask for approval before they run.</small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={!permissions.autoApproveForms}
+                      onChange={(event) => patchPermissions({ autoApproveForms: !event.target.checked })}
+                    />
+                  </label>
+                  <div className="settings-grid two">
+                    <label className="field">
+                      <span>Maximum research tabs</span>
+                      <input
+                        type="number"
+                        min="1"
+                        max="20"
+                        value={permissions.maxTabs}
+                        onChange={(event) => patchPermissions({ maxTabs: Number(event.target.value) })}
+                      />
+                      <small>Opened in parallel for one research task.</small>
+                    </label>
+                    <label className="field">
+                      <span>Maximum agent steps</span>
+                      <input
+                        type="number"
+                        min="2"
+                        max="60"
+                        value={permissions.maxSteps}
+                        onChange={(event) => patchPermissions({ maxSteps: Number(event.target.value) })}
+                      />
+                      <small>Tool calls allowed per run.</small>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="settings-subsection">
+                  <h4>Page permissions</h4>
+                  <div className="permission-grid">
+                    {AGENT_CAPABILITIES.map((capability) => (
+                      <label className="toggle-row compact" key={capability.key}>
+                        <span>
+                          <strong>{capability.label}</strong>
+                          <small>{capability.hint}</small>
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={permissions[capability.key]}
+                          onChange={(event) =>
+                            patchPermissions({ [capability.key]: event.target.checked } as Partial<typeof permissions>)
+                          }
+                        />
+                      </label>
+                    ))}
+                  </div>
+                  <p className="settings-note">
+                    Submit and upload are off by default. Turning them on still leaves the runtime login barrier in
+                    place, and every form action can be approved once or remembered per site below.
+                  </p>
+                </div>
+
+                <div className="settings-subsection">
+                  <h4>Saved tool approvals</h4>
+                  <p className="settings-note">
+                    “Always allow” or “Always deny” decisions for a tool on a specific site.
+                  </p>
+                  <AgentToolApprovals />
+                </div>
+
+                <div className="settings-subsection">
+                  <h4>Personality and writing</h4>
+                  <p className="settings-note">
+                    Ariadne keeps your profile, job preferences, reusable form answers and writing style in local
+                    Markdown notes. Credentials and government identifiers are never stored there.
+                  </p>
+                  <div className="settings-actions">
+                    <button className="secondary-btn small" onClick={() => onOpenWorkspace('personality')}>
+                      <Icon name="user" size={13} /> Edit personality notes
+                    </button>
+                    <button
+                      className="text-btn"
+                      onClick={() => {
+                        void window.electronAPI.personality.openFolder().catch(() => undefined)
+                      }}
+                    >
+                      <Icon name="folder" size={12} /> Open vault folder
+                    </button>
+                  </div>
                 </div>
               </section>
             )}
@@ -1555,6 +1727,98 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </div>
         </div>
       </div>
+    </div>
+  )
+}
+
+const AgentToolApprovals: React.FC = () => {
+  const [decisions, setDecisions] = useState<Record<string, boolean>>({})
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    loadDecisions()
+  }, [])
+
+  const loadDecisions = async () => {
+    try {
+      setLoading(true)
+      const result = await window.electronAPI.ai.getToolApprovalDecisions()
+      setDecisions(result || {})
+      setError('')
+    } catch (e) {
+      setError('Failed to load tool approvals: ' + String(e))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleClear = async (origin?: string, tool?: string) => {
+    try {
+      await window.electronAPI.ai.clearToolApprovals(origin, tool)
+      await loadDecisions()
+    } catch (e) {
+      setError('Failed to clear: ' + String(e))
+    }
+  }
+
+  const formatKey = (key: string) => {
+    const match = key.match(/^tool\|(.+)\|(.+)$/)
+    if (match) return `${match[1]} @ ${match[2]}`
+    return key
+  }
+
+  if (loading) return <div className="ai-muted">Loading tool approvals...</div>
+
+  const entries = Object.entries(decisions)
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+      {error && <div className="ai-muted" style={{ color: 'var(--color-error, #f7768e)' }}>{error}</div>}
+      
+      <div className="settings-actions" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+        <span className="ai-muted">{entries.length} saved decision{entries.length !== 1 ? 's' : ''}</span>
+        {entries.length > 0 && (
+          <button className="secondary-btn small" onClick={() => handleClear()}>
+            <Icon name="trash" size={13} /> Clear all
+          </button>
+        )}
+      </div>
+
+      {entries.length === 0 ? (
+        <div className="settings-empty" style={{ padding: '16px', textAlign: 'center' }}>
+          <Icon name="shield" size={22} />
+          <p>No tool approvals saved yet.</p>
+          <small>Decisions appear here when you check "Always allow" on agent prompts.</small>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '300px', overflow: 'auto' }}>
+          {entries.map(([key, allowed]) => {
+            const match = key.match(/^tool\|(.+)\|(.+)$/)
+            const tool = match?.[1] || 'unknown'
+            const origin = match?.[2] || 'unknown'
+            return (
+              <div key={key} className="extension-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <span className={`provider-dot ${allowed ? 'on' : 'off'}`} style={{ width: '8px', height: '8px' }} />
+                  <div>
+                    <strong style={{ fontSize: '12px' }}>{tool}</strong>
+                    <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>{origin}</div>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <span className={`ai-badge ${allowed ? 'success' : 'error'}`} style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '999px', background: allowed ? 'rgba(34, 197, 94, 0.15)' : 'rgba(247, 118, 142, 0.15)', color: allowed ? '#22c55e' : '#f7768e' }}>
+                    {allowed ? 'Always allow' : 'Always deny'}
+                  </span>
+                  <button className="icon-btn" title="Remove this decision" onClick={() => handleClear(origin, tool)}>
+                    <Icon name="trash" size={12} />
+                  </button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }

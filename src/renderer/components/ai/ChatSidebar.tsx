@@ -3,6 +3,59 @@ import type { ModelInfoDTO, ProviderConfigDTO, TabDTO } from '../../types'
 import { Icon } from '../Icon'
 import { Logo } from '../Logo'
 
+// Simple markdown renderer for AI responses
+const MarkdownRenderer: React.FC<{ content: string }> = ({ content }) => {
+  const [html, setHtml] = useState('')
+
+  useEffect(() => {
+    // Simple markdown -> HTML conversion
+    let result = content
+      // Escape HTML first
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      // Code blocks
+      .replace(/```(\w+)?\n([\s\S]*?)```/g, (_, lang, code) =>
+        `<pre class="ai-code-block"><code class="${lang ? `language-${lang}` : ''}">${code}</code></pre>`
+      )
+      // Inline code
+      .replace(/`([^`]+)`/g, '<code class="ai-inline-code">$1</code>')
+      // Bold
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      // Italic
+      .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+      // Links
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+      // Headers
+      .replace(/^### (.*$)/gm, '<h3>$1</h3>')
+      .replace(/^## (.*$)/gm, '<h2>$1</h2>')
+      .replace(/^# (.*$)/gm, '<h1>$1</h1>')
+      // Unordered lists
+      .replace(/^\- (.*$)/gm, '<li>$1</li>')
+      .replace(/(<li>.*<\/li>)/s, '<ul>$1</ul>')
+      // Ordered lists
+      .replace(/^\d+\. (.*$)/gm, '<li>$1</li>')
+      // Tables - simple conversion
+      .replace(/\|(.+)\|\n\|([\-:\| ]+)\|\n((?:\|.+\|\n?)+)/g, (_, header, sep, rows) => {
+        const headers = header.split('|').map((h: string) => h.trim()).filter(Boolean)
+        const rowList = rows.trim().split('\n').map((r: string) => r.split('|').map((c: string) => c.trim()).filter(Boolean))
+        const headerHtml = headers.map((h: string) => `<th>${h}</th>`).join('')
+        const rowsHtml = rowList.map((r: string[]) => `<tr>${r.map((c: string) => `<td>${c}</td>`).join('')}</tr>`).join('')
+        return `<table class="ai-markdown-table"><thead><tr>${headerHtml}</tr></thead><tbody>${rowsHtml}</tbody></table>`
+      })
+      // Paragraphs
+      .replace(/^\s*$(?:\n)/gm, '</p><p>')
+      .replace(/^(?!<[hultp]|<table|<pre)(.+)$/gm, '<p>$1</p>')
+      // Clean up empty paragraphs
+      .replace(/<p>\s*<\/p>/g, '')
+      .replace(/<p>(<table|<ul|<ol|<pre)/g, '$1')
+      .replace(/(<\/table>|<\/ul>|<\/ol>|<\/pre>)<\/p>/g, '$1')
+    setHtml(result)
+  }, [content])
+
+  return <div className="ai-markdown" dangerouslySetInnerHTML={{ __html: html }} />
+}
+
 type ModelSlot = 'fastBrowsing' | 'research' | 'reasoning' | 'coding' | 'verification'
 
 export type SidebarPosition = 'left' | 'right' | 'top' | 'bottom'
@@ -60,7 +113,7 @@ interface PendingToolCall {
   toolCall: ToolCall
   preview: string
   requiresApproval: boolean
-  resolve: (approved: boolean) => void
+  origin?: string
 }
 
 interface RagResult {
@@ -93,6 +146,8 @@ interface ChatSidebarProps {
   onDetach: () => void
   /** Rendered as the contents of a standalone detached AI window. */
   windowed?: boolean
+  /** Hide the redock affordance when the component fills an in-app workspace. */
+  hideDetach?: boolean
   onOpenTab: (tabId: string) => void
   onOpenContext: () => void
   onOpenSettings: () => void
@@ -176,6 +231,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   onPositionChange,
   onDetach,
   windowed = false,
+  hideDetach = false,
   onOpenTab,
   onOpenContext,
   onOpenSettings,
@@ -450,11 +506,25 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   // Agent: listen for tool calls requiring approval
   useEffect(() => {
     if (!isOpen) return
-    const unsub = window.electronAPI.ai.onAgentToolCall((payload: { toolCall: ToolCall; preview: string; requiresApproval: boolean }) => {
-      const promise = new Promise<boolean>((resolve) => {
-        setPendingToolCalls((prev) => [...prev, { toolCall: payload.toolCall, preview: payload.preview, requiresApproval: payload.requiresApproval, resolve }])
-      })
-      void promise
+    const unsub = window.electronAPI.ai.onAgentToolCall((payload: { toolCall: ToolCall; preview: string; requiresApproval: boolean; origin?: string }) => {
+      setPendingToolCalls((prev) => [
+        ...prev.filter((pending) => pending.toolCall.id !== payload.toolCall.id),
+        { toolCall: payload.toolCall, preview: payload.preview, requiresApproval: payload.requiresApproval, origin: payload.origin },
+      ])
+    })
+    return () => unsub()
+  }, [isOpen])
+
+  // Agent: listen for tool results
+  useEffect(() => {
+    if (!isOpen) return
+    const unsub = window.electronAPI.ai.onAgentToolResult?.((payload: { toolCall: ToolCall; result: { success: boolean; result?: unknown; error?: string } }) => {
+      setAgentSteps((prev) => [...prev, { 
+        type: 'observe', 
+        content: payload.result.success 
+          ? `✓ ${payload.toolCall.function.name}: ${JSON.stringify(payload.result.result).slice(0, 200)}` 
+          : `✗ ${payload.toolCall.function.name} failed: ${payload.result.error}` 
+      }])
     })
     return () => unsub()
   }, [isOpen])
@@ -731,14 +801,14 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
 
   // Agent: handle tool approval
   const handleToolApproval = useCallback(
-    (toolCallId: string, approved: boolean) => {
+    (toolCallId: string, approved: boolean, remember: boolean = false) => {
       const pending = pendingToolCalls.find((p) => p.toolCall.id === toolCallId)
-      if (pending) {
-        pending.resolve(approved)
-        setPendingToolCalls((prev) => prev.filter((p) => p.toolCall.id !== toolCallId))
-      }
-      // Tell the main process so the waiting agent loop resumes (or aborts).
-      void window.electronAPI.ai.approveTool(toolCallId, approved).catch(() => undefined)
+      setPendingToolCalls((prev) => prev.filter((p) => p.toolCall.id !== toolCallId))
+      // Tell the main process so the waiting agent loop resumes (or aborts) and
+      // persist the decision when the user chose "Always allow/deny".
+      void window.electronAPI.ai
+        .approveTool(toolCallId, approved, remember, pending?.origin, pending?.toolCall.function.name)
+        .catch(() => undefined)
     },
     [pendingToolCalls]
   )
@@ -995,6 +1065,19 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           >
             <Icon name={agentMode ? 'bot' : 'bot'} size={15} />
           </button>
+          {agentMode && (
+            <button
+              className="icon-btn"
+              onClick={() => {
+                clearChat()
+                notify('New agent session started', 'info')
+              }}
+              title="Start new agent session"
+              aria-label="New agent session"
+            >
+              <Icon name="plus" size={15} />
+            </button>
+          )}
           <button
             className="icon-btn"
             onClick={onOpenContext}
@@ -1021,7 +1104,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               <Icon name="layout" size={15} />
             </button>
           )}
-          {windowed && (
+          {windowed && !hideDetach && (
             <button
               className="icon-btn active"
               onClick={onDetach}
@@ -1459,6 +1542,11 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               <div className="ai-agent-approval-preview">
                 <strong>{pending.toolCall.function.name}</strong>
                 <span>{pending.preview}</span>
+                {pending.origin && (
+                  <span className="ai-agent-approval-origin" title={pending.origin}>
+                    @ {new URL(pending.origin).hostname}
+                  </span>
+                )}
               </div>
               <div className="ai-agent-approval-args">
                 {pending.toolCall.function.arguments}
@@ -1466,15 +1554,21 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               <div className="ai-agent-approval-actions">
                 <button
                   className="danger-btn small"
-                  onClick={() => handleToolApproval(pending.toolCall.id, false)}
+                  onClick={() => handleToolApproval(pending.toolCall.id, false, false)}
                 >
                   Deny
                 </button>
                 <button
-                  className="primary-btn small"
-                  onClick={() => handleToolApproval(pending.toolCall.id, true)}
+                  className="secondary-btn small"
+                  onClick={() => handleToolApproval(pending.toolCall.id, true, false)}
                 >
-                  Allow
+                  Allow once
+                </button>
+                <button
+                  className="primary-btn small"
+                  onClick={() => handleToolApproval(pending.toolCall.id, true, true)}
+                >
+                  <Icon name="check" size={12} /> Always allow
                 </button>
               </div>
             </div>
@@ -1521,9 +1615,45 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               {message.stopped && <span className="ai-stopped">stopped</span>}
             </div>
             <div className="ai-message-body">
-              {message.content || (message.streaming ? <span className="ai-typing">…</span> : '')}
+              {message.content ? (
+                <MarkdownRenderer content={message.content} />
+              ) : (
+                message.streaming ? <span className="ai-typing">…</span> : ''
+              )}
               {message.streaming && <span className="ai-caret" />}
             </div>
+            {message.toolCalls && message.toolCalls.length > 0 && (
+              <div className="ai-tool-calls">
+                {message.toolCalls.map((tc, idx) => (
+                  <div key={idx} className="ai-tool-call">
+                    <div className="ai-tool-call-name">{tc.function.name}</div>
+                    <div className="ai-tool-call-args">{tc.function.arguments}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {message.toolResults && message.toolResults.length > 0 && (
+              <div className="ai-tool-results">
+                {message.toolResults.map((tr, idx) => (
+                  <div key={idx} className={`ai-tool-result ${tr.success ? 'success' : 'error'}`}>
+                    <div className="ai-tool-result-status">
+                      {tr.success ? (
+                        <Icon name="check" size={12} />
+                      ) : (
+                        <Icon name="alert" size={12} />
+                      )}
+                      <span>Tool result</span>
+                    </div>
+                    {Boolean(tr.result) && (
+                      <pre className="ai-tool-result-data">{JSON.stringify(tr.result, null, 2).slice(0, 2000)}</pre>
+                    )}
+                    {tr.error && (
+                      <div className="ai-tool-result-error">{tr.error}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
             {message.sources && message.sources.length > 0 && (
               <div className="ai-sources">
                 <span className="ai-sources-label">Source</span>
@@ -1560,7 +1690,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           onKeyDown={(event) => {
             if (event.key === 'Enter' && !event.shiftKey) {
               event.preventDefault()
-              void (agentMode ? runAgent(input) : sendMessage(input))
+              const trimmed = input.trim()
+              if (trimmed && !loading && !ragBusy) {
+                void (agentMode ? runAgent(trimmed) : sendMessage(trimmed))
+              }
             }
           }}
           placeholder={currentModel ? 'Ask about this page…' : 'Configure a model to start'}

@@ -16,7 +16,11 @@ import type {
   HistoryEntryDTO,
   InstalledExtensionDTO,
   ModelInfoDTO,
+  PersonalityNoteDTO,
   ProviderConfigDTO,
+  ResearchPaper,
+  ResearchSession,
+  ResearchState,
   SearchEngineDTO,
   StreamChunkDTO,
   TabDTO,
@@ -198,13 +202,32 @@ declare global {
         getTotalUsage: (since?: number) => Promise<any>
         getAgentTools: () => Promise<any[]>
         runAgent: (request: any, context: { tabId: string; windowId?: number }) => Promise<any>
-        approveTool: (toolCallId: string, approved: boolean) => Promise<any>
         onAgentStep: (
           callback: (step: { type: 'plan' | 'execute' | 'observe'; content: string }) => void
         ) => () => void
         onAgentToolCall: (
-          callback: (payload: { toolCall: any; preview: string; requiresApproval: boolean }) => void
+          callback: (payload: {
+            toolCall: any
+            preview: string
+            requiresApproval: boolean
+            origin?: string
+          }) => void
         ) => () => void
+        onAgentToolResult: (
+          callback: (payload: {
+            toolCall: any
+            result: { success: boolean; result?: unknown; error?: string }
+          }) => void
+        ) => () => void
+        approveTool: (
+          toolCallId: string,
+          approved: boolean,
+          remember?: boolean,
+          origin?: string,
+          tool?: string
+        ) => Promise<any>
+        getToolApprovalDecisions: () => Promise<Record<string, boolean>>
+        clearToolApprovals: (origin?: string, tool?: string) => Promise<any>
         detachSidebar: () => Promise<{ success: boolean }>
         reattachSidebar: () => Promise<{ success: boolean }>
         getDetachedContext: () => Promise<{ tab: TabDTO | null; isPrivate: boolean }>
@@ -272,6 +295,56 @@ declare global {
         onProgress: (
           callback: (payload: { tabId: string; done: number; total: number; phase: string }) => void
         ) => () => void
+      }
+      research: {
+        state: () => Promise<ResearchState>
+        get: (sessionId?: string) => Promise<ResearchSession>
+        createSession: (title: string, topic?: string) => Promise<ResearchSession>
+        setActiveSession: (sessionId: string) => Promise<ResearchState>
+        deleteSession: (sessionId: string) => Promise<ResearchState>
+        updateSession: (
+          sessionId: string | undefined,
+          patch: { title?: string; topic?: string; summary?: string; appendSummary?: string }
+        ) => Promise<ResearchSession>
+        addFinding: (
+          sessionId: string | undefined,
+          finding: { title: string; body: string; sourceIds?: string[] }
+        ) => Promise<ResearchSession>
+        updateFinding: (
+          sessionId: string | undefined,
+          findingId: string,
+          patch: { title?: string; body?: string; sourceIds?: string[] }
+        ) => Promise<ResearchSession>
+        deleteFinding: (sessionId: string | undefined, findingId: string) => Promise<ResearchSession>
+        addSource: (sessionId: string | undefined, source: any) => Promise<ResearchSession>
+        updateSource: (sessionId: string | undefined, sourceId: string, patch: any) => Promise<ResearchSession>
+        deleteSource: (sessionId: string | undefined, sourceId: string) => Promise<ResearchSession>
+        createPaper: (sessionId: string | undefined, paper: any) => Promise<ResearchSession>
+        updatePaper: (sessionId: string | undefined, paperId: string, patch: any) => Promise<ResearchSession>
+        deletePaper: (sessionId: string | undefined, paperId: string) => Promise<ResearchSession>
+        setActivePaper: (sessionId: string | undefined, paperId: string | null) => Promise<ResearchSession>
+        context: (sessionId?: string) => Promise<string>
+        exportDocx: (payload: {
+          sessionId?: string
+          target?: 'summary' | 'paper'
+          paperId?: string
+        }) => Promise<{ canceled: boolean; path?: string }>
+        exportHtml: (payload: {
+          sessionId?: string
+          target?: 'summary' | 'paper'
+          paperId?: string
+        }) => Promise<{ canceled: boolean; path?: string }>
+        copyLink: (sessionId?: string) => Promise<{ link: string; copied: boolean }>
+        onUpdated: (callback: (state: ResearchState) => void) => () => void
+      }
+      personality: {
+        list: () => Promise<PersonalityNoteDTO[]>
+        read: (name: string) => Promise<PersonalityNoteDTO | null>
+        save: (name: string, content: string) => Promise<PersonalityNoteDTO | null>
+        create: (name: string, content?: string) => Promise<PersonalityNoteDTO | null>
+        delete: (name: string) => Promise<boolean>
+        context: () => Promise<string>
+        openFolder: () => Promise<{ path: string }>
       }
       security: {
         checkUrl: (url: string) => Promise<{ safe: boolean; threatType?: string }>

@@ -53,7 +53,8 @@ import {
   type TabState,
 } from './tabs'
 import { aiSystem } from './ai'
-import { registerAgentToolHandlers } from './ai/agent-tools'
+import { registerAgentToolHandlers, type AgentTabInfo } from './ai/agent-tools'
+import { initToolApprovals, isToolAllowed, setToolAllowed, getToolApprovalDecisions, clearToolApprovals } from './ai/tool-approvals'
 import { storeCredential } from './ai/credentials'
 import { contextService } from './context/service'
 import { openDocument, detectDocumentType } from './documents'
@@ -101,6 +102,18 @@ import {
 } from './permissions'
 import { installApplicationMenu, type ShortcutAction } from './menu'
 import { SEARCH_ENGINES, type SearchEngine } from '../shared/search-engines'
+import { AgentPermissions, normalizeAgentPermissions } from '../shared/agent'
+import { researchStore } from './research/store'
+import { personalityVault } from './personality/vault'
+import { writeDocx, writeShareHtml, type DocumentExportInput } from './research/docx'
+import {
+  buildBibliography,
+  CitationStyle,
+  parseInternalRoute,
+  renderCitations,
+  ResearchPaper,
+  ResearchSession,
+} from '../shared/research'
 import {
   initSafeBrowsing,
   applyHttpsOnly,
@@ -154,7 +167,7 @@ interface AppSettings {
   doNotTrack: boolean
   clearOnExit: boolean
   dnsOverHttps: boolean
-  dnsProvider: 'google' | 'cloudflare' | 'quad9' | 'system'
+  dnsProvider: 'google' | 'cloudflare' | 'quad9' | 'nextdns' | 'mullvad' | 'control-d' | 'adguard' | 'adguard-family' | 'quad9-unfiltered' | 'system'
   // Security
   safeBrowsing: 'enhanced' | 'standard' | 'none'
   httpsOnly: boolean
@@ -170,6 +183,7 @@ interface AppSettings {
   ragMode: 'off' | 'active' | 'all'
   aiSidebarOpen: boolean
   tabStripPosition: 'left' | 'right' | 'top' | 'bottom'
+  agentPermissions: AgentPermissions
 }
 
 interface WindowState {
@@ -184,6 +198,8 @@ const pendingAgentApprovals = new Map<string, (approved: boolean) => void>()
 
 /** Last time each tab was ingested for retrieval-augmented chat. */
 const ragIngestedAt = new Map<string, number>()
+/** Tabs currently being re-ingested in the background. */
+const ragIngesting = new Set<string>()
 
 const settingsStore = new Store({ name: 'settings' }) as unknown as {
   get(key: string): unknown
@@ -223,7 +239,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   doNotTrack: true,
   clearOnExit: false,
   dnsOverHttps: true,
-  dnsProvider: 'google',
+  dnsProvider: 'mullvad',
   safeBrowsing: 'standard',
   httpsOnly: false,
   warnInsecure: true,
@@ -238,6 +254,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   ragMode: 'off',
   aiSidebarOpen: false,
   tabStripPosition: 'left',
+  agentPermissions: normalizeAgentPermissions(undefined),
 }
 
 /**
@@ -471,6 +488,12 @@ const DOH_SERVERS: Record<string, string> = {
   google: 'https://dns.google/dns-query',
   cloudflare: 'https://cloudflare-dns.com/dns-query',
   quad9: 'https://dns.quad9.net/dns-query',
+  nextdns: 'https://dns.nextdns.io',
+  mullvad: 'https://doh.mullvad.net/dns-query',
+  'control-d': 'https://freedns.controld.com/dns-query',
+  adguard: 'https://dns.adguard.com/dns-query',
+  'adguard-family': 'https://dns-family.adguard.com/dns-query',
+  'quad9-unfiltered': 'https://dns11.quad9.net/dns-query',
 }
 
 /**
@@ -502,6 +525,7 @@ export function getSettings(): AppSettings {
   const stored = settingsStore.get('settings')
   const merged = { ...DEFAULT_SETTINGS, ...(stored && typeof stored === 'object' ? stored : {}) } as AppSettings
   merged.customSearchEngines = sanitizeSearchEngines(merged.customSearchEngines)
+  merged.agentPermissions = normalizeAgentPermissions(merged.agentPermissions)
   if (!merged.downloadPath) {
     try {
       merged.downloadPath = app.getPath('downloads')
@@ -522,6 +546,10 @@ function saveSettings(patch: Partial<AppSettings>): AppSettings {
       continue
     }
     if (key === 'ragMode' && (value !== 'off' && value !== 'active' && value !== 'all')) continue
+    if (key === 'agentPermissions') {
+      next.agentPermissions = normalizeAgentPermissions(value)
+      continue
+    }
     if (
       key === 'translateTargetLanguage' &&
       !/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(String(value))
@@ -772,6 +800,16 @@ function isNewTabUrl(url: string | undefined): boolean {
   return !url || url === 'about:blank' || url === 'ariadne://newtab'
 }
 
+function originOf(raw: string): string | null {
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+    return url.origin
+  } catch {
+    return null
+  }
+}
+
 function getTabView(tabId: string): WebContentsView | null {
   const view = tabViews.get(tabId)
   if (!view || view.webContents.isDestroyed()) return null
@@ -912,25 +950,36 @@ function destroyTabView(tabId: string): void {
   }
 }
 
+function tabWindowId(tabId: string): number | undefined {
+  return getTabById(tabId)?.windowId
+}
+
 function wireTabContents(tabId: string, view: WebContentsView): void {
   const contents = view.webContents
 
   contents.setWindowOpenHandler(({ url }) => {
+    const route = parseInternalRoute(url)
+    if (route) {
+      sendToWindow(tabWindowId(tabId), 'open-internal', route)
+      return { action: 'deny' }
+    }
     if (!isAllowedGuestUrl(url)) {
       if (/^(mailto|tel):/i.test(url)) void shell.openExternal(url)
       return { action: 'deny' }
     }
-    // While the agent is driving a tab, popups stay in that tab. Opening a
-    // second tab mid-research loses the agent's context and surprises users.
-    if (agentTabs.has(tabId)) {
-      void contents.loadURL(url).catch(() => undefined)
-      return { action: 'deny' }
-    }
+    // Multi-tab research is intentional. A link that wants a new window opens
+    // a real browser tab, including while the agent is driving a session.
     openUrlInNewTab(contents, url)
     return { action: 'deny' }
   })
 
   contents.on('will-navigate', (event, url) => {
+    const route = parseInternalRoute(url)
+    if (route) {
+      event.preventDefault()
+      sendToWindow(tabWindowId(tabId), 'open-internal', route)
+      return
+    }
     if (!isAllowedGuestUrl(url)) event.preventDefault()
   })
   contents.on('will-redirect', (event, url) => {
@@ -1338,6 +1387,144 @@ function openUrlInNewTab(contents: Electron.WebContents, url: string): void {
     sendTabs(state!.id)
     state!.window.focus()
   })
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function agentTabInfo(tab: TabState): AgentTabInfo {
+  return {
+    id: tab.id,
+    title: tab.title || tab.url || 'New Tab',
+    url: tab.url,
+    active: tab.active === true,
+    isPrivate: tab.isPrivate === true,
+  }
+}
+
+async function waitForAgentTab(tabId: string, timeoutMs = 15000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const tab = getTabById(tabId)
+    const wc = tab?.webContentsId ? webContents.fromId(tab.webContentsId) : null
+    if (wc && !wc.isDestroyed()) {
+      if (!wc.isLoading() && wc.getURL()) return true
+      if (wc.isLoading()) {
+        await sleep(200)
+        continue
+      }
+      return true
+    }
+    await sleep(150)
+  }
+  return false
+}
+
+const SECTION_MARKER = '\n\n@@ARIADNE_SECTION_BREAK@@\n\n'
+
+function renderParts(
+  parts: string[],
+  sources: ResearchSession['sources'],
+  style: CitationStyle
+): { rendered: string[]; citedIds: string[] } {
+  const combined = parts.join(SECTION_MARKER)
+  const result = renderCitations(combined, sources, style)
+  const rendered = result.text.split(SECTION_MARKER)
+  return { rendered, citedIds: result.citedIds }
+}
+
+function exportInputForPaper(session: ResearchSession, paper: ResearchPaper): DocumentExportInput {
+  const style = paper.citationStyle || 'apa'
+  const parts = [paper.abstract || '', ...paper.sections.map((section) => section.body || '')]
+  const { rendered, citedIds } = renderParts(parts, session.sources, style)
+  const sections = paper.sections.map((section, index) => ({
+    heading: section.heading,
+    body: rendered[index + 1] || '',
+  }))
+  return {
+    title: paper.title,
+    subtitle: paper.subtitle,
+    abstract: rendered[0] || '',
+    sections,
+    references: buildBibliography(session.sources, style, citedIds).map((reference) => ({
+      text: reference.text,
+      number: reference.number,
+    })),
+    author: 'Ariadne Research',
+    date: new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }),
+    footerNote: `Generated locally by Ariadne Browser · ${session.title} · ${style.toUpperCase()} citation style`,
+  }
+}
+
+function exportInputForSummary(session: ResearchSession): DocumentExportInput {
+  const style: CitationStyle = 'apa'
+  const findingParts = session.findings.map((finding) => finding.body || '')
+  const parts = [session.summary || '', ...findingParts]
+  const { rendered, citedIds } = renderParts(parts, session.sources, style)
+  const sections = [
+    { heading: 'Research summary', body: rendered[0] || '' },
+    ...session.findings.map((finding, index) => ({
+      heading: finding.title,
+      body: rendered[index + 1] || '',
+    })),
+  ]
+  return {
+    title: session.title || 'Research session',
+    subtitle: session.topic || 'Findings and source notes',
+    abstract: `This document records the findings of a research session in Ariadne${
+      session.findings.length ? `, with ${session.findings.length} finding${session.findings.length === 1 ? '' : 's'}` : ''
+    } and ${session.sources.length} saved source${session.sources.length === 1 ? '' : 's'}.`,
+    sections,
+    references: buildBibliography(session.sources, style, citedIds).map((reference) => ({
+      text: reference.text,
+      number: reference.number,
+    })),
+    author: 'Ariadne Research',
+    date: new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }),
+    footerNote: `Generated locally by Ariadne Browser · ${session.title}`,
+  }
+}
+
+async function openAgentTabs(
+  state: WindowState,
+  urls: string[],
+  options: { background: boolean }
+): Promise<AgentTabInfo[]> {
+  const clean = urls.filter((url) => /^https?:/i.test(url)).slice(0, 12)
+  if (clean.length === 0) return []
+  const created: string[] = []
+  for (const url of clean) {
+    const id = await createTabWithView(url, {
+      windowId: state.id,
+      isPrivate: state.isPrivate,
+      active: options.background === false,
+    })
+    created.push(id)
+  }
+  if (options.background !== false) {
+    // Background research should not steal focus from the page the user is on.
+    const active = activeTabFor(state.id)
+    if (active) await setActiveTab(active.id, state.id)
+  }
+  await Promise.all(created.map((id) => waitForAgentTab(id)))
+  const tabs = created
+    .map((id) => getTabById(id))
+    .filter((tab): tab is TabState => Boolean(tab))
+    .map(agentTabInfo)
+  sendTabs(state.id)
+  updateAllViewVisibility(state.id)
+  return tabs
+}
+
+async function switchAgentTab(state: WindowState, tabId: string): Promise<boolean> {
+  const tab = getTabById(tabId)
+  if (!tab || tab.windowId !== state.id) return false
+  ensureTabView(tab)
+  await setActiveTab(tabId, state.id)
+  updateAllViewVisibility(state.id)
+  sendTabs(state.id)
+  return true
 }
 
 function registerSecurityHandlers(): void {
@@ -1972,6 +2159,11 @@ function registerIpc(): void {
   handle('tab:get-all', async (event) => getTabs(ownerWindow(event).id).map(serializeTab))
 
   handle('tab:navigate', async (event, id: string, url: string) => {
+    const route = parseInternalRoute(url)
+    if (route) {
+      sendToWindow(ownerWindow(event).id, 'open-internal', route)
+      return
+    }
     const tab = tabForEvent(event, id)
     if (!isAllowedGuestUrl(url)) throw new Error('Only http(s), about:blank and view-source data URLs are allowed')
     setUrl(id, url)
@@ -2649,9 +2841,34 @@ function registerIpc(): void {
     const toolContext = {
       tabId: tab.id,
       webContentsId: tab.webContentsId,
+      activeTabId: tab.id,
       window: winState.window,
-      requestApproval: (toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } }, preview: string) => {
-        if (autoApprove) return Promise.resolve(true)
+      permissions: getSettings().agentPermissions,
+      sessionId: researchStore.getState().activeSessionId || undefined,
+      getTabContents: (tabId: string) => {
+        const target = getTabById(tabId)
+        if (!target?.webContentsId) return null
+        return webContents.fromId(target.webContentsId) ?? null
+      },
+      listTabs: () =>
+        getTabs(winState.id)
+          .filter((candidate) => !candidate.isPrivate)
+          .map(agentTabInfo),
+      openTabs: (urls: string[], options: { background: boolean }) =>
+        openAgentTabs(winState, urls, options),
+      switchTab: (tabId: string) => switchAgentTab(winState, tabId),
+      waitForTab: (tabId: string, timeoutMs: number) => waitForAgentTab(tabId, timeoutMs),
+      requestApproval: async (toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } }, preview: string) => {
+        if (autoApprove) return true
+        const wc = tab.webContentsId ? webContents.fromId(tab.webContentsId) : null
+        const currentUrl = wc?.getURL() || tab.url
+        const origin = currentUrl ? originOf(currentUrl) : null
+        
+        if (origin) {
+          const cached = isToolAllowed(toolCall.function.name, origin)
+          if (cached !== undefined) return cached
+        }
+
         return new Promise<boolean>((resolve) => {
           if (agentSender.isDestroyed()) {
             resolve(false)
@@ -2662,8 +2879,8 @@ function registerIpc(): void {
             toolCall,
             preview,
             requiresApproval: true,
+            origin,
           })
-          // Deny if the user never answers (keeps the agent from hanging forever).
           setTimeout(() => {
             if (pendingAgentApprovals.delete(toolCall.id)) resolve(false)
           }, 120000)
@@ -2691,13 +2908,23 @@ function registerIpc(): void {
     }
   })
 
-  handle('ai:agent:approve', async (_event, toolCallId: string, approved: boolean) => {
+  handle('ai:agent:approve', async (_event, toolCallId: string, approved: boolean, remember?: boolean, origin?: string, tool?: string) => {
     const resolve = pendingAgentApprovals.get(toolCallId)
     if (resolve) {
       pendingAgentApprovals.delete(toolCallId)
       resolve(approved === true)
     }
-    return { success: true, toolCallId, approved }
+    if (remember && origin && tool) {
+      setToolAllowed(tool, origin, approved === true)
+    }
+    return { success: true, toolCallId, approved, remembered: Boolean(remember && origin && tool) }
+  })
+
+  handle('ai:agent:tool-approval:decisions', async () => getToolApprovalDecisions())
+
+  handle('ai:agent:tool-approval:clear', async (_event, origin?: string, tool?: string) => {
+    clearToolApprovals(origin, tool)
+    return { success: true }
   })
 
   // Agent state persistence ---------------------------------------------------
@@ -2730,6 +2957,146 @@ function registerIpc(): void {
   handle('ai:agent:session:delete', async (_event, sessionId: string) => {
     aiSystem.deleteAgentSession(sessionId);
     return { success: true };
+  })
+
+  // Research workspace -------------------------------------------------------
+  handle('research:state', async () => researchStore.getState())
+  handle('research:get', async (_event, sessionId?: string) => researchStore.getSession(sessionId))
+  handle('research:create-session', async (_event, title: string, topic?: string) =>
+    researchStore.createSession(String(title || 'Untitled research'), String(topic || ''))
+  )
+  handle('research:set-active-session', async (_event, sessionId: string) =>
+    researchStore.setActiveSession(String(sessionId))
+  )
+  handle('research:delete-session', async (_event, sessionId: string) =>
+    researchStore.deleteSession(String(sessionId))
+  )
+  handle('research:update-session', async (_event, sessionId: string | undefined, patch: any) => {
+    const safePatch = patch && typeof patch === 'object' ? patch : {}
+    return researchStore.updateSession(sessionId, {
+      title: safePatch.title !== undefined ? String(safePatch.title) : undefined,
+      topic: safePatch.topic !== undefined ? String(safePatch.topic) : undefined,
+      summary: safePatch.summary !== undefined ? String(safePatch.summary) : undefined,
+      appendSummary: safePatch.appendSummary !== undefined ? String(safePatch.appendSummary) : undefined,
+    })
+  })
+  handle('research:add-finding', async (_event, sessionId: string | undefined, finding: any) =>
+    researchStore.addFinding(
+      {
+        title: String(finding?.title || 'Finding'),
+        body: String(finding?.body || ''),
+        sourceIds: Array.isArray(finding?.sourceIds) ? finding.sourceIds.map((id: unknown) => String(id)) : [],
+      },
+      sessionId
+    )
+  )
+  handle('research:update-finding', async (_event, sessionId: string | undefined, findingId: string, patch: any) =>
+    researchStore.updateFinding(String(findingId), patch || {}, sessionId)
+  )
+  handle('research:delete-finding', async (_event, sessionId: string | undefined, findingId: string) =>
+    researchStore.deleteFinding(String(findingId), sessionId)
+  )
+  handle('research:add-source', async (_event, sessionId: string | undefined, source: any) =>
+    researchStore.addOrUpdateSource(source || {}, sessionId)
+  )
+  handle('research:update-source', async (_event, sessionId: string | undefined, sourceId: string, patch: any) =>
+    researchStore.updateSource(String(sourceId), patch || {}, sessionId)
+  )
+  handle('research:delete-source', async (_event, sessionId: string | undefined, sourceId: string) =>
+    researchStore.deleteSource(String(sourceId), sessionId)
+  )
+  handle('research:create-paper', async (_event, sessionId: string | undefined, paper: any) =>
+    researchStore.createPaper(paper || {}, sessionId)
+  )
+  handle('research:update-paper', async (_event, sessionId: string | undefined, paperId: string, patch: any) =>
+    researchStore.updatePaper(String(paperId), patch || {}, sessionId)
+  )
+  handle('research:delete-paper', async (_event, sessionId: string | undefined, paperId: string) =>
+    researchStore.deletePaper(String(paperId), sessionId)
+  )
+  handle('research:set-active-paper', async (_event, sessionId: string | undefined, paperId: string | null) =>
+    researchStore.setActivePaper(paperId, sessionId)
+  )
+  handle('research:context', async (_event, sessionId?: string) => researchStore.getContext(sessionId))
+  handle('research:export:docx', async (event, payload: { sessionId?: string; target?: 'summary' | 'paper'; paperId?: string }) => {
+    const owner = ownerWindow(event)
+    const session = researchStore.getSession(payload?.sessionId)
+    const target = payload?.target === 'paper' ? 'paper' : 'summary'
+    let input: DocumentExportInput
+    let defaultName: string
+    if (target === 'paper') {
+      const paper =
+        session.papers.find((candidate) => candidate.id === payload?.paperId) ||
+        session.papers.find((candidate) => candidate.id === session.activePaperId) ||
+        session.papers[0]
+      if (!paper) throw new Error('No paper selected. Create a paper first.')
+      input = exportInputForPaper(session, paper)
+      defaultName = `${paper.title.replace(/[<>:"/\\|?*]+/g, '-').slice(0, 90) || 'Ariadne paper'}.docx`
+    } else {
+      input = exportInputForSummary(session)
+      defaultName = `${session.title.replace(/[<>:"/\\|?*]+/g, '-').slice(0, 90) || 'Ariadne findings'}.docx`
+    }
+    const result = await dialog.showSaveDialog(owner.window, {
+      title: 'Export to Word',
+      defaultPath: path.join(app.getPath('documents'), defaultName),
+      filters: [{ name: 'Word document', extensions: ['docx'] }],
+    })
+    if (result.canceled || !result.filePath) return { canceled: true }
+    const filePath = result.filePath.toLowerCase().endsWith('.docx') ? result.filePath : `${result.filePath}.docx`
+    writeDocx(filePath, input)
+    clipboard.writeText(filePath)
+    return { canceled: false, path: filePath }
+  })
+  handle('research:export:html', async (event, payload: { sessionId?: string; target?: 'summary' | 'paper'; paperId?: string }) => {
+    const owner = ownerWindow(event)
+    const session = researchStore.getSession(payload?.sessionId)
+    const target = payload?.target === 'paper' ? 'paper' : 'summary'
+    let input: DocumentExportInput
+    let defaultName: string
+    if (target === 'paper') {
+      const paper =
+        session.papers.find((candidate) => candidate.id === payload?.paperId) ||
+        session.papers.find((candidate) => candidate.id === session.activePaperId) ||
+        session.papers[0]
+      if (!paper) throw new Error('No paper selected. Create a paper first.')
+      input = exportInputForPaper(session, paper)
+      defaultName = `${paper.title.replace(/[<>:"/\\|?*]+/g, '-').slice(0, 90) || 'Ariadne paper'}.html`
+    } else {
+      input = exportInputForSummary(session)
+      defaultName = `${session.title.replace(/[<>:"/\\|?*]+/g, '-').slice(0, 90) || 'Ariadne findings'}.html`
+    }
+    const result = await dialog.showSaveDialog(owner.window, {
+      title: 'Export shareable HTML',
+      defaultPath: path.join(app.getPath('documents'), defaultName),
+      filters: [{ name: 'Web page', extensions: ['html'] }],
+    })
+    if (result.canceled || !result.filePath) return { canceled: true }
+    const filePath = result.filePath.toLowerCase().endsWith('.html') ? result.filePath : `${result.filePath}.html`
+    writeShareHtml(filePath, input, session.title)
+    clipboard.writeText(filePath)
+    return { canceled: false, path: filePath }
+  })
+  handle('research:copy-link', async (_event, sessionId?: string) => {
+    const session = researchStore.getSession(sessionId)
+    const link = `//ariadne/session/summary?session=${encodeURIComponent(session.id)}`
+    clipboard.writeText(link)
+    return { link, copied: true }
+  })
+
+  // Personality vault --------------------------------------------------------
+  handle('personality:list', async () => personalityVault.list())
+  handle('personality:read', async (_event, name: string) => personalityVault.read(String(name)))
+  handle('personality:save', async (_event, name: string, content: string) =>
+    personalityVault.save(String(name), String(content ?? ''))
+  )
+  handle('personality:create', async (_event, name: string, content?: string) =>
+    personalityVault.create(String(name), content !== undefined ? String(content) : undefined)
+  )
+  handle('personality:delete', async (_event, name: string) => personalityVault.delete(String(name)))
+  handle('personality:context', async () => personalityVault.getContext(12000))
+  handle('personality:open-folder', async () => {
+    await shell.openPath(personalityVault.getPath())
+    return { path: personalityVault.getPath() }
   })
 
   // Documents ---------------------------------------------------------------
@@ -2823,15 +3190,42 @@ function registerIpc(): void {
     if (scoped.length === 0) return { context: '', sources: [], totalChunks: 0 }
 
     const now = Date.now()
-    for (const tabId of scoped) {
-      if (now - (ragIngestedAt.get(tabId) || 0) < 2 * 60 * 1000) continue
-      try {
-        await aiSystem.ingestTab(tabId)
-        ragIngestedAt.set(tabId, Date.now())
-      } catch (error) {
-        log.warn(`[RAG] Could not ingest tab ${tabId}:`, error)
-      }
+    const refresh = (tabId: string) => {
+      if (ragIngesting.has(tabId)) return
+      if (now - (ragIngestedAt.get(tabId) || 0) < 2 * 60 * 1000) return
+      ragIngesting.add(tabId)
+      void aiSystem
+        .ingestTab(tabId)
+        .then(() => ragIngestedAt.set(tabId, Date.now()))
+        .catch((error) => log.warn(`[RAG] Could not refresh tab ${tabId}:`, error))
+        .finally(() => ragIngesting.delete(tabId))
     }
+
+    // Never block the chat on page extraction. If the store already has
+    // passages, return them immediately and refresh stale tabs in the
+    // background. On a cold cache, ingest in parallel with a hard deadline so
+    // one slow page cannot leave the UI on "Retrieving…".
+    const cached = await aiSystem.getRagContext(String(query || ''), scoped)
+    if (cached.totalChunks > 0) {
+      for (const tabId of scoped) refresh(tabId)
+      return cached
+    }
+
+    await Promise.race([
+      Promise.allSettled(
+        scoped.map(async (tabId) => {
+          if (ragIngesting.has(tabId)) return
+          ragIngesting.add(tabId)
+          try {
+            await aiSystem.ingestTab(tabId)
+            ragIngestedAt.set(tabId, Date.now())
+          } finally {
+            ragIngesting.delete(tabId)
+          }
+        })
+      ),
+      sleep(7000),
+    ])
     return aiSystem.getRagContext(String(query || ''), scoped)
   })
 
@@ -2877,6 +3271,16 @@ downloadManager.on('updated', (record: DownloadRecord) => broadcastDownload(reco
 downloadManager.on('removed', (id: string) => broadcast('download-removed', id))
 downloadManager.on('cleared', () => broadcast('downloads-cleared'))
 
+// The research workspace is live: edits from the user, the summary page or the
+// agent are pushed to every browser window immediately.
+researchStore.onChange = () => {
+  try {
+    broadcast('research:updated', researchStore.getState())
+  } catch (error) {
+    log.warn('[Research] Could not broadcast update:', error)
+  }
+}
+
 registerSecurityHandlers()
 
 const hasLock = app.requestSingleInstanceLock()
@@ -2896,6 +3300,7 @@ if (!hasLock) {
   app.whenReady().then(async () => {
     applyDnsSettings(getSettings())
     initPermissions()
+    initToolApprovals()
     await initTabs()
     await initExtensions()
     await aiSystem.getRegistry().initialize()

@@ -12,9 +12,12 @@ import { NewTabPage } from './components/NewTabPage'
 import { TranslatePanel } from './components/TranslatePanel'
 import { ExtensionsMenu } from './components/ExtensionsMenu'
 import { ContextPicker } from '../ui/sidebar/context-picker/ContextPicker'
+import { AiWorkspace } from './components/research/AiWorkspace'
 import { Icon } from './components/Icon'
 import { Logo } from './components/Logo'
 import { getSearchEngine, resolveNavigationInput, SEARCH_ENGINES } from '../shared/search-engines'
+import { parseInternalRoute, type InternalPage } from '../shared/research'
+import { DEFAULT_AGENT_PERMISSIONS } from '../shared/agent'
 import type {
   AccountsStateDTO,
   AddressSuggestion,
@@ -61,6 +64,7 @@ const DEFAULT_SETTINGS: AppSettingsDTO = {
   ragMode: 'off',
   aiSidebarOpen: false,
   tabStripPosition: 'left',
+  agentPermissions: { ...DEFAULT_AGENT_PERMISSIONS },
 }
 
 function isNewTab(url: string | undefined): boolean {
@@ -130,6 +134,8 @@ export default function App() {
   const [historyOpen, setHistoryOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general')
+  const [internalRoute, setInternalRoute] = useState<{ page: InternalPage; sessionId?: string } | null>(null)
+  const [workspaceMounted, setWorkspaceMounted] = useState(false)
 
   const [addressQuery, setAddressQuery] = useState('')
   const [remoteSuggestions, setRemoteSuggestions] = useState<string[]>([])
@@ -189,6 +195,27 @@ export default function App() {
 
   const notify = useCallback((text: string, kind: 'info' | 'error' | 'success' | 'warning' = 'info') => {
     setToast({ text, kind })
+  }, [])
+
+  const openInternal = useCallback((page: InternalPage, sessionId?: string) => {
+    setInternalRoute({ page, sessionId })
+    setWorkspaceMounted(true)
+    setSettingsOpen(false)
+    setHistoryOpen(false)
+    setDownloadsOpen(false)
+    setContextOpen(false)
+    setTranslateOpen(false)
+    setExtensionsOpen(false)
+    setFindOpen(false)
+  }, [])
+
+  const closeInternal = useCallback(() => {
+    setInternalRoute(null)
+  }, [])
+
+  const changeInternalPage = useCallback((page: InternalPage, sessionId?: string) => {
+    setInternalRoute((current) => ({ page, sessionId: sessionId ?? current?.sessionId }))
+    setWorkspaceMounted(true)
   }, [])
 
   useEffect(() => {
@@ -320,6 +347,9 @@ export default function App() {
       }),
       window.electronAPI.on('extensions-updated', (list: InstalledExtensionDTO[]) => setExtensions(list)),
       window.electronAPI.on('accounts-updated', (state: AccountsStateDTO) => setAccountsState(state)),
+      window.electronAPI.on('open-internal', (route: { page: InternalPage; sessionId?: string }) => {
+        if (route?.page) openInternal(route.page, route.sessionId)
+      }),
       window.electronAPI.on('ai:detached-closed', () => {
         if (preDetachPosition) setAiPosition(preDetachPosition)
         setPreDetachPosition(null)
@@ -338,6 +368,7 @@ export default function App() {
           'account',
           'shortcuts',
           'ai',
+          'agent',
           'about',
         ]
         setSettingsSection(known.includes(section) ? section : 'general')
@@ -427,10 +458,34 @@ export default function App() {
     loadError,
   ])
 
+  // Ariadne pages are real routes: any in-app link using //ariadne/... opens
+  // the matching workspace surface instead of navigating a native tab.
+  useEffect(() => {
+    const onClick = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null
+      const anchor = target?.closest('a[href]') as HTMLAnchorElement | null
+      if (!anchor) return
+      const route = parseInternalRoute(anchor.getAttribute('href') || '')
+      if (!route) return
+      event.preventDefault()
+      openInternal(route.page, route.sessionId)
+    }
+    document.addEventListener('click', onClick)
+    return () => document.removeEventListener('click', onClick)
+  }, [openInternal])
+
   // HTML overlays cannot paint above a WebContentsView, so hide the native
   // view while a modal, menu or suggestion dropdown needs the content area.
   const overlayOpen =
-    settingsOpen || historyOpen || downloadsOpen || contextOpen || translateOpen || extensionsOpen || suggestionsOpen || permission !== null
+    internalRoute !== null ||
+    settingsOpen ||
+    historyOpen ||
+    downloadsOpen ||
+    contextOpen ||
+    translateOpen ||
+    extensionsOpen ||
+    suggestionsOpen ||
+    permission !== null
   useEffect(() => {
     if (!ready) return
     void window.electronAPI.tab.setOverlay(overlayOpen).catch(() => undefined)
@@ -591,6 +646,11 @@ export default function App() {
   // Navigation -----------------------------------------------------------
   const navigateTab = useCallback(
     (tabId: string, raw: string) => {
+      const internal = parseInternalRoute(raw)
+      if (internal) {
+        openInternal(internal.page, internal.sessionId)
+        return
+      }
       const target = resolveNavigationInput(raw, settings.defaultSearchEngine, searchEngines)
       setAddressQuery('')
       setLoadError(null)
@@ -599,11 +659,16 @@ export default function App() {
         .navigate(tabId, target.url)
         .catch((error) => notify(errorMessage(error), 'error'))
     },
-    [settings.defaultSearchEngine, searchEngines, switchTab, notify]
+    [settings.defaultSearchEngine, searchEngines, switchTab, notify, openInternal]
   )
 
   const navigate = useCallback(
     (raw: string) => {
+      const internal = parseInternalRoute(raw)
+      if (internal) {
+        openInternal(internal.page, internal.sessionId)
+        return
+      }
       const target = resolveNavigationInput(raw, settings.defaultSearchEngine, searchEngines)
       setAddressQuery('')
       setLoadError(null)
@@ -614,7 +679,7 @@ export default function App() {
       }
       void window.electronAPI.tab.navigate(current.id, target.url).catch((error) => notify(errorMessage(error), 'error'))
     },
-    [settings.defaultSearchEngine, searchEngines, notify]
+    [settings.defaultSearchEngine, searchEngines, notify, openInternal, tabs]
   )
 
   const createTab = useCallback(
@@ -992,10 +1057,14 @@ export default function App() {
         event.preventDefault()
         setAddressFocusToken((token) => token + 1)
       }
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'e') {
+        event.preventDefault()
+        openInternal('ai')
+      }
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [permission, findOpen, closeFind, contextOpen, downloadsOpen, historyOpen, settingsOpen])
+  }, [permission, findOpen, closeFind, contextOpen, downloadsOpen, historyOpen, settingsOpen, openInternal])
 
   // AI sidebar resize ----------------------------------------------------
   const clampAiWidth = useCallback((value: number) => Math.min(620, Math.max(320, value)), [])
@@ -1410,6 +1479,22 @@ export default function App() {
               {extensionCount > 0 && <span className="icon-badge">{extensionCount}</span>}
             </button>
             <button
+              className="icon-btn"
+              onClick={() => openInternal('findings')}
+              title="Research findings"
+              aria-label="Open research findings"
+            >
+              <Icon name="book" />
+            </button>
+            <button
+              className="icon-btn"
+              onClick={() => openInternal('ai')}
+              title="Open full AI workspace (Ctrl+Shift+E)"
+              aria-label="Open full AI workspace"
+            >
+              <Icon name="expand" />
+            </button>
+            <button
               className={`icon-btn ai-toggle ${aiOpen ? 'active' : ''}`}
               onClick={toggleAi}
               title="Ask Ariadne (Ctrl+Shift+A)"
@@ -1709,6 +1794,33 @@ export default function App() {
             setSettingsOpen(false)
             setAiOpen(true)
           }}
+          onOpenWorkspace={(page) => {
+            setSettingsOpen(false)
+            openInternal(page)
+          }}
+        />
+      )}
+
+      {workspaceMounted && (
+        <AiWorkspace
+          open={internalRoute !== null}
+          page={internalRoute?.page ?? 'ai'}
+          sessionId={internalRoute?.sessionId}
+          activeTab={activeTab}
+          tabs={tabs}
+          isPrivate={isPrivate}
+          onClose={closeInternal}
+          onPageChange={changeInternalPage}
+          onOpenTab={(id) => {
+            closeInternal()
+            void switchTab(id)
+          }}
+          onOpenContext={() => setContextOpen(true)}
+          onOpenSettings={() => {
+            closeInternal()
+            openSettings('ai')
+          }}
+          notify={notify}
         />
       )}
 

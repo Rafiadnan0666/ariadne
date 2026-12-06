@@ -1,3 +1,23 @@
+export type { AgentPermissions } from '../shared/agent'
+export type {
+  CitationStyle,
+  InternalPage,
+  ReferenceType,
+  ResearchFinding,
+  ResearchPaper,
+  ResearchPaperSection,
+  ResearchSession,
+  ResearchSource,
+  ResearchState,
+} from '../shared/research'
+
+export interface PersonalityNoteDTO {
+  name: string
+  content: string
+  updatedAt: number
+  size: number
+}
+
 export interface TabDTO {
   id: string
   url: string
@@ -62,7 +82,17 @@ export interface AppSettingsDTO {
   doNotTrack: boolean
   clearOnExit: boolean
   dnsOverHttps: boolean
-  dnsProvider: 'google' | 'cloudflare' | 'quad9' | 'system'
+  dnsProvider:
+    | 'google'
+    | 'cloudflare'
+    | 'quad9'
+    | 'nextdns'
+    | 'mullvad'
+    | 'control-d'
+    | 'adguard'
+    | 'adguard-family'
+    | 'quad9-unfiltered'
+    | 'system'
   // Security
   safeBrowsing: 'enhanced' | 'standard' | 'none'
   httpsOnly: boolean
@@ -78,6 +108,7 @@ export interface AppSettingsDTO {
   ragMode: 'off' | 'active' | 'all'
   aiSidebarOpen: boolean
   tabStripPosition: TabStripPosition
+  agentPermissions: import('../shared/agent').AgentPermissions
 }
 
 export type TabStripPosition = 'left' | 'right' | 'top' | 'bottom'

@@ -35,6 +35,7 @@ export type IconName =
   | 'check'
   | 'alert'
   | 'bot'
+  | 'book'
   | 'alert-triangle'
   | 'logo'
   | 'help'
@@ -249,6 +250,12 @@ const PATHS: Record<IconName, React.ReactNode> = {
       <path d="M5 15h14" />
       <path d="M8 15v-2" />
       <path d="M16 15v-2" />
+    </>
+  ),
+  book: (
+    <>
+      <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+      <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
     </>
   ),
   'alert-triangle': (

@@ -28,6 +28,15 @@ import {
   executeAgentTool,
   AgentToolContext,
 } from './agent-tools';
+import {
+  DEFAULT_AGENT_PERMISSIONS,
+  FORM_APPROVAL_TOOLS,
+  RESEARCH_APPROVAL_TOOLS,
+  TOOL_PERMISSION,
+  permissionDeniedMessage,
+} from '../../shared/agent';
+import { researchStore } from '../research/store';
+import { personalityVault } from '../personality/vault';
 import { log } from '../safe-logger';
 
 const REGISTRY_FILE = 'ai-providers.json';
@@ -597,11 +606,26 @@ export class ProviderRegistry {
       return { success: false, error: `Invalid tool arguments JSON: ${String(error)}` };
     }
 
+    const permissions = context.permissions ?? DEFAULT_AGENT_PERMISSIONS;
+    if (!permissions.enabled && name !== 'request_user_action') {
+      return { success: false, denied: true, error: 'The agent is disabled in Settings → Agent.' };
+    }
+
+    const requiredFlag = TOOL_PERMISSION[name];
+    if (requiredFlag && permissions[requiredFlag] !== true) {
+      return { success: false, denied: true, error: permissionDeniedMessage(requiredFlag) };
+    }
+
     if (AGENT_APPROVAL_TOOLS.has(name) && context.requestApproval) {
-      const preview = buildToolPreview(name, args);
-      const approved = await context.requestApproval(toolCall, preview);
-      if (!approved) {
-        return { success: false, denied: true, error: 'User denied this action. Do not retry it without asking.' };
+      const autoApproved =
+        (RESEARCH_APPROVAL_TOOLS.has(name) && permissions.autoApproveResearch) ||
+        (FORM_APPROVAL_TOOLS.has(name) && permissions.autoApproveForms);
+      if (!autoApproved) {
+        const preview = buildToolPreview(name, args);
+        const approved = await context.requestApproval(toolCall, preview);
+        if (!approved) {
+          return { success: false, denied: true, error: 'User denied this action. Do not retry it without asking.' };
+        }
       }
     }
 
@@ -630,27 +654,88 @@ export class ProviderRegistry {
     let accumulatedUsage: TokenUsage | undefined;
     let messages = [...request.messages];
     let steps = 0;
+    const stepBudget = Math.max(1, Math.min(60, context.permissions?.maxSteps || maxSteps));
 
-    // Add system prompt for agent
+    // Add the agent policy plus live workspace/personality context. The user
+    // controls capabilities and approvals in Settings; the prompt explains the
+    // same boundaries so the model plans within them instead of retrying.
+    let personalityContext = '';
+    let researchContext = '';
+    try {
+      personalityContext = personalityVault.getContext(5000);
+    } catch (error) {
+      log.warn('[Agent] Could not read personality vault:', error);
+    }
+    try {
+      researchContext = researchStore.getContext(context.sessionId, 7000);
+    } catch (error) {
+      log.warn('[Agent] Could not read research session:', error);
+    }
+
+    const permissionSummary = context.permissions
+      ? [
+          `navigate=${context.permissions.allowNavigate}`,
+          `open_tabs=${context.permissions.allowOpenTabs}`,
+          `search=${context.permissions.allowSearch}`,
+          `click=${context.permissions.allowClick}`,
+          `type=${context.permissions.allowType}`,
+          `select=${context.permissions.allowSelect}`,
+          `check=${context.permissions.allowCheck}`,
+          `submit=${context.permissions.allowSubmit}`,
+          `upload=${context.permissions.allowUpload}`,
+          `workspace=${context.permissions.allowWorkspace}`,
+          `autoResearch=${context.permissions.autoApproveResearch}`,
+          `autoForms=${context.permissions.autoApproveForms}`,
+          `maxTabs=${context.permissions.maxTabs}`,
+          `maxSteps=${context.permissions.maxSteps}`,
+        ].join(', ')
+      : 'default policy'
+
     const agentSystemPrompt: ChatMessage = {
       role: 'system',
-      content: `You are an AI browser agent with VISION capability. You can use tools to interact with web pages.
-Available tools: ${AGENT_TOOLS.map(t => t.function.name).join(', ')}
-Tool usage guide:
-- navigate / search: Go to a URL or search the web. REQUIRES APPROVAL.
-- click / type: Interact with page elements. REQUIRES APPROVAL.
-- extract: READ the current page content. Use this AFTER navigate to get page text, headings, links. SAFE (no approval).
-- scroll: Scroll the page. SAFE.
-- find: Find text on page. SAFE.
-- highlight: Highlight elements. SAFE.
-- screenshot: Capture page image. Returns a BASE64 DATA URL that YOU CAN SEE (vision). Use to visually understand pages. SAFE.
-- wait: Wait for element/navigation. SAFE.
+      content: `You are Ariadne, an autonomous research and browsing agent with vision. Today is ${new Date().toDateString()}.
+You drive real Chromium tabs, read pages, fill forms on the user's behalf, and produce citation-rich research in a local workspace.
 
-WORKFLOW: After navigate/search, ALWAYS call extract to read the page. Do not guess content.
-When task asks for specific text on a page: navigate → extract → answer.
-When task asks to interact: navigate → extract (to find selectors) → click/type → extract → answer.
-When visual understanding needed: screenshot → the model SEES the image directly.
-Be concise. If a tool requires approval, wait for user confirmation before proceeding.`
+Available tools: ${AGENT_TOOLS.map(t => t.function.name).join(', ')}
+User policy: ${permissionSummary}
+
+MULTI-TAB RESEARCH (preferred workflow)
+- For a research question, use search first, then open_tabs with 3–6 promising result URLs. Each tab is a real page in the browser.
+- Read across tabs with extract({ tabId }). You can extract several tabs one after another without switching the visible tab.
+- Use switch_tab before click/type/select when the action belongs to another tab.
+- use list_tabs to recover tab ids. Do not re-open a URL that is already open.
+- Synthesize only after reading enough sources. Prefer primary sources, official docs and peer-reviewed work. When a page is blocked by a bot/human check, record that limitation and move to another source instead of looping.
+
+WORKSPACE (editable by user and by you)
+- read_session first if you will modify the workspace.
+- add_source creates a Mendeley-ready reference and returns [[cite:source-id]].
+- add_finding records evidence on //ariadne/session/findings.
+- update_summary edits //ariadne/session/summary. Append unless the user explicitly asks for a rewrite; never silently erase their prose.
+- write_paper creates or updates an editable paper with sections, abstract and citation style. Cite with [[cite:id]] tokens; Ariadne renders them and builds the bibliography.
+- If the user asks for a paper, report, essay or literature review, you must call write_paper and populate real sections before you finish. Do not paste the whole paper into chat only.
+- A paper should read like a real academic manuscript: focused thesis, evidence, counterarguments, precise citations, and a conclusion. Do not invent sources or DOIs.
+
+LOGINS AND HUMAN CHECKS
+- You must NEVER type a password, one-time code, or account credential, and never submit a login/sign-up/authentication form. This is enforced at runtime.
+- If a login, CAPTCHA, payment confirmation, or identity check blocks progress, call request_user_action with clear instructions and stop. Do not attempt to bypass it.
+
+FILLING FORMS FROM PERSONALITY
+- Use the personality vault below for name, contact details, work history, preferences and reusable answers.
+- Match the question to the closest stored answer and adapt it honestly. Use type/select/check for fields. Do not fabricate experience, education, authorization, or dates.
+- Submit only when the user has enabled form submission. If submission is disabled, fill the form and tell the user it is ready for review.
+
+RULES
+1. NEVER call the same tool with identical arguments twice. Duplicates are rejected automatically.
+2. Before each call ask: "Do I already have enough to answer?" If yes, write the final answer.
+3. search returns result links and snippets directly. Do not extract the search page again.
+4. If an action fails, change approach once (different query, engine, selector)
+5. Do not repeat a plan announcement. Either call a tool or finish.
+6. Finish with a direct written answer, not with another plan. Mention blocked sources and what the user can do next.
+7. You may open several background tabs; this is expected for research, not a reason to stop.
+8. Keep final answers concise but complete, with source titles/URLs or citation tokens when the workspace is involved.
+
+${researchContext ? `LIVE RESEARCH WORKSPACE\n${researchContext}\n` : ''}
+${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or credentials)\n${personalityContext}\n` : ''}`
     };
     
     if (!messages.some(m => m.role === 'system')) {
@@ -659,16 +744,49 @@ Be concise. If a tool requires approval, wait for user confirmation before proce
       messages[0] = { ...messages[0], content: messages[0].content + '\n\n' + agentSystemPrompt.content };
     }
 
-    while (steps < maxSteps) {
+    // Loop guard state. Models can get stuck announcing a plan and re-calling
+    // the same tool forever; we detect identical calls and cut them off.
+    const callSignatures = new Map<string, number>();
+    let lastAssistantText = '';
+    let consecutiveBlockedSteps = 0;
+
+    const signatureOf = (toolCall: ToolCall): string => {
+      const raw = toolCall.function.arguments || '{}';
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        const stable = JSON.stringify(parsed, Object.keys(parsed).sort());
+        return `${toolCall.function.name}:${stable}`;
+      } catch {
+        return `${toolCall.function.name}:${raw}`;
+      }
+    };
+
+    const finalize = (content: string, finishReason = 'stop'): ChatCompletionResponse => {
+      if (accumulatedUsage) {
+        this.recordUsage(provider.config.id, modelId, accumulatedUsage, model, Date.now() - startTime);
+      }
+      return {
+        id: `agent-${Date.now()}`,
+        model: modelId,
+        choices: [{ index: 0, message: { role: 'assistant', content }, finishReason }],
+        usage: accumulatedUsage,
+      };
+    };
+
+    while (steps < stepBudget) {
       steps++;
-      
+
+      // On the final two steps, force a text answer so the loop always ends
+      // with a usable response instead of a stream of tool calls.
+      const nearStepLimit = steps >= stepBudget - 1;
+
       // Get model response with tools
       const agentRequest: ChatCompletionRequest = {
         ...request,
         model: modelId,
         messages,
         tools: AGENT_TOOLS,
-        toolChoice: 'auto',
+        toolChoice: nearStepLimit ? 'none' : 'auto',
       };
 
       onStep({ type: 'plan', content: `Step ${steps}: Thinking...` });
@@ -682,16 +800,38 @@ Be concise. If a tool requires approval, wait for user confirmation before proce
 
       const choice = response.choices[0];
       const message = choice.message;
+      if (typeof message.content === 'string' && message.content.trim()) {
+        lastAssistantText = message.content.trim();
+      }
       messages.push(message);
 
       if (message.toolCalls && message.toolCalls.length > 0) {
+        let blockedThisStep = 0;
         // Execute tool calls
         for (const toolCall of message.toolCalls) {
+          const signature = signatureOf(toolCall);
+          const timesCalled = callSignatures.get(signature) ?? 0;
+
+          if (timesCalled >= 1) {
+            blockedThisStep++;
+            const duplicateMessage =
+              `Error: blocked duplicate call. You already called ${toolCall.function.name} with these exact arguments. ` +
+              'Do not repeat it. Use the result already in the conversation or finish with your best answer now.';
+            onStep({ type: 'observe', content: duplicateMessage });
+            messages.push({
+              role: 'tool',
+              toolCallId: toolCall.id,
+              content: duplicateMessage,
+            });
+            continue;
+          }
+
+          callSignatures.set(signature, timesCalled + 1);
           onStep({ type: 'execute', content: `Executing: ${toolCall.function.name}(${toolCall.function.arguments})` });
-          
+
           const toolResult = await this.executeToolCall(toolCall, context);
           onToolCall(toolCall, toolResult);
-          
+
           // Add tool result to conversation
           const hasImage = toolResult.success && toolResult.result && (toolResult.result as any).dataUrl;
           const toolContent = toolResult.success
@@ -707,11 +847,33 @@ Be concise. If a tool requires approval, wait for user confirmation before proce
             toolCallId: toolCall.id,
             content: toolContent as any,
           });
-          
-          onStep({ type: 'observe', content: toolResult.success 
-            ? `Result: ${JSON.stringify(toolResult.result).slice(0, 200)}` 
+
+          onStep({ type: 'observe', content: toolResult.success
+            ? `Result: ${JSON.stringify(toolResult.result).slice(0, 200)}`
             : `Error: ${toolResult.error}` });
+
+          // Hand control back to the user for logins/CAPTCHAs instead of
+          // letting the model keep probing an authentication form.
+          const handoff = toolResult.success && toolResult.result && (toolResult.result as Record<string, unknown>).handoff === true
+            ? toolResult.result as Record<string, unknown>
+            : null;
+          if (handoff) {
+            const reason = String(handoff.reason || 'The user needs to complete this step.');
+            const url = handoff.url ? `\n\nOpen: ${String(handoff.url)}` : '';
+            return finalize(`I've paused here because this step needs you.\n\n${reason}${url}\n\nWhen you're done, tell me to continue and I'll pick up from the current page.`);
+          }
         }
+
+        // Two full steps of nothing but duplicate calls means the model is
+        // looping. Stop and return the last thing it actually said.
+        consecutiveBlockedSteps = blockedThisStep === message.toolCalls.length ? consecutiveBlockedSteps + 1 : 0;
+        if (consecutiveBlockedSteps >= 2) {
+          return finalize(
+            lastAssistantText ||
+              'I stopped because the agent kept repeating the same actions without making progress. Please rephrase the request or try again.'
+          );
+        }
+
         // Continue loop for next action
         continue;
       }
@@ -740,16 +902,10 @@ Be concise. If a tool requires approval, wait for user confirmation before proce
     }
 
     // Max steps reached
-    return {
-      id: `agent-${Date.now()}`,
-      model: modelId,
-      choices: [{
-        index: 0,
-        message: { role: 'assistant', content: 'Max steps reached. Agent stopped.' },
-        finishReason: 'stop',
-      }],
-      usage: accumulatedUsage,
-    };
+    return finalize(
+      lastAssistantText ||
+        'I reached the step limit without a final answer. Please narrow the request or try again.'
+    );
   }
 
   getAgentTools(): ToolDefinition[] {

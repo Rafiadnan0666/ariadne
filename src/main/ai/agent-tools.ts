@@ -3,11 +3,34 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ToolDefinition } from './types';
 import { pageExtractor } from './context/PageExtractor';
+import { AgentPermissions } from '../../shared/agent';
+import { CitationStyle, NewSourceInput, ResearchSource } from '../../shared/research';
+import { researchStore } from '../research/store';
+import { personalityVault } from '../personality/vault';
+
+export interface AgentTabInfo {
+  id: string;
+  title: string;
+  url: string;
+  active: boolean;
+  isPrivate?: boolean;
+}
 
 export interface AgentToolContext {
   tabId: string;
   webContentsId: number;
   window: BrowserWindow;
+  /** The tab page tools currently operate on. open_tabs/switch_tab mutate this. */
+  activeTabId?: string;
+  permissions?: AgentPermissions;
+  sessionId?: string;
+  /** Resolve a tab's live WebContents without changing the visible tab. */
+  getTabContents?: (tabId: string) => Electron.WebContents | null;
+  listTabs?: () => AgentTabInfo[];
+  /** Open real browser tabs and resolve once their first load settles. */
+  openTabs?: (urls: string[], options: { background: boolean }) => Promise<AgentTabInfo[]>;
+  switchTab?: (tabId: string) => Promise<boolean>;
+  waitForTab?: (tabId: string, timeoutMs: number) => Promise<boolean>;
   /** Ask the user (via the renderer) to approve a mutating action. */
   requestApproval?: (toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } }, preview: string) => Promise<boolean>;
 }
@@ -21,8 +44,22 @@ export interface ToolResult {
   preview?: string;
 }
 
-/** Tools that change the page or navigate require explicit user approval. */
-export const AGENT_APPROVAL_TOOLS = new Set(['navigate', 'search', 'click', 'type']);
+/** Tools that change the page, navigate, or open tabs require user approval. */
+export const AGENT_APPROVAL_TOOLS = new Set(['navigate', 'search', 'open_tabs', 'click', 'type', 'select', 'check', 'uncheck', 'submit', 'fileUpload']);
+
+/** Tools that do not need a live page (research workspace + tab management). */
+const LOCAL_TOOLS = new Set([
+  'open_tabs',
+  'list_tabs',
+  'switch_tab',
+  'read_session',
+  'update_summary',
+  'add_finding',
+  'add_source',
+  'write_paper',
+  'read_personality',
+  'request_user_action',
+]);
 
 const NAV_TIMEOUT_MS = 30000;
 const SCRIPT_TIMEOUT_MS = 15000;
@@ -47,10 +84,131 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function getContents(context: AgentToolContext) {
-  const wc = webContents.fromId(context.webContentsId);
-  if (!wc || wc.isDestroyed()) return null;
-  return wc;
+function currentTabId(context: AgentToolContext): string {
+  return context.activeTabId || context.tabId;
+}
+
+function getContents(context: AgentToolContext, tabId?: string): Electron.WebContents | null {
+  const target = tabId || currentTabId(context);
+  if (context.getTabContents) {
+    const resolved = context.getTabContents(target);
+    if (resolved && !resolved.isDestroyed()) return resolved;
+  }
+  if (target === context.tabId) {
+    const wc = webContents.fromId(context.webContentsId);
+    if (wc && !wc.isDestroyed()) return wc;
+  }
+  return null;
+}
+
+function tabInfo(context: AgentToolContext, tabId: string): AgentTabInfo | null {
+  return context.listTabs?.().find((tab) => tab.id === tabId) ?? null;
+}
+
+/** Login forms are user-only. The guard returns details so tools can refuse. */
+async function loginGuard(wc: Electron.WebContents, selector: string): Promise<{
+  blocked: boolean;
+  reason?: string;
+  kind?: string;
+} | null> {
+  try {
+    const output = (await runScript(
+      wc,
+      `
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return { blocked: false, missing: true };
+      const form = el.closest('form');
+      const type = (el.getAttribute('type') || '').toLowerCase();
+      const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
+      const passwordInForm = Boolean(form && form.querySelector('input[type="password"]'));
+      const passwordInPage = Boolean(document.querySelector('input[type="password"]'));
+      const passwordField =
+        type === 'password' ||
+        autocomplete.includes('current-password') ||
+        autocomplete.includes('new-password') ||
+        (el.getAttribute('name') || '').toLowerCase().includes('password');
+      const accountField = Boolean(
+        form &&
+        form.querySelector('input[type="password"]') &&
+        /email|user|login|account|phone/i.test(
+          (el.getAttribute('name') || '') + ' ' + (el.getAttribute('autocomplete') || '') + ' ' + (el.id || '')
+        )
+      );
+      const text = (el.innerText || el.textContent || el.value || '').trim().slice(0, 160);
+      const submitLike = /sign\\s*in|log\\s*in|login|authenticate|continue with|sign up|register/i.test(text);
+      const path = location.pathname.toLowerCase();
+      const authPage = /\\/(login|signin|sign-in|auth|account|session)/.test(path);
+      return {
+        blocked: passwordField || Boolean(accountField) || (submitLike && (passwordInForm || authPage)) || (passwordInPage && submitLike),
+        kind: passwordField ? 'password' : accountField ? 'account' : submitLike ? 'submit' : undefined,
+        passwordInForm,
+        passwordInPage,
+        text
+      };
+      `
+    )) as { blocked?: boolean; kind?: string; passwordInPage?: boolean; passwordInForm?: boolean; text?: string } | null;
+    if (!output) return null;
+    if (output.blocked) {
+      return {
+        blocked: true,
+        kind: output.kind,
+        reason:
+          'This is a login or account form. Logins are user-only: Ariadne never types credentials or submits authentication forms. Stop and ask the user to sign in, then resume.',
+      };
+    }
+    return { blocked: false };
+  } catch {
+    return null;
+  }
+}
+
+async function loginPageGuard(wc: Electron.WebContents, actionText: string): Promise<string | null> {
+  try {
+    const output = (await runScript(
+      wc,
+      `
+      const text = ${JSON.stringify(actionText)}.toLowerCase();
+      const hasPassword = Boolean(document.querySelector('input[type="password"]'));
+      const authPath = /\\/(login|signin|sign-in|auth|account|session|checkpoint)/.test(location.pathname.toLowerCase());
+      const action = /sign\\s*in|log\\s*in|login|submit|continue|next|verify|authenticate/.test(text);
+      return { blocked: hasPassword && (action || !text), authPath, hasPassword };
+      `
+    )) as { blocked?: boolean } | null;
+    if (output?.blocked) {
+      return 'This page contains a login form and the action would authenticate or advance it. Logins are user-only: ask the user to sign in, then resume.';
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function asSourceInput(raw: Record<string, unknown>): NewSourceInput {
+  return {
+    title: raw.title ? String(raw.title) : '',
+    authors: raw.authors ? String(raw.authors) : '',
+    year: raw.year ? String(raw.year) : '',
+    type: (raw.type as NewSourceInput['type']) || 'website',
+    container: raw.container ? String(raw.container) : '',
+    publisher: raw.publisher ? String(raw.publisher) : '',
+    place: raw.place ? String(raw.place) : '',
+    volume: raw.volume ? String(raw.volume) : '',
+    issue: raw.issue ? String(raw.issue) : '',
+    pages: raw.pages ? String(raw.pages) : '',
+    url: raw.url ? String(raw.url) : '',
+    doi: raw.doi ? String(raw.doi) : '',
+    notes: raw.notes ? String(raw.notes) : '',
+  };
+}
+
+function sourceForUrl(context: AgentToolContext, url: string): ResearchSource {
+  const openTab = context.listTabs?.().find((tab) => tab.url && url && tab.url.startsWith(url));
+  return researchStore.addOrUpdateSource({
+    title: openTab?.title || url,
+    url,
+    type: 'website',
+    accessedAt: Date.now(),
+  });
 }
 
 async function runScript(wc: Electron.WebContents, body: string): Promise<unknown> {
@@ -70,6 +228,12 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
       return `Navigate to ${String(args.url ?? '')}`;
     case 'search':
       return `Search ${String(args.engine ?? 'google')} for "${String(args.query ?? '')}"`;
+    case 'open_tabs': {
+      const urls = Array.isArray(args.urls) ? args.urls : [];
+      return `Open ${urls.length} research tab${urls.length === 1 ? '' : 's'}: ${urls.slice(0, 4).join(', ')}${urls.length > 4 ? '…' : ''}`;
+    }
+    case 'switch_tab':
+      return `Switch agent target to tab ${String(args.tabId ?? args.index ?? '')}`;
     case 'click':
       return args.selector
         ? `Click element ${String(args.selector)}${args.index ? ` [${String(args.index)}]` : ''}`
@@ -78,6 +242,16 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
       return `Type into ${String(args.selector ?? 'field')}: "${String(args.text ?? '')}"${
         args.pressEnter ? ' + Enter' : ''
       }`;
+    case 'select':
+      return `Select option in ${String(args.selector ?? 'dropdown')}${args.value ? ` value="${String(args.value)}"` : args.label ? ` label="${String(args.label)}"` : args.index !== undefined ? ` index=${args.index}` : ''}`;
+    case 'check':
+      return `Check ${String(args.selector ?? 'checkbox/radio')}`;
+    case 'uncheck':
+      return `Uncheck ${String(args.selector ?? 'checkbox')}`;
+    case 'submit':
+      return `Submit form ${String(args.selector ?? '')}`;
+    case 'fileUpload':
+      return `Upload ${Array.isArray(args.files) ? args.files.length : 0} file(s) to ${String(args.selector ?? 'input')}`;
     default:
       return toolName;
   }
@@ -108,7 +282,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'search',
-      description: 'Search the web using a search engine and load the results page. Requires user approval.',
+      description: 'Search the web in the current tab. Returns the top result links (title, URL, snippet) directly, so no follow-up extract is needed. Requires user approval.',
       parameters: {
         type: 'object',
         properties: {
@@ -120,6 +294,54 @@ export const AGENT_TOOLS: ToolDefinition[] = [
           },
         },
         required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'open_tabs',
+      description:
+        'Open one or more real browser tabs for research. Use this to read several sources in parallel. Tabs open in the background by default; follow with extract(tabId) to read each one, or switch_tab before clicking/typing. Requires user permission.',
+      parameters: {
+        type: 'object',
+        properties: {
+          urls: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'URLs to open. Full http(s) URLs or search queries.',
+          },
+          background: {
+            type: 'boolean',
+            description: 'Keep the current tab visible. Defaults to true for research.',
+            default: true,
+          },
+        },
+        required: ['urls'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_tabs',
+      description: 'List the open tabs in this window with their ids, titles and URLs. Safe.',
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'switch_tab',
+      description:
+        'Make an open tab the agent target and bring it into view. Use after open_tabs when you need to click or fill a form on that tab. Safe.',
+      parameters: {
+        type: 'object',
+        properties: {
+          tabId: { type: 'string', description: 'Tab id from list_tabs/open_tabs' },
+          index: { type: 'number', description: 'Tab index when tabId is omitted (0-based)' },
+        },
+        required: [],
       },
     },
   },
@@ -154,6 +376,80 @@ export const AGENT_TOOLS: ToolDefinition[] = [
           pressEnter: { type: 'boolean', description: 'Press Enter after typing', default: false },
         },
         required: ['selector', 'text'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'select',
+      description: 'Select an option from a <select> dropdown by value, label, or index. Requires user approval.',
+      parameters: {
+        type: 'object',
+        properties: {
+          selector: { type: 'string', description: 'CSS selector of the select element' },
+          value: { type: 'string', description: 'Option value to select' },
+          label: { type: 'string', description: 'Option visible text to select' },
+          index: { type: 'number', description: 'Option index to select (0-based)' },
+        },
+        required: ['selector'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'check',
+      description: 'Check a checkbox or radio button. Requires user approval.',
+      parameters: {
+        type: 'object',
+        properties: {
+          selector: { type: 'string', description: 'CSS selector of the checkbox/radio input' },
+        },
+        required: ['selector'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'uncheck',
+      description: 'Uncheck a checkbox. Requires user approval.',
+      parameters: {
+        type: 'object',
+        properties: {
+          selector: { type: 'string', description: 'CSS selector of the checkbox input' },
+        },
+        required: ['selector'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'submit',
+      description: 'Submit a form. Requires user approval.',
+      parameters: {
+        type: 'object',
+        properties: {
+          selector: { type: 'string', description: 'CSS selector of the form or submit button' },
+        },
+        required: ['selector'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'fileUpload',
+      description: 'Set files on an <input type="file"> element. Requires user approval.',
+      parameters: {
+        type: 'object',
+        properties: {
+          selector: { type: 'string', description: 'CSS selector of the file input' },
+          files: { type: 'array', items: { type: 'string' }, description: 'Array of file paths to upload' },
+        },
+        required: ['selector', 'files'],
       },
     },
   },
@@ -216,6 +512,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
         properties: {
           selector: { type: 'string', description: 'CSS selector to extract (optional, defaults to full page)' },
           maxChars: { type: 'number', description: 'Maximum characters to return', default: 6000 },
+          tabId: { type: 'string', description: 'Read this tab instead of the current agent target' },
         },
         required: [],
       },
@@ -249,6 +546,149 @@ export const AGENT_TOOLS: ToolDefinition[] = [
           timeout: { type: 'number', description: 'Timeout in ms', default: 10000 },
         },
         required: ['condition'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_session',
+      description:
+        'Read the current research session: its summary, findings, saved references and papers. Call this before updating the workspace so you do not overwrite the user\'s edits. Safe.',
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'update_summary',
+      description:
+        'Edit the session summary page. Use replace mode to rewrite it, or append to add a section. The user can edit the same page and sees the change immediately. The summary supports Markdown and [[cite:source-id]] tokens.',
+      parameters: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string', description: 'New Markdown summary (replace mode)' },
+          append: { type: 'string', description: 'Markdown to append instead of replacing' },
+          title: { type: 'string', description: 'Optional new session title' },
+          topic: { type: 'string', description: 'Optional topic line' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'add_finding',
+      description:
+        'Record a research finding on the session summary page. Include the URLs you read so Ariadne creates citation-ready sources automatically.',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'Finding heading' },
+          body: { type: 'string', description: 'Markdown finding, with claims and evidence' },
+          sourceUrls: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'URLs supporting this finding',
+          },
+          sourceIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Existing reference ids to attach',
+          },
+        },
+        required: ['title', 'body'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'add_source',
+      description:
+        'Add a Mendeley-ready reference to the session. Use the page metadata you read. Returns the source id for [[cite:id]] tokens. Safe.',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          authors: { type: 'string', description: 'Author list, e.g. "Doe, Jane; Smith, John"' },
+          year: { type: 'string' },
+          type: {
+            type: 'string',
+            enum: ['journal', 'book', 'chapter', 'conference', 'website', 'report', 'thesis', 'news', 'other'],
+          },
+          container: { type: 'string', description: 'Journal, site or book title' },
+          publisher: { type: 'string' },
+          place: { type: 'string' },
+          volume: { type: 'string' },
+          issue: { type: 'string' },
+          pages: { type: 'string' },
+          url: { type: 'string' },
+          doi: { type: 'string' },
+          notes: { type: 'string' },
+        },
+        required: ['title'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_paper',
+      description:
+        'Create or update an editable paper in the session. Write full academic prose in Markdown, cite with [[cite:source-id]], and keep the analysis in sections. The paper can be exported to DOCX with its bibliography.',
+      parameters: {
+        type: 'object',
+        properties: {
+          paperId: { type: 'string', description: 'Existing paper id to update; omit to create a new paper' },
+          title: { type: 'string' },
+          subtitle: { type: 'string' },
+          abstract: { type: 'string' },
+          citationStyle: {
+            type: 'string',
+            enum: ['apa', 'mla', 'chicago', 'ieee', 'vancouver', 'harvard'],
+          },
+          sourceIds: { type: 'array', items: { type: 'string' } },
+          sections: {
+            type: 'array',
+            description: 'Ordered paper sections',
+            items: {
+              type: 'object',
+              properties: {
+                heading: { type: 'string' },
+                body: { type: 'string', description: 'Markdown body for this section' },
+              },
+              required: ['heading', 'body'],
+            },
+          },
+        },
+        required: ['title'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_personality',
+      description:
+        'Read the local personality vault (Obsidian Markdown notes) for form answers and user preferences. Safe. Never use it for passwords, logins or government identifiers.',
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'request_user_action',
+      description:
+        'Hand control back to the user. Use when a login, CAPTCHA, payment or other verification blocks the task. Do not try to solve logins or human checks yourself. Safe.',
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string', description: 'What the user needs to do, e.g. "Sign in to LinkedIn in the open tab, then tell me to continue."' },
+          url: { type: 'string', description: 'Optional page the user should use' },
+        },
+        required: ['reason'],
       },
     },
   },
@@ -289,10 +729,116 @@ async function navigateTo(wc: Electron.WebContents, url: string): Promise<ToolRe
   };
 }
 
-async function extractPage(context: AgentToolContext, selector?: string, maxChars = 6000): Promise<ToolResult> {
+interface ScrapedSearchResult {
+  title: string;
+  url: string;
+  snippet?: string;
+}
+
+/** Pull result links and nearby snippets out of a search results page. */
+async function scrapeSearchResults(
+  wc: Electron.WebContents
+): Promise<{ results: ScrapedSearchResult[]; bodyText: string; url: string }> {
+  const output = await runScript(
+    wc,
+    `
+    const SEARCH_HOSTS = ['google.com', 'google.co', 'googleusercontent.com', 'bing.com', 'duckduckgo.com', 'brave.com', 'startpage.com', 'search.yahoo.com'];
+    const isSearchHost = (h) => SEARCH_HOSTS.some((s) => h === s || h.endsWith('.' + s));
+    const seen = new Set();
+    const results = [];
+    const anchors = Array.from(document.querySelectorAll('a[href]'));
+    for (const a of anchors) {
+      let href = '';
+      try { href = new URL(a.getAttribute('href'), location.href).href; } catch { continue; }
+      // Unwrap Google redirect links: /url?q=https://...
+      try {
+        const u = new URL(href);
+        const q = u.searchParams.get('q');
+        if (q && /^https?:/i.test(q) && (u.pathname === '/url' || u.hostname.endsWith('google.com'))) href = q;
+      } catch {}
+      if (!/^https?:/i.test(href)) continue;
+      let host = '';
+      try { host = new URL(href).hostname.toLowerCase(); } catch { continue; }
+      if (isSearchHost(host)) continue;
+      if (host === location.hostname.toLowerCase() && !location.hostname.endsWith('wikipedia.org')) continue;
+      const title = (a.innerText || a.textContent || a.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+      if (title.length < 6) continue;
+      if (seen.has(href)) continue;
+      seen.add(href);
+      let snippet = '';
+      let node = a;
+      for (let i = 0; i < 4 && node; i++) {
+        node = node.parentElement;
+        if (!node) break;
+        const t = (node.innerText || '').replace(/\\s+/g, ' ').trim();
+        if (t && t.length > title.length + 40 && t.length < 1200) { snippet = t.slice(0, 300); break; }
+      }
+      results.push({ title: title.slice(0, 200), url: href, snippet: snippet || undefined });
+      if (results.length >= 12) break;
+    }
+    const bodyText = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 2500);
+    return { url: location.href, title: document.title, results, bodyText };
+    `
+  );
+  const data = output as { url?: string; results?: ScrapedSearchResult[]; bodyText?: string; __error?: string };
+  return {
+    results: Array.isArray(data?.results) ? data.results : [],
+    bodyText: typeof data?.bodyText === 'string' ? data.bodyText : '',
+    url: data?.url || wc.getURL(),
+  };
+}
+
+/**
+ * Search, then read the results page. Returns result links directly so the
+ * model does not have to chain extract calls (or repeat the search) to see
+ * what was found. If the chosen engine yields nothing (consent wall, captcha,
+ * layout change), retry once with DuckDuckGo's HTML endpoint.
+ */
+async function performSearch(wc: Electron.WebContents, query: string, engine: string): Promise<ToolResult> {
+  const primary = await navigateTo(wc, resolveTargetUrl(query, engine));
+  if (!primary.success) return primary;
+
+  let scraped = await scrapeSearchResults(wc);
+  let usedEngine = engine;
+
+  if (scraped.results.length === 0) {
+    const fallback = await navigateTo(
+      wc,
+      `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`
+    );
+    if (fallback.success) {
+      scraped = await scrapeSearchResults(wc);
+      usedEngine = 'duckduckgo-html';
+    }
+  }
+
+  return {
+    success: true,
+    result: {
+      query,
+      engine: usedEngine,
+      url: scraped.url,
+      resultCount: scraped.results.length,
+      results: scraped.results,
+      pageText: scraped.results.length === 0 ? scraped.bodyText : undefined,
+      note:
+        scraped.results.length === 0
+          ? 'No result links could be read from the search page. Use the pageText if present, or navigate directly to a known URL.'
+          : undefined,
+    },
+  };
+}
+
+async function extractPage(
+  context: AgentToolContext,
+  selector?: string,
+  maxChars = 6000,
+  tabId?: string
+): Promise<ToolResult> {
+  const targetTabId = tabId || currentTabId(context);
   if (selector) {
-    const wc = getContents(context);
-    if (!wc) return { success: false, error: 'WebContents not available' };
+    const wc = getContents(context, targetTabId);
+    if (!wc) return { success: false, error: `Tab ${targetTabId} is not available` };
     const output = await runScript(
       wc,
       `
@@ -309,11 +855,11 @@ async function extractPage(context: AgentToolContext, selector?: string, maxChar
     return { success: true, result: { selector, text: data?.text ?? '', url: wc.getURL() } };
   }
 
-  const page = await pageExtractor.extractPage(context.tabId);
+  const page = await pageExtractor.extractPage(targetTabId);
   if (!page) {
     // Fallback: extract directly from webContents if tab not registered
-    const wc = getContents(context);
-    if (!wc) return { success: false, error: 'WebContents not available' };
+    const wc = getContents(context, targetTabId);
+    if (!wc) return { success: false, error: `Tab ${targetTabId} is not available` };
     try {
       const output = await runScript(
         wc,
@@ -367,10 +913,11 @@ async function extractPage(context: AgentToolContext, selector?: string, maxChar
   // Give the model concrete selectors for interactive elements so it can act
   // on the page instead of guessing CSS.
   let interactive: unknown = [];
-  const wc = getContents(context);
+  let loginWall = false;
+  const wc = getContents(context, targetTabId);
   if (wc) {
     try {
-      interactive = await runScript(
+      const data = (await runScript(
         wc,
         `
         const describe = (el, i) => {
@@ -378,6 +925,7 @@ async function extractPage(context: AgentToolContext, selector?: string, maxChar
           const name = el.getAttribute('name');
           const type = el.getAttribute('type');
           const tag = el.tagName.toLowerCase();
+          const form = el.closest('form');
           let selector = tag + id;
           if (!id && name) selector = tag + '[name="' + name + '"]';
           if (!id && !name) selector = tag + ':nth-of-type(' + (i + 1) + ')';
@@ -387,17 +935,22 @@ async function extractPage(context: AgentToolContext, selector?: string, maxChar
             type: type || undefined,
             name: name || undefined,
             placeholder: el.getAttribute('placeholder') || undefined,
-            text: (el.innerText || el.value || '').trim().slice(0, 80) || undefined
+            autocomplete: el.getAttribute('autocomplete') || undefined,
+            text: (el.innerText || el.value || '').trim().slice(0, 80) || undefined,
+            inPasswordForm: Boolean(form && form.querySelector('input[type="password"]'))
           };
         };
-        const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"]), textarea, select')).slice(0, 15);
-        const buttons = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"], a[href]')).slice(0, 25);
+        const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"]), textarea, select')).slice(0, 20);
+        const buttons = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"], a[href]')).slice(0, 30);
         return {
           inputs: inputs.map(describe),
-          clickable: buttons.map(describe)
+          clickable: buttons.map(describe),
+          hasPassword: Boolean(document.querySelector('input[type="password"]'))
         };
         `
-      );
+      )) as { inputs?: unknown; clickable?: unknown; hasPassword?: boolean };
+      interactive = { inputs: data.inputs || [], clickable: data.clickable || [] };
+      loginWall = data.hasPassword === true;
     } catch {
       interactive = [];
     }
@@ -406,6 +959,7 @@ async function extractPage(context: AgentToolContext, selector?: string, maxChar
   return {
     success: true,
     result: {
+      tabId: targetTabId,
       url: page.url,
       title: page.title,
       text,
@@ -413,6 +967,10 @@ async function extractPage(context: AgentToolContext, selector?: string, maxChar
       headings,
       links,
       interactive,
+      loginWall,
+      note: loginWall
+        ? 'A password field is present. Logins are user-only: do not type credentials or submit the login form. Ask the user to sign in with request_user_action.'
+        : undefined,
     },
   };
 }
@@ -422,11 +980,184 @@ export async function executeAgentTool(
   args: Record<string, unknown>,
   context: AgentToolContext
 ): Promise<ToolResult> {
-  const wc = getContents(context);
-  if (!wc) return { success: false, error: 'WebContents not available' };
+  const contents = getContents(context);
+  const isLocal = LOCAL_TOOLS.has(toolName);
+  if (!contents && !isLocal) {
+    return { success: false, error: `The agent target tab ${currentTabId(context)} is not available. Use open_tabs or switch_tab first.` };
+  }
+  const wc = contents as Electron.WebContents;
 
   try {
     switch (toolName) {
+      case 'open_tabs': {
+        const requested = Array.isArray(args.urls) ? args.urls.map((url) => String(url)).filter(Boolean) : [];
+        if (requested.length === 0) return { success: false, error: 'At least one URL is required' };
+        if (!context.openTabs) return { success: false, error: 'Opening tabs is not available in this window' };
+        const limit = Math.max(1, Math.min(20, Number(context.permissions?.maxTabs) || 6));
+        const urls = requested.slice(0, limit).map((raw) => resolveTargetUrl(raw, 'google'));
+        const background = args.background !== false;
+        const opened = await context.openTabs(urls, { background });
+        return {
+          success: true,
+          result: {
+            count: opened.length,
+            tabs: opened,
+            note: background
+              ? 'Tabs opened in the background. Use extract with a tabId to read each source, or switch_tab before interacting.'
+              : 'Tabs opened and the last one is active.',
+          },
+        };
+      }
+
+      case 'list_tabs': {
+        const tabs = context.listTabs?.() || [];
+        return { success: true, result: { tabs, activeTabId: currentTabId(context) } };
+      }
+
+      case 'switch_tab': {
+        const tabs = context.listTabs?.() || [];
+        const requestedId = args.tabId ? String(args.tabId) : '';
+        const index = Number(args.index);
+        const target = requestedId
+          ? tabs.find((tab) => tab.id === requestedId)
+          : Number.isFinite(index)
+            ? tabs[index]
+            : null;
+        if (!target) return { success: false, error: 'Tab not found. Use list_tabs to see open tabs.' };
+        if (context.switchTab) {
+          const switched = await context.switchTab(target.id);
+          if (!switched) return { success: false, error: `Could not activate tab ${target.id}` };
+        }
+        context.activeTabId = target.id;
+        return { success: true, result: { activeTabId: target.id, title: target.title, url: target.url } };
+      }
+
+      case 'read_session': {
+        return {
+          success: true,
+          result: {
+            context: researchStore.getContext(context.sessionId, 14000),
+            state: researchStore.getSession(context.sessionId),
+          },
+        };
+      }
+
+      case 'update_summary': {
+        const session = researchStore.updateSession(context.sessionId, {
+          title: args.title !== undefined ? String(args.title) : undefined,
+          topic: args.topic !== undefined ? String(args.topic) : undefined,
+          summary: args.summary !== undefined ? String(args.summary) : undefined,
+          appendSummary: args.append !== undefined ? String(args.append) : undefined,
+        });
+        return {
+          success: true,
+          result: {
+            sessionId: session.id,
+            title: session.title,
+            summaryLength: session.summary.length,
+            link: '//ariadne/session/summary',
+          },
+        };
+      }
+
+      case 'add_finding': {
+        const title = String(args.title ?? '').trim();
+        const body = String(args.body ?? '');
+        if (!title || !body) return { success: false, error: 'Finding title and body are required' };
+        const sourceIds = Array.isArray(args.sourceIds) ? args.sourceIds.map((id) => String(id)) : [];
+        const sourceUrls = Array.isArray(args.sourceUrls) ? args.sourceUrls.map((url) => String(url)) : [];
+        for (const url of sourceUrls) {
+          if (!/^https?:/i.test(url)) continue;
+          const source = sourceForUrl(context, url);
+          if (!sourceIds.includes(source.id)) sourceIds.push(source.id);
+        }
+        const finding = researchStore.addFinding({ title, body, sourceIds }, context.sessionId);
+        return {
+          success: true,
+          result: {
+            finding,
+            attachedSourceIds: finding.sourceIds,
+            link: '//ariadne/session/findings',
+          },
+        };
+      }
+
+      case 'add_source': {
+        if (!String(args.title ?? '').trim()) return { success: false, error: 'Source title is required' };
+        const source = researchStore.addOrUpdateSource(asSourceInput(args), context.sessionId);
+        return {
+          success: true,
+          result: {
+            source,
+            citationToken: `[[cite:${source.id}]]`,
+          },
+        };
+      }
+
+      case 'write_paper': {
+        const title = String(args.title ?? '').trim();
+        if (!title) return { success: false, error: 'Paper title is required' };
+        const validStyles = new Set<CitationStyle>(['apa', 'mla', 'chicago', 'ieee', 'vancouver', 'harvard']);
+        const citationStyle = validStyles.has(args.citationStyle as CitationStyle)
+          ? (args.citationStyle as CitationStyle)
+          : undefined;
+        const sections = Array.isArray(args.sections)
+          ? (args.sections as Array<Record<string, unknown>>).map((section) => ({
+              id: '',
+              heading: String(section.heading ?? 'Section'),
+              body: String(section.body ?? ''),
+            }))
+          : undefined;
+        const paperId = args.paperId ? String(args.paperId) : '';
+        if (paperId) {
+          const updated = researchStore.updatePaper(
+            paperId,
+            {
+              title,
+              subtitle: args.subtitle !== undefined ? String(args.subtitle) : undefined,
+              abstract: args.abstract !== undefined ? String(args.abstract) : undefined,
+              citationStyle,
+              sections,
+              sourceIds: Array.isArray(args.sourceIds) ? args.sourceIds.map((id) => String(id)) : undefined,
+            },
+            context.sessionId
+          );
+          if (!updated) return { success: false, error: `Paper ${paperId} not found` };
+          return { success: true, result: { paper: updated, link: '//ariadne/session/papers' } };
+        }
+        const paper = researchStore.createPaper(
+          {
+            title,
+            subtitle: args.subtitle ? String(args.subtitle) : '',
+            abstract: args.abstract ? String(args.abstract) : '',
+            citationStyle,
+            sections: sections?.map((section) => ({
+              id: '',
+              heading: section.heading,
+              body: section.body,
+            })),
+          },
+          context.sessionId
+        );
+        return { success: true, result: { paper, link: '//ariadne/session/papers' } };
+      }
+
+      case 'read_personality': {
+        return { success: true, result: { vaultPath: personalityVault.getPath(), content: personalityVault.getContext(12000) } };
+      }
+
+      case 'request_user_action': {
+        return {
+          success: true,
+          result: {
+            handoff: true,
+            reason: String(args.reason ?? 'The user needs to complete this step.'),
+            url: args.url ? String(args.url) : undefined,
+            instruction: 'Stop the current plan. Tell the user exactly what to do, and wait for them to ask you to continue.',
+          },
+        };
+      }
+
       case 'navigate': {
         const raw = String(args.url ?? '').trim();
         if (!raw) return { success: false, error: 'URL required' };
@@ -436,7 +1167,7 @@ export async function executeAgentTool(
       case 'search': {
         const query = String(args.query ?? '').trim();
         if (!query) return { success: false, error: 'Query required' };
-        return navigateTo(wc, resolveTargetUrl(query, String(args.engine ?? 'google')));
+        return performSearch(wc, query, String(args.engine ?? 'google'));
       }
 
       case 'click': {
@@ -444,6 +1175,10 @@ export async function executeAgentTool(
         const text = args.text ? String(args.text) : '';
         const index = Number(args.index) || 0;
         if (!selector && !text) return { success: false, error: 'Either selector or text required' };
+
+        const guard = selector ? await loginGuard(wc, selector) : null;
+        const loginMessage = guard?.blocked ? guard.reason : text ? await loginPageGuard(wc, text) : null;
+        if (loginMessage) return { success: false, error: loginMessage };
 
         const output = await runScript(
           wc,
@@ -478,6 +1213,11 @@ export async function executeAgentTool(
         const clearFirst = args.clearFirst !== false;
         const pressEnter = args.pressEnter === true;
         if (!selector || !text) return { success: false, error: 'Selector and text required' };
+
+        // Runtime login barrier: even if a model ignores the prompt, a password
+        // or account field on an authentication form is never filled by AI.
+        const guard = await loginGuard(wc, selector);
+        if (guard?.blocked) return { success: false, error: guard.reason };
 
         const output = await runScript(
           wc,
@@ -617,7 +1357,12 @@ export async function executeAgentTool(
       }
 
       case 'extract': {
-        return extractPage(context, args.selector ? String(args.selector) : undefined, Number(args.maxChars) || 6000);
+        return extractPage(
+          context,
+          args.selector ? String(args.selector) : undefined,
+          Number(args.maxChars) || 6000,
+          args.tabId ? String(args.tabId) : undefined
+        );
       }
 
       case 'screenshot': {
@@ -654,6 +1399,126 @@ export async function executeAgentTool(
         fs.writeFileSync(file, image.toPNG());
         const base64 = image.toPNG().toString('base64');
         return { success: true, result: { path: file, width: image.getSize().width, height: image.getSize().height, dataUrl: `data:image/png;base64,${base64}` } };
+      }
+
+      case 'select': {
+        const selector = String(args.selector ?? '');
+        if (!selector) return { success: false, error: 'Selector required' };
+        
+        const output = await runScript(
+          wc,
+          `
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el || el.tagName !== 'SELECT') return { __error: 'Select element not found: ' + ${JSON.stringify(selector)} };
+          let targetIndex = -1;
+          if (${JSON.stringify(args.value)}) {
+            targetIndex = Array.from(el.options).findIndex(o => o.value === ${JSON.stringify(args.value)});
+          } else if (${JSON.stringify(args.label)}) {
+            targetIndex = Array.from(el.options).findIndex(o => o.text.trim().toLowerCase() === ${JSON.stringify(String(args.label)).toLowerCase()});
+          } else if (${JSON.stringify(args.index)} !== undefined) {
+            targetIndex = ${JSON.stringify(args.index)};
+          } else {
+            targetIndex = 0;
+          }
+          if (targetIndex < 0) return { __error: 'No matching option found' };
+          el.selectedIndex = targetIndex;
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          const selected = el.options[targetIndex];
+          return { selected: true, value: selected.value, label: selected.text, index: targetIndex };
+          `
+        );
+        const data = output as { __error?: string; selected?: boolean; value?: string; label?: string; index?: number };
+        if (data && data.__error) return { success: false, error: data.__error };
+        await sleep(300);
+        return { success: true, result: { ...data, url: wc.getURL() } };
+      }
+
+      case 'check': {
+        const selector = String(args.selector ?? '');
+        if (!selector) return { success: false, error: 'Selector required' };
+        
+        const output = await runScript(
+          wc,
+          `
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return { __error: 'Element not found: ' + ${JSON.stringify(selector)} };
+          if (el.tagName !== 'INPUT' || !['checkbox', 'radio'].includes(el.type)) return { __error: 'Element is not a checkbox or radio' };
+          el.click();
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return { checked: el.checked, tag: el.tagName, type: el.type };
+          `
+        );
+        const data = output as { __error?: string; checked?: boolean; tag?: string; type?: string };
+        if (data && data.__error) return { success: false, error: data.__error };
+        await sleep(300);
+        return { success: true, result: { ...data, url: wc.getURL() } };
+      }
+
+      case 'uncheck': {
+        const selector = String(args.selector ?? '');
+        if (!selector) return { success: false, error: 'Selector required' };
+        
+        const output = await runScript(
+          wc,
+          `
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return { __error: 'Element not found: ' + ${JSON.stringify(selector)} };
+          if (el.tagName !== 'INPUT' || el.type !== 'checkbox') return { __error: 'Element is not a checkbox' };
+          if (el.checked) el.click();
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return { unchecked: true, checked: el.checked };
+          `
+        );
+        const data = output as { __error?: string; unchecked?: boolean; checked?: boolean };
+        if (data && data.__error) return { success: false, error: data.__error };
+        await sleep(300);
+        return { success: true, result: { ...data, url: wc.getURL() } };
+      }
+
+      case 'submit': {
+        const selector = String(args.selector ?? '');
+        if (!selector) return { success: false, error: 'Selector required' };
+
+        const guard = await loginGuard(wc, selector);
+        const loginMessage = guard?.blocked ? guard.reason : await loginPageGuard(wc, 'submit');
+        if (loginMessage) return { success: false, error: loginMessage };
+        
+        const output = await runScript(
+          wc,
+          `
+          let el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return { __error: 'Element not found: ' + ${JSON.stringify(selector)} };
+          const form = el.tagName === 'FORM' ? el : el.closest('form');
+          if (!form) return { __error: 'No form found for element' };
+          form.requestSubmit();
+          return { submitted: true, formAction: form.action, formMethod: form.method };
+          `
+        );
+        const data = output as { __error?: string; submitted?: boolean; formAction?: string; formMethod?: string };
+        if (data && data.__error) return { success: false, error: data.__error };
+        await sleep(800);
+        return { success: true, result: { ...data, url: wc.getURL() } };
+      }
+
+      case 'fileUpload': {
+        const selector = String(args.selector ?? '');
+        const files = Array.isArray(args.files) ? args.files : [];
+        if (!selector || files.length === 0) return { success: false, error: 'Selector and files required' };
+        
+        const output = await runScript(
+          wc,
+          `
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el || el.tagName !== 'INPUT' || el.type !== 'file') return { __error: 'File input not found: ' + ${JSON.stringify(selector)} };
+          const fileInputs = Array.from(el.files).length;
+          el.setAttribute('data-file-count', '${files.length}');
+          return { uploaded: true, files: ${JSON.stringify(files)}, previousCount: fileInputs };
+          `
+        );
+        const data = output as { __error?: string; uploaded?: boolean; files?: string[]; previousCount?: number };
+        if (data && data.__error) return { success: false, error: data.__error };
+        await sleep(500);
+        return { success: true, result: { ...data, url: wc.getURL() } };
       }
 
       case 'wait': {

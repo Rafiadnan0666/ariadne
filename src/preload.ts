@@ -18,6 +18,7 @@ const EVENT_CHANNELS = new Set([
   'ai:agent:step',
   'ai:agent:tool-call',
   'ai:agent:tool-result',
+  'ai:agent:tool-approval-request',
   'ai:detached-context',
   'ai:detached-closed',
   'open-settings',
@@ -26,6 +27,8 @@ const EVENT_CHANNELS = new Set([
   'tab-action',
   'extensions-updated',
   'accounts-updated',
+  'research:updated',
+  'open-internal',
 ])
 
 function invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T> {
@@ -218,9 +221,12 @@ const ai = {
   // Agent
   getAgentTools: () => invoke<any[]>('ai:agent:tools'),
   runAgent: (request: any, context: any) => invoke<any>('ai:agent:run', request, context),
-  approveTool: (toolCallId: string, approved: boolean) => invoke<any>('ai:agent:approve', toolCallId, approved),
+  approveTool: (toolCallId: string, approved: boolean, remember?: boolean, origin?: string, tool?: string) => invoke<any>('ai:agent:approve', toolCallId, approved, remember, origin, tool),
   onAgentStep: (callback: (step: any) => void) => on('ai:agent:step', callback),
-  onAgentToolCall: (callback: (payload: { toolCall: any; preview: string; requiresApproval: boolean }) => void) => on('ai:agent:tool-call', callback),
+  onAgentToolCall: (callback: (payload: { toolCall: any; preview: string; requiresApproval: boolean; origin?: string }) => void) => on('ai:agent:tool-call', callback),
+  onAgentToolResult: (callback: (payload: { toolCall: any; result: { success: boolean; result?: unknown; error?: string } }) => void) => on('ai:agent:tool-result', callback),
+  getToolApprovalDecisions: () => invoke<Record<string, boolean>>('ai:agent:tool-approval:decisions'),
+  clearToolApprovals: (origin?: string, tool?: string) => invoke<any>('ai:agent:tool-approval:clear', origin, tool),
   // Detached AI window
   detachSidebar: () => invoke<{ success: boolean }>('ai:detach-sidebar'),
   reattachSidebar: () => invoke<{ success: boolean }>('ai:reattach-sidebar'),
@@ -309,6 +315,52 @@ const security = {
   },
 }
 
+const personality = {
+  list: () => invoke<Array<{ name: string; content: string; updatedAt: number; size: number }>>('personality:list'),
+  read: (name: string) => invoke<any>('personality:read', name),
+  save: (name: string, content: string) => invoke<any>('personality:save', name, content),
+  create: (name: string, content?: string) => invoke<any>('personality:create', name, content),
+  delete: (name: string) => invoke<any>('personality:delete', name),
+  context: () => invoke<string>('personality:context'),
+  openFolder: () => invoke<{ path: string }>('personality:open-folder'),
+}
+
+const research = {
+  state: () => invoke<any>('research:state'),
+  get: (sessionId?: string) => invoke<any>('research:get', sessionId),
+  createSession: (title: string, topic?: string) => invoke<any>('research:create-session', title, topic),
+  setActiveSession: (sessionId: string) => invoke<any>('research:set-active-session', sessionId),
+  deleteSession: (sessionId: string) => invoke<any>('research:delete-session', sessionId),
+  updateSession: (
+    sessionId: string | undefined,
+    patch: { title?: string; topic?: string; summary?: string; appendSummary?: string }
+  ) => invoke<any>('research:update-session', sessionId, patch),
+  addFinding: (sessionId: string | undefined, finding: any) => invoke<any>('research:add-finding', sessionId, finding),
+  updateFinding: (sessionId: string | undefined, findingId: string, patch: any) =>
+    invoke<any>('research:update-finding', sessionId, findingId, patch),
+  deleteFinding: (sessionId: string | undefined, findingId: string) =>
+    invoke<any>('research:delete-finding', sessionId, findingId),
+  addSource: (sessionId: string | undefined, source: any) => invoke<any>('research:add-source', sessionId, source),
+  updateSource: (sessionId: string | undefined, sourceId: string, patch: any) =>
+    invoke<any>('research:update-source', sessionId, sourceId, patch),
+  deleteSource: (sessionId: string | undefined, sourceId: string) =>
+    invoke<any>('research:delete-source', sessionId, sourceId),
+  createPaper: (sessionId: string | undefined, paper: any) => invoke<any>('research:create-paper', sessionId, paper),
+  updatePaper: (sessionId: string | undefined, paperId: string, patch: any) =>
+    invoke<any>('research:update-paper', sessionId, paperId, patch),
+  deletePaper: (sessionId: string | undefined, paperId: string) =>
+    invoke<any>('research:delete-paper', sessionId, paperId),
+  setActivePaper: (sessionId: string | undefined, paperId: string | null) =>
+    invoke<any>('research:set-active-paper', sessionId, paperId),
+  context: (sessionId?: string) => invoke<string>('research:context', sessionId),
+  exportDocx: (payload: { sessionId?: string; target?: 'summary' | 'paper'; paperId?: string }) =>
+    invoke<{ canceled: boolean; path?: string }>('research:export:docx', payload),
+  exportHtml: (payload: { sessionId?: string; target?: 'summary' | 'paper'; paperId?: string }) =>
+    invoke<{ canceled: boolean; path?: string }>('research:export:html', payload),
+  copyLink: (sessionId?: string) => invoke<{ link: string; copied: boolean }>('research:copy-link', sessionId),
+  onUpdated: (callback: (state: any) => void) => on('research:updated', callback),
+}
+
 const appApi = {
   getInfo: () => invoke<any>('app:info'),
   openExternal: (url: string) => invoke<void>('app:open-external', url),
@@ -336,6 +388,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   searchEngine,
   translate,
   app: appApi,
+  research,
+  personality,
 
   // Backwards-compatible flat aliases used by older components.
   createTab: tab.create,
