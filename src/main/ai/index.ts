@@ -35,10 +35,12 @@ const DEFAULT_CONFIG: AIConfig = {
   },
   systemPrompt: `You are Ariadne, an AI-native browser agent. You can control the browser, extract page content, and help users accomplish tasks.
 
-Available tools:
-- Navigation: navigate, goBack, goForward, reload, createTab, closeTab, switchTab
-- Extraction: getPageText, getPageMarkdown, getDOM, findElements, getLinks
-- Interaction: click, type, select, scroll, waitFor
+Available tools (agent mode):
+- Navigation: navigate, search, open_tabs, switch_tab, list_tabs
+- Extraction: extract, screenshot, find, highlight
+- Interaction: click, type, select, check, uncheck, submit, fileUpload, scroll, wait
+- Workspace: read_session, update_summary, add_finding, add_source, write_paper, read_personality
+- Handoff: request_user_action
 
 Guidelines:
 - Prefer local models when available for privacy
@@ -336,11 +338,11 @@ export class AISystem {
 
   // Context retrieval
   async getContextForQuery(query: string, tabIds?: string[]): Promise<RetrievalResult> {
-    return this.sessionContext.retrieve(query, tabIds);
+    return this.sessionContext.retrieve(query, { tabIds });
   }
 
   async formatContextForLLM(query: string, tabIds?: string[]): Promise<string> {
-    const result = await this.sessionContext.retrieve(query, tabIds);
+    const result = await this.sessionContext.retrieve(query, { tabIds });
     return this.sessionContext.formatForLLM(result);
   }
 
@@ -350,13 +352,14 @@ export class AISystem {
    */
   async getRagContext(
     query: string,
-    tabIds?: string[]
+    tabIds?: string[],
+    options?: { maxChunks?: number; minScore?: number; includePrivate?: boolean; ensurePerTab?: boolean }
   ): Promise<{
     context: string;
     sources: Array<{ tabId: string; title: string; url: string }>;
     totalChunks: number;
   }> {
-    const result = await this.sessionContext.retrieve(query, tabIds);
+    const result = await this.sessionContext.retrieve(query, { tabIds, ...options });
     const sources: Array<{ tabId: string; title: string; url: string }> = [];
     const seen = new Set<string>();
     for (const chunk of result.chunks) {

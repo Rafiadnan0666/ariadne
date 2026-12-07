@@ -63,7 +63,8 @@ Version 0.4.0 makes Ariadne a complete AI-native workspace:
 
 ### 🧠 Advanced RAG (Retrieval-Augmented Generation)
 - **Off / This tab / All tabs** selector in AI sidebar
-- Extracts page content, chunks, indexes with BM25
+- Extracts page content, chunks, indexes with normalized BM25 ranking
+- Pages read by the agent are indexed automatically, so `retrieve` can search every tab opened during a run
 - Context injected into chat and agent requests with source citations
 - Cached passages return instantly while stale pages refresh in the background
 
@@ -77,7 +78,9 @@ Version 0.4.0 makes Ariadne a complete AI-native workspace:
 - One-click **DOCX** export with title page, headings, tables, page numbers and references; self-contained HTML snapshot for sharing
 
 ### 🤖 Multi-Tab Browser Agent
-- Tools: `open_tabs`, `list_tabs`, `switch_tab`, `navigate`, `search`, `click`, `type`, `select`, `check`, `uncheck`, `submit`, `fileUpload`, `extract`, `scroll`, `find`, `highlight`, `screenshot`, `wait`, plus workspace tools
+- Tools: `open_tabs`, `list_tabs`, `switch_tab`, `navigate`, `search`, `retrieve`, `click`, `type`, `select`, `check`, `uncheck`, `submit`, `fileUpload`, `extract`, `scroll`, `find`, `highlight`, `screenshot`, `wait`, plus workspace tools
+- **Native tool calls first, text protocol fallback** — models and proxies that write calls as chat text (or reject the `tools` field) still execute real browser actions; JSON, XML, function syntax and single-argument calls are recovered and duplicates removed
+- Live agent steps stream into chat, and the completed answer keeps a collapsed execution trace with tool calls, results and sources
 - Real tabs for each research thread, including sites that present bot checks; the agent hands control back to you instead of pretending to be human
 - Granular permissions in **Settings → Agent**: navigation, tabs, search, click, type, select, check, submit, upload, workspace edits, tab and step limits
 - Runtime login barrier: the agent never types credentials or submits authentication forms, even when asked
@@ -213,12 +216,12 @@ The AI system is local-first and runs entirely in the trusted main process.
 | **Model slot routing** | 5 slots | fastBrowsing, research, reasoning, coding, verification |
 | **Streaming chat sidebar** | ✅ | Stop button, source citations for cross-tab context |
 | **Full-page AI workspace** | ✅ | ChatGPT-style chat surface with live research brief, sessions and tabs |
-| **Cross-tab RAG** | BM25 | Extracts pages, chunks, indexes, answers with citations |
+| **Cross-tab RAG** | BM25 | Extracts pages, chunks, ranks with normalized BM25, answers with citations; agent reads are indexed automatically |
 | **Research store** | ✅ | Session summary, findings, papers and references persisted locally as JSON |
 | **Citation engine** | 6 styles | APA, MLA, Chicago, IEEE, Vancouver, Harvard; author-date and numeric |
 | **DOCX / HTML export** | ✅ | Dependency-free OOXML writer; editable Word output and shareable web snapshot |
 | **Personality vault** | ✅ | Obsidian-style Markdown in the local profile folder |
-| **Agent runtime** | 21 tools | Multi-tab research, extraction, forms, workspace editing, login handoff |
+| **Agent runtime** | 26 tools | Multi-tab research, RAG retrieval, extraction, forms, workspace editing, login handoff |
 | **Permissions** | Granular | Per-action capability flags, per-site approvals, runtime login barrier |
 | **Page extraction** | Injected script | Works on static pages; limited on heavy SPAs, infinite scroll, closed Shadow DOM |
 | **Model discovery** | ✅ | **Discover Models** calls `/v1/models` |
@@ -230,7 +233,7 @@ The AI system is local-first and runs entirely in the trusted main process.
 - **This tab** — ingests and queries only the active tab
 - **All tabs** — ingests and queries all non-private tabs
 
-Context is injected into normal chat and agent requests with source citations (tab title, URL).
+Context is injected into normal chat and agent requests with source citations (tab title, URL). The first query on a cold cache reads the selected pages with a hard deadline; later queries answer immediately and refresh stale pages in the background. When the agent extracts a page, that page is ingested too, so a follow-up `retrieve` call can search tabs the agent opened itself. Private tabs are never ingested.
 
 ### Research Workflow
 
@@ -350,6 +353,8 @@ Code signing not configured — Windows shows unknown publisher warning.
 5. Open the AI sidebar (`Ctrl+Shift+A`) for quick questions, or the full workspace (`Ctrl+Shift+E`) for research
 6. In **Settings → Agent**, choose which page actions the agent may take and whether forms need approval
 
+Agent mode works with any model. Models that advertise native tool calling use the OpenAI/Ollama tool API; models without it (or proxies that reject `tools`) use the text tool protocol, where Ariadne recovers tool calls from the model's message and executes them. The sidebar labels this as **Text protocol**.
+
 ### Local Ollama Example
 ```bash
 ollama serve
@@ -445,6 +450,9 @@ src/
 │   ├── personality/           # Obsidian-compatible local Markdown vault
 ├── preload.ts                 # contextBridge IPC surface
 ├── shared/                    # Shared utilities and types
+│   ├── tool-calls.ts          # Recovery parser for text-embedded tool calls
+│   └── retrieval.ts           # Normalized BM25 ranker for agent RAG
+├── tests/                     # Context pipeline, retrieval and parser tests
 └── renderer/
     ├── main.tsx               # App shell, split state, internal routes, view layout
     ├── styles.css             # Theme, rail, split grid, settings, research workspace
@@ -460,11 +468,11 @@ src/
 npm run typecheck        # TypeScript check
 npm run build:electron   # Main + preload
 npm run build:renderer   # React renderer
-npm test                 # 27 context-pipeline tests
+npm test                 # 47 context, retrieval and tool-recovery tests
 node stress-test.js      # 61-assertion stress suite
 ```
 
-Runtime smoke tests cover: tab docking, split panes, tab detach/merge, extension load/reload/remove, settings panels, full-page research workspace, internal summary routes, citation formatting, DOCX/HTML export, agent permissions and login barrier.
+Runtime smoke tests cover: tab docking, split panes, tab detach/merge, extension load/reload/remove, settings panels, full-page research workspace, internal summary routes, citation formatting, DOCX/HTML export, agent permissions and login barrier. The unit suite covers tab extraction, dedupe, chunking, BM25 ranking, QA citation checks, the cross-tab ranker, and tool-call recovery from JSON, XML and function syntax.
 
 ---
 

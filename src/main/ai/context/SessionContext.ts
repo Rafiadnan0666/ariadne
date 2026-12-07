@@ -1,6 +1,14 @@
 import { PageExtractor, ExtractedPage } from './PageExtractor';
 import { EmbeddingStore, ContextChunk } from './EmbeddingStore';
 
+export interface RetrievalOptions {
+  tabIds?: string[];
+  maxChunks?: number;
+  minScore?: number;
+  includePrivate?: boolean;
+  ensurePerTab?: boolean;
+}
+
 export interface RetrievalResult {
   chunks: ContextChunk[];
   query: string;
@@ -76,18 +84,44 @@ export class SessionContext {
   }
 
   // Retrieve relevant context for a query
-  async retrieve(query: string, tabIds?: string[]): Promise<RetrievalResult> {
-    const chunks = await this.embeddingStore.retrieve(query, tabIds, this.config.maxChunks);
-    
+  async retrieve(query: string, options: RetrievalOptions = {}): Promise<RetrievalResult> {
+    const maxChunks = options.maxChunks ?? this.config.maxChunks;
+    const tabIds = options.tabIds;
+    const minScore = options.minScore;
+    const ensurePerTab = options.ensurePerTab ?? false;
+
+    const chunks = await this.embeddingStore.retrieve(query, tabIds, maxChunks);
+
+    // Filter by minScore if specified
+    let scoredChunks = chunks;
+    if (minScore !== undefined && minScore > 0) {
+      scoredChunks = chunks.filter((chunk) => (chunk.score ?? 1) >= minScore);
+    }
+
     // Filter by token budget
     let tokenCount = 0;
     const filteredChunks: ContextChunk[] = [];
-    for (const chunk of chunks) {
+    for (const chunk of scoredChunks) {
       if (tokenCount + chunk.tokenCount <= this.config.maxContextTokens) {
         filteredChunks.push(chunk);
         tokenCount += chunk.tokenCount;
       } else {
         break;
+      }
+    }
+
+    // If ensurePerTab is requested, make sure we have at least one chunk per tab
+    if (ensurePerTab && tabIds && tabIds.length > 1) {
+      const tabsWithChunks = new Set(filteredChunks.map((c) => c.tabId));
+      for (const tabId of tabIds) {
+        if (!tabsWithChunks.has(tabId)) {
+          const tabChunk = scoredChunks.find((c) => c.tabId === tabId);
+          if (tabChunk && tokenCount + tabChunk.tokenCount <= this.config.maxContextTokens) {
+            filteredChunks.push(tabChunk);
+            tokenCount += tabChunk.tokenCount;
+            tabsWithChunks.add(tabId);
+          }
+        }
       }
     }
 

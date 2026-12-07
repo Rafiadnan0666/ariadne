@@ -201,6 +201,41 @@ const ragIngestedAt = new Map<string, number>()
 /** Tabs currently being re-ingested in the background. */
 const ragIngesting = new Set<string>()
 
+const RAG_FRESH_MS = 60 * 1000
+
+/**
+ * Extract a tab into the RAG store with a hard deadline. The agent calls
+ * `retrieve` after reading tabs, and chat can request RAG while a page is still
+ * loading; neither path should hang on a broken page.
+ */
+async function ingestTabForRag(tabId: string, timeoutMs = 8000, force = false): Promise<void> {
+  if (ragIngesting.has(tabId)) return
+  if (!force && Date.now() - (ragIngestedAt.get(tabId) || 0) < RAG_FRESH_MS) return
+  ragIngesting.add(tabId)
+  try {
+    await Promise.race([
+      aiSystem.ingestTab(tabId),
+      sleep(timeoutMs).then(() => {
+        throw new Error(`RAG ingest timed out after ${timeoutMs}ms`)
+      }),
+    ])
+    ragIngestedAt.set(tabId, Date.now())
+  } catch (error) {
+    log.warn(`[RAG] Could not ingest tab ${tabId}:`, error)
+  } finally {
+    ragIngesting.delete(tabId)
+  }
+}
+
+/** Ingest several tabs in parallel, but never block the caller indefinitely. */
+async function ingestTabsForRag(tabIds: string[], timeoutMs = 8000, force = false): Promise<void> {
+  if (tabIds.length === 0) return
+  await Promise.race([
+    Promise.allSettled(tabIds.map((tabId) => ingestTabForRag(tabId, timeoutMs, force))),
+    sleep(timeoutMs + 250),
+  ])
+}
+
 const settingsStore = new Store({ name: 'settings' }) as unknown as {
   get(key: string): unknown
   set(key: string, value: unknown): void
@@ -2823,6 +2858,9 @@ function registerIpc(): void {
     if (!winState) throw new Error('No window')
     const tab = getTabById(context.tabId)
     if (!tab || tab.windowId !== winState.id) throw new Error('Tab not found')
+    if (!tab.url || tab.url === 'about:blank' || tab.url === 'ariadne://newtab') {
+      throw new Error('Agent mode requires a real page. Navigate to a website first.')
+    }
     ensureTabView(tab)
     if (!tab.webContentsId) throw new Error('Tab has no web contents')
 
@@ -2831,6 +2869,17 @@ function registerIpc(): void {
       await setActiveTab(tab.id, winState.id)
       updateAllViewVisibility(winState.id)
       sendTabs(winState.id)
+    }
+
+    const modelId = request?.model
+    if (!modelId) throw new Error('No model specified in request')
+    const modelInfo = await aiSystem.getRegistry().getModelById(modelId)
+    if (!modelInfo) throw new Error(`Model ${modelId} not found`)
+    // Missing tool metadata is only a hint. The agent loop tries native tools
+    // and automatically falls back to the text tool protocol, so never block a
+    // run just because a proxy advertises supportsTools=false.
+    if (modelInfo.model.capabilities?.supportsTools === false) {
+      log.log(`[Agent] ${modelInfo.model.name} does not advertise native tool support; text tool fallback is enabled`)
     }
 
     const autoApprove =
@@ -2858,6 +2907,33 @@ function registerIpc(): void {
         openAgentTabs(winState, urls, options),
       switchTab: (tabId: string) => switchAgentTab(winState, tabId),
       waitForTab: (tabId: string, timeoutMs: number) => waitForAgentTab(tabId, timeoutMs),
+      ingestTab: async (tabId: string) => {
+        const allowed = getTabs(winState.id).some((candidate) => candidate.id === tabId);
+        if (!allowed) return;
+        await ingestTabForRag(tabId, 8000, true);
+      },
+      ragContext: async (query: string, options?: { maxChunks?: number; tabIds?: string[]; minScore?: number; includePrivate?: boolean; ensurePerTab?: boolean }) => {
+        const allowedTabs = getTabs(winState.id).filter((candidate) => !candidate.isPrivate);
+        const allowed = allowedTabs.map((candidate) => candidate.id);
+        const scoped = options?.tabIds?.filter((id) => allowed.includes(id)) || allowed;
+        if (scoped.length === 0) return { context: '', sources: [], totalChunks: 0 };
+
+        // Cold cache: read the scoped pages now so the very first retrieve in
+        // an agent run works. Warm cache: answer immediately and refresh stale
+        // tabs in the background.
+        const cached = await aiSystem.getRagContext(query, scoped, options);
+        if (cached.totalChunks > 0) {
+          for (const tabId of scoped) {
+            if (Date.now() - (ragIngestedAt.get(tabId) || 0) >= RAG_FRESH_MS) {
+              void ingestTabForRag(tabId);
+            }
+          }
+          return cached;
+        }
+
+        await ingestTabsForRag(scoped, 7000);
+        return aiSystem.getRagContext(query, scoped, options);
+      },
       requestApproval: async (toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } }, preview: string) => {
         if (autoApprove) return true
         const wc = tab.webContentsId ? webContents.fromId(tab.webContentsId) : null
@@ -2889,7 +2965,8 @@ function registerIpc(): void {
     }
 
     try {
-      return await aiSystem.getRegistry().runAgentLoop(
+      log.log('[Agent] Starting agent loop for model:', modelId)
+      const result = await aiSystem.getRegistry().runAgentLoop(
         request,
         toolContext,
         (toolCall, result) => {
@@ -2903,6 +2980,11 @@ function registerIpc(): void {
           }
         }
       )
+      log.log('[Agent] Agent loop completed')
+      return result
+    } catch (error) {
+      log.error('[Agent] Agent loop failed:', error)
+      throw error
     } finally {
       agentTabs.delete(tab.id)
     }
@@ -3189,43 +3271,21 @@ function registerIpc(): void {
     const scoped = requested.filter((id): id is string => typeof id === 'string' && allowed.has(id))
     if (scoped.length === 0) return { context: '', sources: [], totalChunks: 0 }
 
-    const now = Date.now()
-    const refresh = (tabId: string) => {
-      if (ragIngesting.has(tabId)) return
-      if (now - (ragIngestedAt.get(tabId) || 0) < 2 * 60 * 1000) return
-      ragIngesting.add(tabId)
-      void aiSystem
-        .ingestTab(tabId)
-        .then(() => ragIngestedAt.set(tabId, Date.now()))
-        .catch((error) => log.warn(`[RAG] Could not refresh tab ${tabId}:`, error))
-        .finally(() => ragIngesting.delete(tabId))
-    }
-
     // Never block the chat on page extraction. If the store already has
     // passages, return them immediately and refresh stale tabs in the
     // background. On a cold cache, ingest in parallel with a hard deadline so
     // one slow page cannot leave the UI on "Retrieving…".
     const cached = await aiSystem.getRagContext(String(query || ''), scoped)
     if (cached.totalChunks > 0) {
-      for (const tabId of scoped) refresh(tabId)
+      for (const tabId of scoped) {
+        if (Date.now() - (ragIngestedAt.get(tabId) || 0) >= RAG_FRESH_MS) {
+          void ingestTabForRag(tabId)
+        }
+      }
       return cached
     }
 
-    await Promise.race([
-      Promise.allSettled(
-        scoped.map(async (tabId) => {
-          if (ragIngesting.has(tabId)) return
-          ragIngesting.add(tabId)
-          try {
-            await aiSystem.ingestTab(tabId)
-            ragIngestedAt.set(tabId, Date.now())
-          } finally {
-            ragIngesting.delete(tabId)
-          }
-        })
-      ),
-      sleep(7000),
-    ])
+    await ingestTabsForRag(scoped, 7000)
     return aiSystem.getRagContext(String(query || ''), scoped)
   })
 

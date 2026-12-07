@@ -13,7 +13,7 @@
     "build:renderer": "vite build",
     "build:preload": "tsc --project tsconfig.preload.json",
     "typecheck": "tsc --noEmit",
-    "test": "tsc --project tsconfig.tests.json && node --test dist-tests/tests/pipeline.test.js",
+    "test": "tsc --project tsconfig.tests.json && node --test \"dist-tests/tests/*.test.js\"",
     "demo:capture": "tsx scripts/capture-demo.ts",
     "demo:video": "ffmpeg -framerate 30 -i demo-frames/frame-%04d-*.png -c:v libx264 -pix_fmt yuv420p -vf \"fps=30,scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2\" demo.mp4",
     "demo:gif": "ffmpeg -framerate 10 -i demo-frames/frame-%04d-*.png -vf \"fps=10,scale=1280:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse\" demo.gif"

@@ -33,6 +33,14 @@ export interface AgentToolContext {
   waitForTab?: (tabId: string, timeoutMs: number) => Promise<boolean>;
   /** Ask the user (via the renderer) to approve a mutating action. */
   requestApproval?: (toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } }, preview: string) => Promise<boolean>;
+  /** Retrieve ranked passages from the cross-tab embedding store (RAG). */
+  ragContext?: (query: string, options?: { maxChunks?: number; tabIds?: string[]; minScore?: number; includePrivate?: boolean }) => Promise<{
+    context: string;
+    sources: Array<{ tabId: string; title: string; url: string }>;
+    totalChunks: number;
+  }>;
+  /** Feed a tab into the RAG store after the agent reads it. */
+  ingestTab?: (tabId: string) => Promise<void>;
 }
 
 export interface ToolResult {
@@ -59,6 +67,7 @@ const LOCAL_TOOLS = new Set([
   'write_paper',
   'read_personality',
   'request_user_action',
+  'retrieve',
 ]);
 
 const NAV_TIMEOUT_MS = 30000;
@@ -252,6 +261,10 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
       return `Submit form ${String(args.selector ?? '')}`;
     case 'fileUpload':
       return `Upload ${Array.isArray(args.files) ? args.files.length : 0} file(s) to ${String(args.selector ?? 'input')}`;
+    case 'retrieve': {
+      const tabIds = Array.isArray(args.tabIds) ? args.tabIds : [];
+      return `Retrieve context for "${String(args.query ?? '')}"${args.maxChunks ? ` (max ${args.maxChunks} chunks)` : ''}${tabIds.length ? ` from ${tabIds.length} tab(s)` : ''}${args.minScore ? ` (min score ${args.minScore})` : ''}`;
+    }
     default:
       return toolName;
   }
@@ -515,6 +528,24 @@ export const AGENT_TOOLS: ToolDefinition[] = [
           tabId: { type: 'string', description: 'Read this tab instead of the current agent target' },
         },
         required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'retrieve',
+      description:
+        'Retrieve relevant passages from the cross-tab context store (RAG). Use this to search pages that were previously extracted, including tabs opened during this run. Ranked locally with BM25. Safe, runs without approval.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query for retrieval' },
+          maxChunks: { type: 'number', description: 'Maximum chunks to return (default: 8)', default: 8 },
+          tabIds: { type: 'array', items: { type: 'string' }, description: 'Restrict to specific tab IDs (default: all accessible tabs)' },
+          minScore: { type: 'number', description: 'Minimum normalized relevance score 0-1 (default: 0.0 = no threshold)' },
+        },
+        required: ['query'],
       },
     },
   },
@@ -1356,13 +1387,49 @@ export async function executeAgentTool(
         return { success: true, result: output };
       }
 
+      case 'retrieve': {
+        if (!context.ragContext) {
+          return { success: false, error: 'RAG context retrieval is not available in this session' };
+        }
+        const query = String(args.query ?? '').trim();
+        if (!query) return { success: false, error: 'Query is required for retrieve' };
+        const maxChunks = Number(args.maxChunks) || 8;
+        const tabIds = Array.isArray(args.tabIds) ? args.tabIds.map((id) => String(id)) : undefined;
+        const minScore = Number(args.minScore);
+        try {
+          const result = await context.ragContext(query, { maxChunks, tabIds, minScore: isFinite(minScore) ? minScore : undefined });
+          return {
+            success: true,
+            result: {
+              query,
+              context: result.context,
+              sources: result.sources,
+              totalChunks: result.totalChunks,
+            },
+          };
+        } catch (error) {
+          return { success: false, error: describeError(error) };
+        }
+      }
+
       case 'extract': {
-        return extractPage(
+        const result = await extractPage(
           context,
           args.selector ? String(args.selector) : undefined,
           Number(args.maxChars) || 6000,
           args.tabId ? String(args.tabId) : undefined
         );
+        // Keep the agent's RAG store in sync with the pages it actually reads.
+        // Full-page extractions are indexed; selector-only reads are not.
+        if (result.success && !args.selector && context.ingestTab) {
+          const tabId = args.tabId ? String(args.tabId) : currentTabId(context);
+          try {
+            await context.ingestTab(tabId);
+          } catch {
+            // Retrieval will retry ingestion on its next cold-cache query.
+          }
+        }
+        return result;
       }
 
       case 'screenshot': {

@@ -131,8 +131,70 @@ interface ChatMessage {
   error?: string
   sources?: Array<{ tabId: string; url: string; title: string }>
   toolCalls?: ToolCall[]
-  toolResults?: Array<{ toolCallId: string; success: boolean; result?: unknown; error?: string }>
+  toolResults?: ToolResultEntry[]
+  steps?: AgentStep[]
 }
+
+interface ToolResultEntry {
+  toolCallId: string
+  success: boolean
+  result?: unknown
+  error?: string
+}
+
+const ToolCallList: React.FC<{ calls: ToolCall[] }> = ({ calls }) => (
+  <div className="ai-tool-calls">
+    {calls.map((tc, idx) => (
+      <div key={`${tc.id}-${idx}`} className="ai-tool-call">
+        <div className="ai-tool-call-name">{tc.function.name}</div>
+        <div className="ai-tool-call-args">{tc.function.arguments}</div>
+      </div>
+    ))}
+  </div>
+)
+
+const ToolResultList: React.FC<{ results: ToolResultEntry[] }> = ({ results }) => (
+  <div className="ai-tool-results">
+    {results.map((tr, idx) => (
+      <div key={`${tr.toolCallId}-${idx}`} className={`ai-tool-result ${tr.success ? 'success' : 'error'}`}>
+        <div className="ai-tool-result-status">
+          {tr.success ? <Icon name="check" size={12} /> : <Icon name="alert" size={12} />}
+          <span>Tool result</span>
+        </div>
+        {Boolean(tr.result) && (
+          <pre className="ai-tool-result-data">{JSON.stringify(tr.result, null, 2).slice(0, 2000)}</pre>
+        )}
+        {tr.error && <div className="ai-tool-result-error">{tr.error}</div>}
+      </div>
+    ))}
+  </div>
+)
+
+const AgentTrace: React.FC<{
+  steps: AgentStep[]
+  toolCalls?: ToolCall[]
+  toolResults?: ToolResultEntry[]
+}> = ({ steps, toolCalls, toolResults }) => (
+  <details className="ai-agent-trace">
+    <summary className="ai-agent-trace-summary">
+      <Icon name="bot" size={12} />
+      <span>Agent trace</span>
+      <span className="ai-agent-trace-count">{steps.length} steps</span>
+    </summary>
+    <div className="ai-agent-trace-body">
+      <div className="ai-agent-steps-list">
+        {steps.map((step, index) => (
+          <div key={index} className={`ai-agent-step ${step.type}`}>
+            <span className="ai-agent-step-type">{step.type.toUpperCase()}</span>
+            <span className="ai-agent-step-content">{step.content}</span>
+          </div>
+        ))}
+      </div>
+      {toolCalls && toolCalls.length > 0 && <ToolCallList calls={toolCalls} />}
+      {toolResults && toolResults.length > 0 && <ToolResultList results={toolResults} />}
+    </div>
+  </details>
+)
 
 interface ChatSidebarProps {
   isOpen: boolean
@@ -295,6 +357,12 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const [ragInfo, setRagInfo] = useState<{ sources: number; chunks: number } | null>(null)
   const [ragError, setRagError] = useState('')
   const messagesRef = useRef<ChatMessage[]>([])
+
+  // Agent events arrive faster than React state updates; refs keep the final
+  // message complete even when the loop finishes during a render.
+  const agentTraceRef = useRef<AgentStep[]>([])
+  const agentCallsRef = useRef<ToolCall[]>([])
+  const agentResultsRef = useRef<Array<{ toolCallId: string; success: boolean; result?: unknown; error?: string }>>([])
 
   messagesRef.current = messages
 
@@ -498,6 +566,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   useEffect(() => {
     if (!isOpen) return
     const unsub = window.electronAPI.ai.onAgentStep((step: AgentStep) => {
+      agentTraceRef.current = [...agentTraceRef.current, step]
       setAgentSteps((prev) => [...prev, step])
     })
     return () => unsub()
@@ -519,12 +588,23 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   useEffect(() => {
     if (!isOpen) return
     const unsub = window.electronAPI.ai.onAgentToolResult?.((payload: { toolCall: ToolCall; result: { success: boolean; result?: unknown; error?: string } }) => {
-      setAgentSteps((prev) => [...prev, { 
-        type: 'observe', 
-        content: payload.result.success 
-          ? `✓ ${payload.toolCall.function.name}: ${JSON.stringify(payload.result.result).slice(0, 200)}` 
-          : `✗ ${payload.toolCall.function.name} failed: ${payload.result.error}` 
-      }])
+      const resultEntry = {
+        toolCallId: payload.toolCall.id,
+        success: payload.result.success,
+        result: payload.result.result,
+        error: payload.result.error,
+      }
+      agentCallsRef.current = [
+        ...agentCallsRef.current.filter((call) => call.id !== payload.toolCall.id),
+        payload.toolCall,
+      ]
+      agentResultsRef.current = [
+        ...agentResultsRef.current.filter((entry) => entry.toolCallId !== payload.toolCall.id),
+        resultEntry,
+      ]
+      // The main process already streams an `observe` step with the result.
+      // Keep this handler to accumulate structured calls/results for the
+      // final trace without duplicating that line.
     })
     return () => unsub()
   }, [isOpen])
@@ -732,6 +812,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         notify('Agent mode requires a non-private tab.', 'error')
         return
       }
+      if (isNewTab(activeTab.url)) {
+        notify('Agent mode requires a real page to work with. Navigate to a website first.', 'error')
+        return
+      }
 
       const rag = await retrieveRag(trimmed)
       const request = buildRequest(trimmed, baseMessages, rag?.context || undefined)
@@ -739,15 +823,21 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
 
       const assistantId = uid()
       const userMessage: ChatMessage = { id: uid(), role: 'user', content: trimmed }
+      const toolModeNote = currentModel.capabilities?.supportsTools === false ? ' · text tool protocol' : ''
       const assistantMessage: ChatMessage = {
         id: assistantId,
         role: 'assistant',
-        content: '',
+        content: `🤖 Starting agent${toolModeNote}…`,
         streaming: false,
         toolCalls: [],
         toolResults: [],
+        steps: [],
         sources: rag?.sources.length ? rag.sources : undefined,
       }
+
+      agentTraceRef.current = []
+      agentCallsRef.current = []
+      agentResultsRef.current = []
 
       setMessages([...baseMessages, userMessage, assistantMessage])
       setInput('')
@@ -763,15 +853,23 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           windowId: (await window.electronAPI.window.getInfo?.())?.id || 0,
         })
 
-        // Final response from agent
+        const finalToolCalls = agentCallsRef.current
+        const finalToolResults = agentResultsRef.current
+        const finalSteps = agentTraceRef.current
+        const finalContent = result.choices?.[0]?.message?.content
+
+        // Final response plus the complete execution trace. Keeping the trace
+        // on the message makes the run reviewable after the live panel hides.
         setMessages((current) =>
           current.map((message) =>
             message.id === assistantId
               ? {
                   ...message,
-                  content: result.choices?.[0]?.message?.content || 'Agent completed.',
-                  toolCalls: result.choices?.[0]?.message?.toolCalls || [],
-                  toolResults: result.choices?.[0]?.message?.toolResults || [],
+                  streaming: false,
+                  content: finalContent || 'Agent completed.',
+                  toolCalls: finalToolCalls,
+                  toolResults: finalToolResults,
+                  steps: finalSteps,
                 }
               : message
           )
@@ -786,6 +884,9 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                   streaming: false,
                   error: message,
                   content: entry.content || `Agent error: ${message}`,
+                  toolCalls: agentCallsRef.current,
+                  toolResults: agentResultsRef.current,
+                  steps: agentTraceRef.current,
                 }
               : entry
           )
@@ -806,11 +907,13 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       setPendingToolCalls((prev) => prev.filter((p) => p.toolCall.id !== toolCallId))
       // Tell the main process so the waiting agent loop resumes (or aborts) and
       // persist the decision when the user chose "Always allow/deny".
-      void window.electronAPI.ai
+      window.electronAPI.ai
         .approveTool(toolCallId, approved, remember, pending?.origin, pending?.toolCall.function.name)
-        .catch(() => undefined)
+        .catch((error) => {
+          notify(`Failed to send approval: ${errorText(error)}`, 'error')
+        })
     },
-    [pendingToolCalls]
+    [pendingToolCalls, notify]
   )
 
   const clearChat = useCallback(() => {
@@ -1059,9 +1162,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
             <Icon name="plus" size={15} />
           </button>
           <button
-            className={`icon-btn ${agentMode ? 'active' : ''}`}
+            className={`icon-btn ${agentMode ? 'active' : ''} ${agentRunning ? 'agent-running' : ''}`}
             onClick={() => setAgentMode((v) => !v)}
             title={agentMode ? 'Disable agent mode (autonomous browsing)' : 'Enable agent mode (autonomous browsing)'}
+            disabled={agentRunning}
           >
             <Icon name={agentMode ? 'bot' : 'bot'} size={15} />
           </button>
@@ -1159,6 +1263,11 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               {tool.function.name}
             </span>
           ))}
+          {currentModel?.capabilities.supportsTools === false && (
+            <span className="ai-agent-tool-chip warning" title="Native tool calls are unavailable; Ariadne recovers them from the model's text output">
+              Text protocol
+            </span>
+          )}
         </div>
       )}
 
@@ -1182,10 +1291,13 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                   <option value="">Not set</option>
                   {models.map((model) => (
                     <option key={model.id} value={model.id}>
-                      {model.name} ({model.provider})
+                      {model.name} ({model.provider}){model.capabilities?.supportsTools === false ? ' ⚠' : ' 🔧'}
                     </option>
                   ))}
                 </select>
+                {slots[slot.id] && models.find(m => m.id === slots[slot.id])?.capabilities.supportsTools === false && (
+                  <span className="ai-slot-warning" title="This model does not advertise native tool calling; agent mode will use the text tool protocol">Text tool protocol</span>
+                )}
               </div>
             ))}
           </label>
@@ -1518,6 +1630,12 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
             <span className="ai-agent-steps-title">
               <Icon name="bot" size={12} /> Agent working…
             </span>
+            {activeTab && (
+              <span className="ai-agent-steps-tab" title={activeTab.url}>
+                <Icon name="external" size={10} />
+                {activeTab.title || activeTab.url}
+              </span>
+            )}
           </div>
           <div className="ai-agent-steps-list">
             {agentSteps.map((step, index) => (
@@ -1622,37 +1740,21 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               )}
               {message.streaming && <span className="ai-caret" />}
             </div>
-            {message.toolCalls && message.toolCalls.length > 0 && (
-              <div className="ai-tool-calls">
-                {message.toolCalls.map((tc, idx) => (
-                  <div key={idx} className="ai-tool-call">
-                    <div className="ai-tool-call-name">{tc.function.name}</div>
-                    <div className="ai-tool-call-args">{tc.function.arguments}</div>
-                  </div>
-                ))}
-              </div>
-            )}
-            {message.toolResults && message.toolResults.length > 0 && (
-              <div className="ai-tool-results">
-                {message.toolResults.map((tr, idx) => (
-                  <div key={idx} className={`ai-tool-result ${tr.success ? 'success' : 'error'}`}>
-                    <div className="ai-tool-result-status">
-                      {tr.success ? (
-                        <Icon name="check" size={12} />
-                      ) : (
-                        <Icon name="alert" size={12} />
-                      )}
-                      <span>Tool result</span>
-                    </div>
-                    {Boolean(tr.result) && (
-                      <pre className="ai-tool-result-data">{JSON.stringify(tr.result, null, 2).slice(0, 2000)}</pre>
-                    )}
-                    {tr.error && (
-                      <div className="ai-tool-result-error">{tr.error}</div>
-                    )}
-                  </div>
-                ))}
-              </div>
+            {message.steps && message.steps.length > 0 ? (
+              <AgentTrace
+                steps={message.steps}
+                toolCalls={message.toolCalls}
+                toolResults={message.toolResults}
+              />
+            ) : (
+              <>
+                {message.toolCalls && message.toolCalls.length > 0 && (
+                  <ToolCallList calls={message.toolCalls} />
+                )}
+                {message.toolResults && message.toolResults.length > 0 && (
+                  <ToolResultList results={message.toolResults} />
+                )}
+              </>
             )}
             {message.sources && message.sources.length > 0 && (
               <div className="ai-sources">
@@ -1696,7 +1798,11 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               }
             }
           }}
-          placeholder={currentModel ? 'Ask about this page…' : 'Configure a model to start'}
+          placeholder={
+            !currentModel
+              ? 'Configure a model to start'
+              : 'Ask about this page…'
+          }
           rows={2}
           disabled={loading}
         />
@@ -1704,6 +1810,9 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           <span className="ai-composer-hint">
             <kbd>Enter</kbd> send · <kbd>Shift</kbd> <kbd>Enter</kbd> newline
             {agentMode && <span className="ai-agent-hint"> · Agent mode</span>}
+            {agentMode && currentModel?.capabilities.supportsTools === false && (
+              <span className="ai-agent-warning"> · Text tool protocol</span>
+            )}
           </span>
           {loading || agentRunning ? (
             <button className="danger-btn small" onClick={() => void stopGeneration()}>

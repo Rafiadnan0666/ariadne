@@ -38,6 +38,12 @@ import {
 import { researchStore } from '../research/store';
 import { personalityVault } from '../personality/vault';
 import { log } from '../safe-logger';
+import {
+  mergeToolCalls,
+  parseToolCallsInContent,
+  singleArgMapFromTools,
+  type ParsedToolCall,
+} from '../../shared/tool-calls';
 
 const REGISTRY_FILE = 'ai-providers.json';
 const USAGE_FILE = 'ai-usage.json';
@@ -51,6 +57,41 @@ interface ActiveRequestContext {
   startTime: number;
   toolContext?: AgentToolContext;
 }
+
+/**
+ * Some OpenAI-compatible endpoints advertise tool support but reject the
+ * `tools` field. When that happens the agent loop retries in text-protocol
+ * mode, where the model writes JSON tool calls in its message.
+ */
+function isToolSupportError(error: unknown): boolean {
+  const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  if (!message) return false;
+  const mentionsTools =
+    message.includes('tool') ||
+    message.includes('function call') ||
+    message.includes('function_call') ||
+    message.includes('function calling');
+  if (!mentionsTools) return false;
+  return (
+    message.includes('not support') ||
+    message.includes('unsupported') ||
+    message.includes('does not support') ||
+    message.includes('not enabled') ||
+    message.includes('disabled') ||
+    message.includes('not available') ||
+    message.includes('unknown') ||
+    message.includes('invalid') ||
+    message.includes('unrecognized') ||
+    message.includes('400') ||
+    message.includes('422')
+  );
+}
+
+const TEXT_TOOL_PROTOCOL = `TEXT TOOL PROTOCOL (fallback when native tool calling is unavailable)
+If native tool calls are not available, write tool calls as one JSON object per line, exactly like this:
+{"tool":"search","args":{"query":"current population of Japan"}}
+{"tool":"open_tabs","args":{"urls":["https://example.com"],"background":true}}
+After the tools run, the results appear in the conversation. Continue with the next call or write the final answer. Never wrap a tool call in Markdown fences and never invent tool names or parameter names.`;
 
 export class ProviderRegistry {
   private providers = new Map<string, ProviderAdapter>();
@@ -696,15 +737,47 @@ export class ProviderRegistry {
       content: `You are Ariadne, an autonomous research and browsing agent with vision. Today is ${new Date().toDateString()}.
 You drive real Chromium tabs, read pages, fill forms on the user's behalf, and produce citation-rich research in a local workspace.
 
-Available tools: ${AGENT_TOOLS.map(t => t.function.name).join(', ')}
-User policy: ${permissionSummary}
+AVAILABLE TOOLS — USE EXACT PARAMETER NAMES:
+- navigate({ "url": "https://..." }) — go to URL or search query in CURRENT tab only
+- search({ "query": "search terms" }) — search web, returns links + snippets directly
+- open_tabs({ "urls": ["https://...", "https://..."], "background": true }) — OPEN MULTIPLE TABS AT ONCE (use this for research!)
+- list_tabs({}) — list all open tabs with IDs
+- switch_tab({ "tabId": "tab-id" }) — switch agent target to another tab
+- extract({ "tabId": "tab-id" }) — read page content from specific tab
+- retrieve({ "query": "search terms" }) — retrieve relevant passages from cross-tab context store (RAG)
+- screenshot({ "selector": "..." }) — capture page image
+- find({ "text": "..." }) — find text on page
+- click({ "selector": "..." }) — click element
+- type({ "selector": "...", "text": "..." }) — type into input
+- select({ "selector": "...", "value": "..." }) — select dropdown option
+- check({ "selector": "..." }) — check checkbox/radio
+- submit({ "selector": "..." }) — submit form
+- scroll({ "direction": "down" }) — scroll page
+- wait({ "condition": "element", "selector": "..." }) — wait for element
+- read_session({}) — read workspace
+- update_summary({ "append": "..." }) — edit session summary
+- add_finding({ "title": "...", "body": "...", "sourceUrls": ["..."] }) — record finding
+- add_source({ "title": "...", "url": "..." }) — add reference
+- write_paper({ "title": "...", "sections": [...] }) — create paper
+- read_personality({}) — read local notes
+- request_user_action({ "reason": "..." }) — hand control to user
 
-MULTI-TAB RESEARCH (preferred workflow)
-- For a research question, use search first, then open_tabs with 3–6 promising result URLs. Each tab is a real page in the browser.
-- Read across tabs with extract({ tabId }). You can extract several tabs one after another without switching the visible tab.
-- Use switch_tab before click/type/select when the action belongs to another tab.
-- use list_tabs to recover tab ids. Do not re-open a URL that is already open.
-- Synthesize only after reading enough sources. Prefer primary sources, official docs and peer-reviewed work. When a page is blocked by a bot/human check, record that limitation and move to another source instead of looping.
+❌ WRONG: navigate({ "tabId": 1, "url": "..." }) — tabId is NOT a parameter of navigate!
+❌ WRONG: createTab, goBack, goForward, reload, closeTab, switchTab — DO NOT EXIST
+❌ WRONG: getPageText, getPageMarkdown, getDOM, findElements, getLinks, waitFor — DO NOT EXIST
+
+${TEXT_TOOL_PROTOCOL}
+
+CORRECT MULTI-TAB RESEARCH WORKFLOW:
+1. search({ "query": "your topic" }) — get result URLs
+2. open_tabs({ "urls": ["url1", "url2", "url3", "url4"] }) — open 4+ tabs at once
+3. extract({ "tabId": "tab-id-from-list_tabs" }) — read each tab; extraction indexes it for retrieval
+4. retrieve({ "query": "specific evidence you need" }) — search across every page extracted so far
+5. switch_tab({ "tabId": "..." }) — if you need to click/type on another tab
+6. add_source({ "title": "...", "url": "..." }) — save each source
+7. write_paper({ "title": "...", "sections": [...] }) — write the paper
+
+User policy: ${permissionSummary}
 
 WORKSPACE (editable by user and by you)
 - read_session first if you will modify the workspace.
@@ -712,23 +785,17 @@ WORKSPACE (editable by user and by you)
 - add_finding records evidence on //ariadne/session/findings.
 - update_summary edits //ariadne/session/summary. Append unless the user explicitly asks for a rewrite; never silently erase their prose.
 - write_paper creates or updates an editable paper with sections, abstract and citation style. Cite with [[cite:id]] tokens; Ariadne renders them and builds the bibliography.
-- If the user asks for a paper, report, essay or literature review, you must call write_paper and populate real sections before you finish. Do not paste the whole paper into chat only.
-- A paper should read like a real academic manuscript: focused thesis, evidence, counterarguments, precise citations, and a conclusion. Do not invent sources or DOIs.
+- If the user asks for a paper, report, essay or literature review, you MUST call write_paper and populate real sections before you finish. Do not paste the whole paper into chat only.
 
 LOGINS AND HUMAN CHECKS
 - You must NEVER type a password, one-time code, or account credential, and never submit a login/sign-up/authentication form. This is enforced at runtime.
 - If a login, CAPTCHA, payment confirmation, or identity check blocks progress, call request_user_action with clear instructions and stop. Do not attempt to bypass it.
 
-FILLING FORMS FROM PERSONALITY
-- Use the personality vault below for name, contact details, work history, preferences and reusable answers.
-- Match the question to the closest stored answer and adapt it honestly. Use type/select/check for fields. Do not fabricate experience, education, authorization, or dates.
-- Submit only when the user has enabled form submission. If submission is disabled, fill the form and tell the user it is ready for review.
-
 RULES
 1. NEVER call the same tool with identical arguments twice. Duplicates are rejected automatically.
 2. Before each call ask: "Do I already have enough to answer?" If yes, write the final answer.
 3. search returns result links and snippets directly. Do not extract the search page again.
-4. If an action fails, change approach once (different query, engine, selector)
+4. If an action fails, change approach once (different query, engine, selector).
 5. Do not repeat a plan announcement. Either call a tool or finish.
 6. Finish with a direct written answer, not with another plan. Mention blocked sources and what the user can do next.
 7. You may open several background tabs; this is expected for research, not a reason to stop.
@@ -749,6 +816,28 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     const callSignatures = new Map<string, number>();
     let lastAssistantText = '';
     let consecutiveBlockedSteps = 0;
+    let emptyResponseRetries = 0;
+
+    // Native tool calls are preferred, but many proxies/models either omit the
+    // capability flag or reject the `tools` field. Both cases fall back to the
+    // text protocol instead of failing the whole agent run.
+    const toolNames = new Set(AGENT_TOOLS.map((tool) => tool.function.name));
+    const singleArgKeys = singleArgMapFromTools(AGENT_TOOLS);
+    let useNativeTools = model.capabilities?.supportsTools !== false;
+
+    // executeWithRetry records usage for every provider call. Do not record the
+    // accumulated total again here or the usage dashboard double-counts agent
+    // steps.
+    const accumulateUsage = (usage: TokenUsage | undefined): void => {
+      if (!usage) return;
+      accumulatedUsage = accumulatedUsage
+        ? {
+            promptTokens: accumulatedUsage.promptTokens + usage.promptTokens,
+            completionTokens: accumulatedUsage.completionTokens + usage.completionTokens,
+            totalTokens: accumulatedUsage.totalTokens + usage.totalTokens,
+          }
+        : usage;
+    };
 
     const signatureOf = (toolCall: ToolCall): string => {
       const raw = toolCall.function.arguments || '{}';
@@ -762,15 +851,58 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     };
 
     const finalize = (content: string, finishReason = 'stop'): ChatCompletionResponse => {
-      if (accumulatedUsage) {
-        this.recordUsage(provider.config.id, modelId, accumulatedUsage, model, Date.now() - startTime);
-      }
       return {
         id: `agent-${Date.now()}`,
         model: modelId,
         choices: [{ index: 0, message: { role: 'assistant', content }, finishReason }],
         usage: accumulatedUsage,
       };
+    };
+
+    const asText = (content: ChatMessage['content']): string =>
+      typeof content === 'string'
+        ? content
+        : content.map((part) => (part.type === 'text' ? part.text : '[image]')).join('\n');
+
+    // Text-protocol endpoints reject assistant.tool_calls and tool-role
+    // messages. Rewrite the canonical history into plain role/content pairs so
+    // the model can still see what it called and what came back.
+    const textModeMessages = (history: ChatMessage[]): ChatMessage[] => {
+      const namesById = new Map<string, string>();
+      for (const entry of history) {
+        if (entry.role === 'assistant' && entry.toolCalls) {
+          for (const toolCall of entry.toolCalls) namesById.set(toolCall.id, toolCall.function.name);
+        }
+      }
+
+      return history.map((entry) => {
+        if (entry.role === 'assistant' && entry.toolCalls && entry.toolCalls.length > 0) {
+          const text = asText(entry.content).trim();
+          const calls = entry.toolCalls
+            .map((toolCall) => {
+              let args: unknown = {};
+              try {
+                args = JSON.parse(toolCall.function.arguments || '{}');
+              } catch {
+                args = toolCall.function.arguments;
+              }
+              return JSON.stringify({ tool: toolCall.function.name, args });
+            })
+            .join('\n');
+          return {
+            role: 'assistant',
+            content: [text, calls].filter(Boolean).join('\n\n'),
+          };
+        }
+        if (entry.role === 'tool') {
+          const name = entry.toolCallId ? namesById.get(entry.toolCallId) : undefined;
+          return {
+            role: 'user',
+            content: `Tool result${name ? ` for ${name}` : ''}:\n${asText(entry.content)}`,
+          };
+        }
+        return entry;
+      });
     };
 
     while (steps < stepBudget) {
@@ -780,14 +912,28 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
       // with a usable response instead of a stream of tool calls.
       const nearStepLimit = steps >= stepBudget - 1;
 
-      // Get model response with tools
+      // Get model response with tools, or with the text protocol when the
+      // provider/model cannot accept native tools.
+      const requestMessages = useNativeTools ? messages : textModeMessages(messages);
+      if (!useNativeTools && nearStepLimit) {
+        requestMessages.push({
+          role: 'system',
+          content: 'Step limit reached. Do not call any tools. Write the final answer now using the evidence already gathered.',
+        });
+      }
+
       const agentRequest: ChatCompletionRequest = {
         ...request,
         model: modelId,
-        messages,
-        tools: AGENT_TOOLS,
-        toolChoice: nearStepLimit ? 'none' : 'auto',
+        messages: requestMessages,
+        tools: useNativeTools ? AGENT_TOOLS : undefined,
+        toolChoice: useNativeTools ? (nearStepLimit ? 'none' : 'auto') : undefined,
       };
+      if (useNativeTools) {
+        log.log('[Agent] Sending request with tools:', AGENT_TOOLS.map((t) => t.function.name));
+      } else {
+        log.log('[Agent] Sending request in text tool-protocol mode');
+      }
 
       onStep({ type: 'plan', content: `Step ${steps}: Thinking...` });
 
@@ -795,20 +941,75 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
       try {
         response = await this.executeWithRetry(provider, agentRequest, provider.config, model, startTime);
       } catch (error) {
+        if (useNativeTools && isToolSupportError(error)) {
+          useNativeTools = false;
+          steps = Math.max(0, steps - 1);
+          onStep({
+            type: 'plan',
+            content: 'Native tool calling was rejected by the provider. Retrying with the text tool protocol.',
+          });
+          log.warn('[Agent] Native tools rejected; switching to text protocol:', error);
+          continue;
+        }
         return this.handleErrorAndFallback(error, agentRequest, modelId, startTime);
       }
 
       const choice = response.choices[0];
       const message = choice.message;
-      if (typeof message.content === 'string' && message.content.trim()) {
-        lastAssistantText = message.content.trim();
-      }
-      messages.push(message);
+      accumulateUsage(response.usage);
 
-      if (message.toolCalls && message.toolCalls.length > 0) {
+      // Recover tool calls embedded in the assistant text. This is the path
+      // that makes local proxies and models with missing capability metadata
+      // work: their JSON call becomes a real tool execution, not an answer.
+      const parsed = parseToolCallsInContent(message.content, {
+        knownTools: toolNames,
+        singleArgKeys,
+        allowUnknown: true,
+        idPrefix: 'text',
+      });
+      if (parsed.hadToolCalls && typeof message.content === 'string') {
+        message.content = parsed.text;
+      }
+
+      // Accept native calls even in text mode: a few proxies omit tool support
+      // from metadata but still return structured calls.
+      const recoveredCalls = message.toolCalls;
+      const toolCalls: ParsedToolCall[] = nearStepLimit
+        ? []
+        : mergeToolCalls(recoveredCalls, parsed.toolCalls);
+
+      if (toolCalls.length > 0) {
+        message.toolCalls = toolCalls;
+      } else {
+        delete message.toolCalls;
+      }
+
+      log.log(
+        '[Agent] Model response:',
+        JSON.stringify({
+          content: asText(message.content).slice(0, 200),
+          toolCalls: toolCalls.map((toolCall) => ({
+            name: toolCall.function.name,
+            args: toolCall.function.arguments,
+          })),
+          textProtocol: !useNativeTools,
+          parsedFromText: parsed.hadToolCalls,
+        })
+      );
+
+      const visibleText = asText(message.content).trim();
+      if (visibleText) {
+        lastAssistantText = visibleText;
+        if (toolCalls.length > 0) {
+          onStep({ type: 'plan', content: visibleText.slice(0, 600) });
+        }
+      }
+
+      if (toolCalls.length > 0) {
+        messages.push(message);
         let blockedThisStep = 0;
-        // Execute tool calls
-        for (const toolCall of message.toolCalls) {
+
+        for (const toolCall of toolCalls) {
           const signature = signatureOf(toolCall);
           const timesCalled = callSignatures.get(signature) ?? 0;
 
@@ -832,15 +1033,16 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
           const toolResult = await this.executeToolCall(toolCall, context);
           onToolCall(toolCall, toolResult);
 
-          // Add tool result to conversation
-          const hasImage = toolResult.success && toolResult.result && (toolResult.result as any).dataUrl;
+          const resultValue =
+            toolResult.result === undefined ? { ok: true } : toolResult.result;
+          const hasImage = toolResult.success && resultValue && (resultValue as any).dataUrl;
           const toolContent = toolResult.success
             ? (hasImage
               ? [
-                  { type: 'text', text: JSON.stringify({ ...(toolResult.result as any), dataUrl: undefined }) },
-                  { type: 'image_url', image_url: { url: (toolResult.result as any).dataUrl, detail: 'low' } },
+                  { type: 'text', text: JSON.stringify({ ...(resultValue as any), dataUrl: undefined }) },
+                  { type: 'image_url', image_url: { url: (resultValue as any).dataUrl, detail: 'low' } },
                 ]
-              : JSON.stringify(toolResult.result))
+              : JSON.stringify(resultValue))
             : 'Error: ' + toolResult.error;
           messages.push({
             role: 'tool',
@@ -848,25 +1050,32 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
             content: toolContent as any,
           });
 
-          onStep({ type: 'observe', content: toolResult.success
-            ? `Result: ${JSON.stringify(toolResult.result).slice(0, 200)}`
-            : `Error: ${toolResult.error}` });
+          onStep({
+            type: 'observe',
+            content: toolResult.success
+              ? `Result: ${JSON.stringify(resultValue).slice(0, 200)}`
+              : `Error: ${toolResult.error}`,
+          });
 
           // Hand control back to the user for logins/CAPTCHAs instead of
           // letting the model keep probing an authentication form.
-          const handoff = toolResult.success && toolResult.result && (toolResult.result as Record<string, unknown>).handoff === true
-            ? toolResult.result as Record<string, unknown>
-            : null;
+          const handoff =
+            toolResult.success && toolResult.result && (toolResult.result as Record<string, unknown>).handoff === true
+              ? (toolResult.result as Record<string, unknown>)
+              : null;
           if (handoff) {
             const reason = String(handoff.reason || 'The user needs to complete this step.');
             const url = handoff.url ? `\n\nOpen: ${String(handoff.url)}` : '';
-            return finalize(`I've paused here because this step needs you.\n\n${reason}${url}\n\nWhen you're done, tell me to continue and I'll pick up from the current page.`);
+            return finalize(
+              `I've paused here because this step needs you.\n\n${reason}${url}\n\nWhen you're done, tell me to continue and I'll pick up from the current page.`
+            );
           }
         }
 
         // Two full steps of nothing but duplicate calls means the model is
         // looping. Stop and return the last thing it actually said.
-        consecutiveBlockedSteps = blockedThisStep === message.toolCalls.length ? consecutiveBlockedSteps + 1 : 0;
+        consecutiveBlockedSteps =
+          blockedThisStep === toolCalls.length ? consecutiveBlockedSteps + 1 : 0;
         if (consecutiveBlockedSteps >= 2) {
           return finalize(
             lastAssistantText ||
@@ -874,23 +1083,23 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
           );
         }
 
-        // Continue loop for next action
+        emptyResponseRetries = 0;
         continue;
       }
 
-      // No tool calls, we're done
-      if (accumulatedUsage === undefined && response.usage) {
-        accumulatedUsage = response.usage;
-      } else if (response.usage) {
-        accumulatedUsage = {
-          promptTokens: accumulatedUsage!.promptTokens + response.usage.promptTokens,
-          completionTokens: accumulatedUsage!.completionTokens + response.usage.completionTokens,
-          totalTokens: accumulatedUsage!.totalTokens + response.usage.totalTokens,
-        };
-      }
-
-      if (accumulatedUsage) {
-        this.recordUsage(provider.config.id, modelId, accumulatedUsage, model, Date.now() - startTime);
+      const finalText = asText(message.content).trim();
+      if (!finalText && emptyResponseRetries < 1) {
+        // Some reasoning models emit an empty assistant turn after a tool
+        // result. Nudge once instead of showing "(The model returned an empty
+        // response.)" to the user.
+        emptyResponseRetries++;
+        messages.push({
+          role: 'system',
+          content:
+            'Your previous response was empty. Either call a tool that moves the task forward or write the final answer for the user now.',
+        });
+        onStep({ type: 'observe', content: 'Empty model response; asking for the final answer once more.' });
+        continue;
       }
 
       return {

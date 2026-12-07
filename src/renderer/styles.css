@@ -215,6 +215,15 @@ kbd {
   color: var(--accent);
 }
 
+.icon-btn.agent-running {
+  animation: agent-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes agent-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--accent-soft); }
+  50% { box-shadow: 0 0 0 6px transparent; }
+}
+
 .icon-badge {
   position: absolute;
   top: 1px;
@@ -2311,6 +2320,59 @@ body.resizing-horizontal * {
   margin-top: 4px;
 }
 
+/* Completed agent run: collapsed trace attached to the answer */
+.ai-agent-trace {
+  margin-top: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.ai-agent-trace-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.ai-agent-trace-summary::-webkit-details-marker {
+  display: none;
+}
+.ai-agent-trace-summary::before {
+  content: '▸';
+  color: var(--text-tertiary);
+  font-size: 9px;
+  transition: transform 120ms ease;
+}
+.ai-agent-trace[open] > .ai-agent-trace-summary::before {
+  transform: rotate(90deg);
+}
+.ai-agent-trace-summary:hover {
+  color: var(--text-primary);
+}
+.ai-agent-trace-count {
+  margin-left: auto;
+  color: var(--text-tertiary);
+  font-size: 10px;
+}
+.ai-agent-trace-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 8px 8px;
+}
+.ai-agent-trace-body .ai-tool-calls,
+.ai-agent-trace-body .ai-tool-results {
+  margin-top: 0;
+}
+.ai-agent-trace-body .ai-agent-steps-list {
+  max-height: 240px;
+}
+
 /* Agent approval */
 .ai-agent-approval {
   margin: 8px 0;
@@ -2511,6 +2573,37 @@ body.resizing-horizontal * {
   white-space: nowrap;
 }
 
+.ai-agent-tool-chip.warning {
+  border-color: color-mix(in srgb, var(--warn) 50%, transparent);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.ai-slot-warning {
+  display: block;
+  margin-top: 4px;
+  padding: 2px 6px;
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+  border-radius: 4px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 9px;
+  font-weight: 500;
+}
+
+.ai-agent-hint {
+  color: var(--accent);
+}
+
+.ai-agent-warning {
+  color: var(--warn);
+  font-size: 10px;
+}
+
+.ai-composer-hint .ai-agent-warning {
+  margin-left: 4px;
+}
+
 /* Agent steps */
 .ai-agent-steps {
   padding: 8px 12px;
@@ -2521,11 +2614,27 @@ body.resizing-horizontal * {
 .ai-agent-steps-header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
   margin-bottom: 6px;
   color: var(--text-secondary);
   font-size: 10px;
   font-weight: 600;
+}
+
+.ai-agent-steps-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 180px;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-dark);
+  color: var(--text-tertiary);
+  font-size: 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ai-agent-steps-list {

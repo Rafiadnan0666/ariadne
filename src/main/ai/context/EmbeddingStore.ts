@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { app } from 'electron';
 import { log } from '../../safe-logger';
+import { rankTextChunks } from '../../../shared/retrieval';
 
 // Simple vector storage using cosine similarity
 // Note: For production, use a proper vector DB. This is a lightweight implementation.
@@ -16,6 +17,7 @@ export interface ContextChunk {
   embedding: number[]; // Vector representation
   tokenCount: number;
   timestamp: number;
+  score?: number; // Similarity score (0-1)
 }
 
 export interface EmbeddingProviderConfig {
@@ -100,29 +102,17 @@ export class EmbeddingStore {
     return id;
   }
 
-  // Retrieve most relevant chunks based on query
-  // Returns up to maxChunks most similar chunks
+  // Retrieve most relevant chunks based on the query. Scores are normalized to
+  // 0..1 so callers can apply a minScore threshold. This is a local BM25-style
+  // ranker, not a network embedding call, so it works offline and instantly.
   async retrieve(query: string, tabIds?: string[], maxChunks: number = 10): Promise<ContextChunk[]> {
-    // In a real implementation, this would:
-    // 1. Generate embedding for the query
-    // 2. Compute similarity to all chunks
-    // 3. Return top-k by similarity
-    
-    // For now, return chunks that match keywords in content
-    // In Phase 4, this will use actual embedding provider
-    const relevantChunks = Array.from(this.chunks.values())
-      .filter(chunk => {
-        if (tabIds && !tabIds.includes(chunk.tabId)) return false;
-        return this.keywordMatch(query, chunk.content);
-      })
-      .sort((a, b) => {
-        const aScore = this.keywordMatch(query, a.content) ? 1 : 0;
-        const bScore = this.keywordMatch(query, b.content) ? 1 : 0;
-        return bScore - aScore;
-      })
-      .slice(0, maxChunks);
-
-    return relevantChunks;
+    const candidates = Array.from(this.chunks.values()).filter(
+      (chunk) => !tabIds || tabIds.includes(chunk.tabId)
+    );
+    return rankTextChunks(query, candidates, maxChunks).map(({ chunk, score }) => ({
+      ...chunk,
+      score,
+    }));
   }
 
   // Chunk content into smaller pieces for better retrieval
@@ -183,14 +173,6 @@ export class EmbeddingStore {
     // In production, call embedding API
     const hash = this.simpleHash(text);
     return Array.from({ length: 1536 }, (_, i) => (hash + i) % 1000 / 1000);
-  }
-
-  // In-memory keyword matching
-  private keywordMatch(query: string, content: string): boolean {
-    const queryWords = query.toLowerCase().split(/\s+/);
-    const contentLower = content.toLowerCase();
-    const matchCount = queryWords.filter(w => contentLower.includes(w)).length;
-    return matchCount >= Math.max(1, Math.ceil(queryWords.length * 0.3));
   }
 
   // Simple hash function for vector generation

@@ -11,6 +11,6 @@
     "rootDir": ".",
     "types": ["node"]
   },
-  "include": ["tests/**/*", "src/context/**/*"],
+  "include": ["tests/**/*", "src/context/**/*", "src/shared/**/*"],
   "exclude": ["node_modules", "dist", "dist-tests"]
 }
