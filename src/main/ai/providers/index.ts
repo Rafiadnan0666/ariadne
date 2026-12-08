@@ -1,10 +1,23 @@
-import { ProviderConfig, ProviderType } from '../types';
+import { ProviderConfig, ProviderType, ModelMetadata } from '../types';
 import { ProviderAdapter } from '../provider';
 import { OpenAIProvider } from './openai';
 import { AnthropicProvider } from './anthropic';
 import { NineRouterProvider } from './ninerouter';
 import { LMStudioProvider } from './lmstudio';
 import { CustomProvider, CustomAdapterConfig } from './custom';
+
+async function fetchJson<T>(url: string, timeout = 3000): Promise<T | null> {
+  try {
+    const controller = new AbortController();
+    const id = setTimeout(() => controller.abort(), timeout);
+    const res = await fetch(url, { signal: controller.signal });
+    clearTimeout(id);
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
 
 function isOllamaUrl(url: string): boolean {
   try {
@@ -102,6 +115,72 @@ export function getDefaultConfig(type: ProviderType): Partial<ProviderConfig> {
     custom: { timeout: 60000 },
   };
   return defaults[type];
+}
+
+export async function detectOllama(baseUrl = 'http://localhost:11434'): Promise<{ available: boolean; models?: string[] }> {
+  const tags = await fetchJson<{ models: Array<{ name: string }> }>(`${baseUrl}/api/tags`, 5000);
+  if (tags?.models?.length) {
+    return { available: true, models: tags.models.map(m => m.name) };
+  }
+  return { available: false };
+}
+
+export async function autoDetectProviders(): Promise<ProviderConfig[]> {
+  const configs: ProviderConfig[] = [];
+
+  // Check Ollama (highest priority for local)
+  const ollama = await detectOllama();
+  if (ollama.available) {
+    const models: ModelMetadata[] = (ollama.models || []).map(name => ({
+      id: name,
+      name,
+      provider: 'ollama-auto',
+      capabilities: { contextWindow: 4096, supportsVision: false, supportsTools: false, supportsStreaming: true },
+    }));
+    configs.push({
+      id: 'ollama-auto',
+      name: 'Ollama (auto-detected)',
+      type: 'ollama',
+      baseUrl: 'http://localhost:11434',
+      enabled: true,
+      models,
+      defaultModel: ollama.models?.[0],
+      timeout: 120000,
+      apiKeyRefs: [],
+      allowedFallback: false,
+      fallbackPriority: 1,
+      maxRetries: 2,
+      healthCheckInterval: 300000,
+    });
+  }
+
+  // Check LM Studio
+  const lmStudio = await fetchJson<{ data: Array<{ id: string }> }>('http://localhost:1234/v1/models', 3000);
+  if (lmStudio?.data?.length) {
+    const models: ModelMetadata[] = lmStudio.data.map(m => ({
+      id: m.id,
+      name: m.id,
+      provider: 'lmstudio-auto',
+      capabilities: { contextWindow: 4096, supportsVision: false, supportsTools: false, supportsStreaming: true },
+    }));
+    configs.push({
+      id: 'lmstudio-auto',
+      name: 'LM Studio (auto-detected)',
+      type: 'lmstudio',
+      baseUrl: 'http://localhost:1234/v1',
+      enabled: true,
+      models,
+      defaultModel: lmStudio.data[0].id,
+      timeout: 120000,
+      apiKeyRefs: [],
+      allowedFallback: false,
+      fallbackPriority: 2,
+      maxRetries: 2,
+      healthCheckInterval: 300000,
+    });
+  }
+
+  return configs;
 }
 
 export type { ProviderConfig, ProviderType } from '../types';

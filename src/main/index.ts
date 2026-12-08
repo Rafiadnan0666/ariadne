@@ -1,3 +1,5 @@
+// Must stay first: config stores and the AI registry read userData at import.
+import './profile'
 import { autoUpdater } from 'electron-updater'
 import { log } from './safe-logger'
 import {
@@ -131,16 +133,6 @@ getAdBlockAllowlist,
   removeAdBlockAllowlistSite,
   downloadAndParseLists,
 } from './security'
-
-// Tests and portable runs can point at an isolated profile. This must happen
-// before electron-store (and Chromium) resolve the userData directory.
-if (process.env.ARIADNE_USER_DATA) {
-  try {
-    app.setPath('userData', path.resolve(process.env.ARIADNE_USER_DATA))
-  } catch (error) {
-    log.error('[Ariadne] Could not set userData path:', error)
-  }
-}
 
 // Use a custom disk cache directory to avoid Windows permission issues
 // ("Access is denied" when Chromium tries to move the default cache directory)
@@ -2799,7 +2791,15 @@ function registerIpc(): void {
   handle('ai:system-prompt:get', async () => aiSystem.getSystemPrompt())
   handle('ai:system-prompt:set', async (_event, prompt) => aiSystem.setSystemPrompt(prompt))
   handle('ai:chat:complete', async (_event, request) => aiSystem.getRegistry().chatCompletion(request))
-  handle('ai:chat:cancel', async () => aiSystem.cancelChat())
+  handle('ai:chat:cancel', async () => {
+    // Stop also releases any tool approval the agent is waiting on; otherwise
+    // the run stays alive until the two-minute approval timeout.
+    for (const resolve of pendingAgentApprovals.values()) {
+      resolve(false)
+    }
+    pendingAgentApprovals.clear()
+    aiSystem.cancelChat()
+  })
   handle('ai:usage', async (_event, providerId?: string, since?: number) => aiSystem.getRegistry().getUsageHistory(providerId, since))
   handle('ai:usage-total', async (_event, since?: number) => aiSystem.getRegistry().getTotalUsage(since))
 

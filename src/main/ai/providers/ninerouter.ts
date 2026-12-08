@@ -89,12 +89,22 @@ export class NineRouterProvider extends BaseProvider {
   }
 
   protected transformResponseMessage(msg: any): any {
-    const message: any = { role: msg.role, content: msg.content || '' };
+    // Reasoning models can put the visible answer or the tool call in
+    // reasoning_content while leaving content empty. The custom adapter does
+    // this normalization; 9Router-backed models need the same treatment.
+    const content =
+      (msg.content !== undefined && msg.content !== null && msg.content !== ''
+        ? msg.content
+        : undefined) ??
+      msg.reasoning ??
+      msg.reasoning_content ??
+      '';
+    const message: any = { role: msg.role || 'assistant', content };
     if (msg.tool_calls) {
       message.toolCalls = msg.tool_calls.map((tc: any) => ({
         id: tc.id,
         type: 'function',
-        function: { name: tc.function.name, arguments: tc.function.arguments },
+        function: { name: tc.function?.name, arguments: tc.function?.arguments ?? '' },
       }));
     }
     return message;
@@ -112,7 +122,13 @@ export class NineRouterProvider extends BaseProvider {
           index: choice.index,
           delta: {
             role: choice.delta?.role,
-            content: choice.delta?.content,
+            content:
+              choice.delta?.content ||
+              choice.delta?.reasoning ||
+              choice.delta?.reasoning_content ||
+              choice.text ||
+              choice.reasoning ||
+              '',
             toolCalls: choice.delta?.tool_calls?.map((tc: any) => ({
               id: tc.id,
               type: 'function',

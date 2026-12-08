@@ -8,6 +8,7 @@ import { embeddingStore, EmbeddingStore } from './context/EmbeddingStore';
 import { sessionContext, SessionContext, RetrievalResult } from './context/SessionContext';
 import { agentStateManager, AgentSession } from './agent-state';
 import { ChatMessage } from './types';
+import { autoDetectProviders } from './providers';
 
 const store = new Store({ name: 'ai-config' }) as any;
 
@@ -23,8 +24,8 @@ export interface AIConfig {
 }
 
 const DEFAULT_CONFIG: AIConfig = {
-  // No provider is seeded: the user explicitly adds one, so the sidebar
-  // never advertises a placeholder model that cannot answer.
+  // Providers are auto-detected if available (Ollama, LM Studio), otherwise empty.
+  // User can manually add providers via the settings UI.
   providers: [],
   modelSlots: {
     fastBrowsing: '',
@@ -92,6 +93,24 @@ export class AISystem {
 
   private async initializeProviders(): Promise<void> {
     await this.registry.initialize();
+
+    // Auto-detect local providers if none configured
+    const hasEnabledProvider = this.config.providers.some(p => p.enabled);
+    if (!hasEnabledProvider) {
+      const detected = await autoDetectProviders();
+      for (const config of detected) {
+        try {
+          await this.registry.addProvider(config);
+          this.config.providers.push(config);
+        } catch (e) {
+          log.error(`[AI] Failed to add auto-detected provider ${config.id}:`, e);
+        }
+      }
+      if (detected.length > 0) {
+        this.saveConfig(this.config);
+      }
+    }
+
     for (const providerConfig of this.config.providers) {
       if (providerConfig.enabled) {
         try {

@@ -39,6 +39,7 @@ import { researchStore } from '../research/store';
 import { personalityVault } from '../personality/vault';
 import { log } from '../safe-logger';
 import {
+  looksLikeUnparsedToolCall,
   mergeToolCalls,
   parseToolCallsInContent,
   singleArgMapFromTools,
@@ -529,6 +530,12 @@ export class ProviderRegistry {
       this.recordUsage(provider.config.id, request.model, response.usage, model, Date.now() - startTime);
       return response;
     } catch (error) {
+      // A user-initiated Stop is final. Without this check the abort looked
+      // like an unknown retryable error and started a fresh request, so the
+      // agent kept running after the button was pressed.
+      if (provider instanceof BaseProvider && provider.wasCancelled()) {
+        throw error;
+      }
       const classification = this.classifyError(error);
       
       // Try key rotation first if rotatable
@@ -691,6 +698,12 @@ export class ProviderRegistry {
     if (!result) throw new Error(`Model ${modelId} not found or provider not enabled`);
 
     const { provider, model } = result;
+
+    // A previous user Stop may have left this provider cancelled; clear it so
+    // this run starts fresh (the abort itself already happened). Without this,
+    // every run after the first Stop would instantly return "Agent stopped."
+    if (provider instanceof BaseProvider) provider.clearCancellation();
+
     const startTime = Date.now();
     let accumulatedUsage: TokenUsage | undefined;
     let messages = [...request.messages];
@@ -817,6 +830,7 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     let lastAssistantText = '';
     let consecutiveBlockedSteps = 0;
     let emptyResponseRetries = 0;
+    let unparsedCallRetries = 0;
 
     // Native tool calls are preferred, but many proxies/models either omit the
     // capability flag or reject the `tools` field. Both cases fall back to the
@@ -908,6 +922,12 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     while (steps < stepBudget) {
       steps++;
 
+      // The user may have pressed Stop while a tool was running. End cleanly
+      // instead of starting another model request.
+      if (provider instanceof BaseProvider && provider.wasCancelled()) {
+        return finalize(lastAssistantText || 'Agent stopped.');
+      }
+
       // On the final two steps, force a text answer so the loop always ends
       // with a usable response instead of a stream of tool calls.
       const nearStepLimit = steps >= stepBudget - 1;
@@ -941,6 +961,9 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
       try {
         response = await this.executeWithRetry(provider, agentRequest, provider.config, model, startTime);
       } catch (error) {
+        if (provider instanceof BaseProvider && provider.wasCancelled()) {
+          return finalize('Agent stopped.');
+        }
         if (useNativeTools && isToolSupportError(error)) {
           useNativeTools = false;
           steps = Math.max(0, steps - 1);
@@ -1084,14 +1107,43 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         }
 
         emptyResponseRetries = 0;
+        unparsedCallRetries = 0;
         continue;
       }
 
       const finalText = asText(message.content).trim();
-      if (!finalText && emptyResponseRetries < 1) {
+
+      // A call the parser could not understand must never end the run as if it
+      // were the final answer. Ask once for a clean call, then continue.
+      if (unparsedCallRetries < 1 && looksLikeUnparsedToolCall(finalText, toolNames)) {
+        unparsedCallRetries++;
+        messages.push({ role: 'assistant', content: finalText });
+        messages.push({
+          role: 'system',
+          content:
+            'Your last message contained a tool call that could not be parsed. Do not explain it. ' +
+            'Reply with exactly one line per call: {"tool":"tool_name","args":{...}} using one of the available tool names, ' +
+            'or write the final answer without any tool syntax.',
+        });
+        onStep({
+          type: 'observe',
+          content: 'Could not parse the tool call; asking the model to resend it as JSON.',
+        });
+        continue;
+      }
+
+      // The model ignored the retry and returned markup again. Showing the raw
+      // call as the "final answer" makes the agent look broken, so explain it.
+      if (looksLikeUnparsedToolCall(finalText, toolNames)) {
+        return finalize(
+          'The model returned a tool call that Ariadne could not parse. Try again, or switch to a model with native tool calling.'
+        );
+      }
+
+      if (!finalText && emptyResponseRetries < 2) {
         // Some reasoning models emit an empty assistant turn after a tool
-        // result. Nudge once instead of showing "(The model returned an empty
-        // response.)" to the user.
+        // result. Nudge a couple of times instead of showing "(The model
+        // returned an empty response.)" to the user.
         emptyResponseRetries++;
         messages.push({
           role: 'system',
@@ -1100,6 +1152,13 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         });
         onStep({ type: 'observe', content: 'Empty model response; asking for the final answer once more.' });
         continue;
+      }
+
+      if (!finalText) {
+        return finalize(
+          lastAssistantText ||
+            'The model returned an empty response instead of an action or an answer. Try again, or switch to a model with tool calling.'
+        );
       }
 
       return {
@@ -1129,6 +1188,11 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
   ): Promise<ChatCompletionResponse> {
     const originalResult = await this.getModelById(originalModelId);
     const originalProviderId = originalResult?.provider.config.id;
+
+    // A user-initiated Stop must not silently continue on a fallback model.
+    if (originalResult?.provider instanceof BaseProvider && originalResult.provider.wasCancelled()) {
+      throw error;
+    }
 
     // Get fallback providers sorted by priority
     const fallbackConfigs = Array.from(this.configs.values())

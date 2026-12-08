@@ -99,13 +99,17 @@ function currentTabId(context: AgentToolContext): string {
 
 function getContents(context: AgentToolContext, tabId?: string): Electron.WebContents | null {
   const target = tabId || currentTabId(context);
-  if (context.getTabContents) {
-    const resolved = context.getTabContents(target);
-    if (resolved && !resolved.isDestroyed()) return resolved;
-  }
-  if (target === context.tabId) {
-    const wc = webContents.fromId(context.webContentsId);
-    if (wc && !wc.isDestroyed()) return wc;
+  try {
+    if (context.getTabContents) {
+      const resolved = context.getTabContents(target);
+      if (resolved && !resolved.isDestroyed()) return resolved;
+    }
+    if (target === context.tabId && webContents) {
+      const wc = webContents.fromId(context.webContentsId);
+      if (wc && !wc.isDestroyed()) return wc;
+    }
+  } catch {
+    // A closed tab or a non-Electron test harness has no live contents.
   }
   return null;
 }
@@ -1011,8 +1015,8 @@ export async function executeAgentTool(
   args: Record<string, unknown>,
   context: AgentToolContext
 ): Promise<ToolResult> {
-  const contents = getContents(context);
   const isLocal = LOCAL_TOOLS.has(toolName);
+  const contents = isLocal ? null : getContents(context);
   if (!contents && !isLocal) {
     return { success: false, error: `The agent target tab ${currentTabId(context)} is not available. Use open_tabs or switch_tab first.` };
   }
@@ -1471,6 +1475,9 @@ export async function executeAgentTool(
       case 'select': {
         const selector = String(args.selector ?? '');
         if (!selector) return { success: false, error: 'Selector required' };
+        if (args.value === undefined && args.label === undefined && args.index === undefined) {
+          return { success: false, error: 'Provide a value, label or index to choose an option' };
+        }
         
         const output = await runScript(
           wc,
@@ -1478,16 +1485,16 @@ export async function executeAgentTool(
           const el = document.querySelector(${JSON.stringify(selector)});
           if (!el || el.tagName !== 'SELECT') return { __error: 'Select element not found: ' + ${JSON.stringify(selector)} };
           let targetIndex = -1;
-          if (${JSON.stringify(args.value)}) {
+          if (${JSON.stringify(args.value)} !== undefined) {
             targetIndex = Array.from(el.options).findIndex(o => o.value === ${JSON.stringify(args.value)});
-          } else if (${JSON.stringify(args.label)}) {
+          } else if (${JSON.stringify(args.label)} !== undefined) {
             targetIndex = Array.from(el.options).findIndex(o => o.text.trim().toLowerCase() === ${JSON.stringify(String(args.label)).toLowerCase()});
           } else if (${JSON.stringify(args.index)} !== undefined) {
-            targetIndex = ${JSON.stringify(args.index)};
-          } else {
-            targetIndex = 0;
+            targetIndex = Number(${JSON.stringify(args.index)});
           }
-          if (targetIndex < 0) return { __error: 'No matching option found' };
+          if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= el.options.length) {
+            return { __error: 'No matching option found' };
+          }
           el.selectedIndex = targetIndex;
           el.dispatchEvent(new Event('change', { bubbles: true }));
           const selected = el.options[targetIndex];
@@ -1569,23 +1576,77 @@ export async function executeAgentTool(
 
       case 'fileUpload': {
         const selector = String(args.selector ?? '');
-        const files = Array.isArray(args.files) ? args.files : [];
+        const files = Array.isArray(args.files) ? args.files.map((file) => String(file)).filter(Boolean) : [];
         if (!selector || files.length === 0) return { success: false, error: 'Selector and files required' };
-        
-        const output = await runScript(
+        const resolvedFiles = files.map((file) => path.resolve(file));
+        const missing = resolvedFiles.filter((file) => !fs.existsSync(file));
+        if (missing.length > 0) {
+          return { success: false, error: `File not found: ${missing.join(', ')}` };
+        }
+
+        const probe = await runScript(
           wc,
           `
           const el = document.querySelector(${JSON.stringify(selector)});
           if (!el || el.tagName !== 'INPUT' || el.type !== 'file') return { __error: 'File input not found: ' + ${JSON.stringify(selector)} };
-          const fileInputs = Array.from(el.files).length;
-          el.setAttribute('data-file-count', '${files.length}');
-          return { uploaded: true, files: ${JSON.stringify(files)}, previousCount: fileInputs };
+          return { ok: true, multiple: el.multiple };
           `
         );
-        const data = output as { __error?: string; uploaded?: boolean; files?: string[]; previousCount?: number };
-        if (data && data.__error) return { success: false, error: data.__error };
+        const probeData = probe as { __error?: string; ok?: boolean; multiple?: boolean };
+        if (probeData && probeData.__error) return { success: false, error: probeData.__error };
+        if (probeData?.multiple === false && resolvedFiles.length > 1) {
+          return { success: false, error: 'This file input accepts only one file' };
+        }
+
+        // The page cannot assign input.files for security reasons. Chromium's
+        // DevTools protocol is the supported way to set real local files.
+        const debuggerClient = wc.debugger;
+        const alreadyAttached = debuggerClient.isAttached();
+        try {
+          if (!alreadyAttached) debuggerClient.attach('1.3');
+          const document = (await debuggerClient.sendCommand('DOM.getDocument', { depth: -1 })) as {
+            root: { nodeId: number };
+          };
+          const match = (await debuggerClient.sendCommand('DOM.querySelector', {
+            nodeId: document.root.nodeId,
+            selector,
+          })) as { nodeId?: number };
+          if (!match?.nodeId) return { success: false, error: `File input not found: ${selector}` };
+          await debuggerClient.sendCommand('DOM.setFileInputFiles', {
+            nodeId: match.nodeId,
+            files: resolvedFiles,
+          });
+        } catch (error) {
+          return { success: false, error: `Could not set files: ${String(error)}` };
+        } finally {
+          if (!alreadyAttached && debuggerClient.isAttached()) {
+            try {
+              debuggerClient.detach();
+            } catch {
+              /* the tab may have navigated while the debugger was attached */
+            }
+          }
+        }
+
+        const verified = await runScript(
+          wc,
+          `
+          const el = document.querySelector(${JSON.stringify(selector)});
+          const names = el && el.files ? Array.from(el.files).map((file) => file.name) : [];
+          return { count: names.length, names };
+          `
+        );
+        const data = verified as { count?: number; names?: string[] };
         await sleep(500);
-        return { success: true, result: { ...data, url: wc.getURL() } };
+        return {
+          success: true,
+          result: {
+            uploaded: true,
+            files: data?.names || resolvedFiles.map((file) => path.basename(file)),
+            count: data?.count ?? resolvedFiles.length,
+            url: wc.getURL(),
+          },
+        };
       }
 
       case 'wait': {

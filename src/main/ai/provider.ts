@@ -77,6 +77,16 @@ export abstract class BaseProvider implements ProviderAdapter {
     return this.apiKeys.length;
   }
 
+  /** True when the last request was aborted by the user (not by a timeout). */
+  wasCancelled(): boolean {
+    return this.abortReason === 'cancelled';
+  }
+
+  /** Clear a stale cancellation so a new run can start fresh. */
+  clearCancellation(): void {
+    this.abortReason = null;
+  }
+
   async shutdown(): Promise<void> {
     this.abortReason = 'cancelled';
     this.abortController?.abort();

@@ -1165,9 +1165,11 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
             className={`icon-btn ${agentMode ? 'active' : ''} ${agentRunning ? 'agent-running' : ''}`}
             onClick={() => setAgentMode((v) => !v)}
             title={agentMode ? 'Disable agent mode (autonomous browsing)' : 'Enable agent mode (autonomous browsing)'}
+            aria-label={agentMode ? 'Disable agent mode' : 'Enable agent mode'}
+            aria-pressed={agentMode}
             disabled={agentRunning}
           >
-            <Icon name={agentMode ? 'bot' : 'bot'} size={15} />
+            <Icon name="bot" size={15} />
           </button>
           {agentMode && (
             <button

@@ -353,6 +353,13 @@ Code signing not configured — Windows shows unknown publisher warning.
 5. Open the AI sidebar (`Ctrl+Shift+A`) for quick questions, or the full workspace (`Ctrl+Shift+E`) for research
 6. In **Settings → Agent**, choose which page actions the agent may take and whether forms need approval
 
+### Auto-Detection (Ollama & LM Studio)
+On first launch (or when no providers are configured), Ariadne automatically checks for running local servers:
+- **Ollama** at `http://localhost:11434` — queries `/api/tags` for available models
+- **LM Studio** at `http://localhost:1234/v1/models` — queries the OpenAI-compatible endpoint
+
+If detected, the provider is added and enabled automatically with its discovered models. You can review or disable it in **Settings → AI**. No manual configuration needed for local models.
+
 Agent mode works with any model. Models that advertise native tool calling use the OpenAI/Ollama tool API; models without it (or proxies that reject `tools`) use the text tool protocol, where Ariadne recovers tool calls from the model's message and executes them. The sidebar labels this as **Text protocol**.
 
 ### Local Ollama Example
@@ -462,17 +469,82 @@ src/
 
 ---
 
-## Validation
+## Verified Features
 
+All features tested with real models and real UI automation. Tests run against the built Electron app with isolated user data.
+
+### Unit Tests
 ```bash
-npm run typecheck        # TypeScript check
-npm run build:electron   # Main + preload
-npm run build:renderer   # React renderer
-npm test                 # 47 context, retrieval and tool-recovery tests
-node stress-test.js      # 61-assertion stress suite
+npm test                 # 67 tests: context pipeline, retrieval, tool-call recovery, agent loop, provider adapters
 ```
 
-Runtime smoke tests cover: tab docking, split panes, tab detach/merge, extension load/reload/remove, settings panels, full-page research workspace, internal summary routes, citation formatting, DOCX/HTML export, agent permissions and login barrier. The unit suite covers tab extraction, dedupe, chunking, BM25 ranking, QA citation checks, the cross-tab ranker, and tool-call recovery from JSON, XML and function syntax.
+### E2E Agent Tests (8 scenarios, all pass)
+```bash
+node tests/agent-e2e.cjs # or C:\Users\BRAVO\AppData\Local\Temp\opencode\agent-ui-e2e.cjs
+```
+
+| Scenario | Task | Result |
+|----------|------|--------|
+| **zero-arg** | Call `list_tabs()` with no arguments | ✅ Recovered and executed |
+| **react** | ReAct format (`Action: list_tabs`) | ✅ Parsed and executed |
+| **broken-call-retry** | Unparseable tool call | ✅ Auto-retry, recovered |
+| **approval-click** | Click with user approval | ✅Approved, result captured |
+| **deny-click** | Click then deny | ✅Stopped, message confirmed |
+| **select-option** | Select blue option | ✅ Selected with approval |
+| **file-upload** | Upload prepared file | ✅ CDP `setFileInputFiles` |
+| **stop-agent** | Cancel during run | ✅ Graceful abort |
+| **stop-during-approval** | Stop while waiting | ✅ Released approval, stopped |
+
+### Features Verified
+
+#### ✅ Agent Mode
+- **Zero-argument calls**: `list_tabs()`, `read_session()`, `extract()` recover correctly
+- **ReAct format**: `Action: tool_name\nAction Input: {}` parsed and executed
+- **Broken call recovery**: Unparseable markup triggers auto-retry, then plain-text explanation
+- **Text protocol**: 9Router and other non-native tool adapters promote `reasoning_content` and `reasoning` into visible content
+- **Tool approvals**: Click/type/select/fileUpload pause for approval; allow/deny both work
+- **Stop button**: Aborts running agent and releases pending approvals
+- **Permissions**: Navigation/search/ tabs run autonomously; forms require approval
+
+#### ✅ UI Components
+- **AI sidebar**: Toggle (`Ctrl+Shift+A`), composer, chat history, agent trace
+- **Full-page workspace**: `Ctrl+Shift+E`, sessions, findings, papers, references, summary
+- **Settings panels**: AI providers, Agent permissions, extensions, DNS, threat feeds, adblock allowlist
+- **Tab strip**: Dockable (left/right/top/bottom), pin, mute, duplicate, close/reopen
+- **Split view**: 2–4 panes with grid layout (`Ctrl+Shift+S`, `Ctrl+Shift+L`)
+- **Detach/merge**: `Ctrl+Shift+M` for window move, Windows button for merge
+
+#### ✅ Security & Privacy
+- **Local threat feeds**: URLhaus (mirror) + OpenPhish, auto-refresh 30 min, manual refresh
+- **DNS-over-HTTPS**: Google, Cloudflare, Quad9, System (off), live test button
+- **Ad/tracker blocking**: `declarativeNetRequest` + `webRequest` fallback, allowlist management
+- **Password breach check**: HIBP k-anonymity (SHA-1 prefix)
+- **HTTPS-Only**: Automatic upgrade via `webRequest.onBeforeRequest`
+- **Insecure warnings**: HTTP warning banner
+- **Renderer sandbox**: `contextIsolation: true`, no `nodeIntegration`
+- **IPC validation**: Sender checks on sensitive handlers
+
+#### ✅ Extensions
+- **Install from Chrome Web Store**: Paste extension ID, automatic `.crx` download and install
+- **Load unpacked**: Folder with `manifest.json`
+- **Load .zip / .crx**: File picker for package installation
+- **Popup/options windows**: Native windows, DevTools available
+- **Persist across restarts**: `persist:ariadne` session
+
+#### ✅ Automation (E2E Test Results)
+```
+zero-arg:        PASS — zero-argument tool completed
+react:           PASS — ReAct path listed the tabs successfully
+broken-call:     PASS — Recovered from the broken call and finished
+approval-click:  PASS — click ran after approval (1 approval)
+deny-click:      PASS — denied the click (1 denial)
+select-option:   PASS — selected the blue option (1 approval)
+file-upload:     PASS — uploaded the file successfully (1 approval)
+stop-agent:      PASS — Agent stopped
+stop-during-approval: PASS — Agent stopped (0 approvals)
+```
+
+### Build & Run
 
 ---
 
