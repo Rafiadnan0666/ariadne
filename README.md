@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="#whats-new-in-041"><strong>What's New in 0.4.1</strong></a> ·
   <a href="#whats-new-in-040"><strong>What's New in 0.4.0</strong></a> ·
   <a href="#quick-start"><strong>Quick Start</strong></a> ·
   <a href="#workspace"><strong>Workspace</strong></a> ·
@@ -24,8 +25,17 @@ Ariadne is a desktop browser built with Electron, React and TypeScript. The brow
 
 **Platform:** Windows 11 (primary). No other OS is officially supported.
 
-**Download:** `dist-electron/Ariadne Browser Setup 0.4.0.exe` (148 MB)  
+**Download:** `dist-electron/Ariadne Browser Setup 0.4.0.exe` (148 MB) or latest release on [GitHub Releases](https://github.com/Rafiadnan0666/ariadne/releases)  
 **Repo:** https://github.com/Rafiadnan0666/ariadne
+
+---
+
+## What's New in 0.4.1
+
+- **Tool calling anywhere**: Agent mode now works directly from `ariadne://newtab` and `about:blank`, and Chat mode automatically detects and executes tool calls emitted in assistant messages via `parseToolCallsInContent`.
+- **Reliable `find` highlighting**: Collects DOM text nodes before inserting `<mark>` tags, skips `<script>`, `<style>`, `<noscript>`, `<textarea>`, `<input>`, and existing `<mark>` nodes, highlights every occurrence per text node, and scrolls the first match into view.
+- **RAG chunking & indexing fixes**: Uses accurate token estimation (`Math.ceil(len / 4)`), splits oversized paragraphs cleanly, skips dummy 1536-float embeddings when `embeddingProviderId === 'none'`, and batch-saves chunks.
+- **Windows `EPIPE` crash fix**: Added async `error` listeners on `process.stdout`/`process.stderr` and `writableEnded` guards in `safe-logger.ts`.
 
 ---
 
@@ -339,7 +349,7 @@ For development: `npm run dev` rebuilds Electron side and launches.
 npm run build
 npx electron-builder --win --x64
 ```
-Output: `dist-electron/Ariadne Browser Setup 0.4.0.exe`  
+Output: `dist-electron/Ariadne Browser Setup 0.4.0.exe` (or current version)  
 Code signing not configured — Windows shows unknown publisher warning.
 
 ### AI Setup
