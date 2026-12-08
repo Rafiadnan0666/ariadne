@@ -62,25 +62,25 @@ export class SessionContext {
     const page = await this.pageExtractor.extractPage(tabId);
     if (!page) return;
 
-    // Chunk the content
-    const chunks = await this.embeddingStore.chunkContent(page.readableText, this.config.maxContextTokens / 4);
+    // Chunk into focused ~400-token passages so retrieval can surface relevant sections.
+    const chunkTokens = Math.min(400, Math.max(200, Math.floor(this.config.maxContextTokens / 8)));
+    const chunks = await this.embeddingStore.chunkContent(page.readableText, chunkTokens);
     if (chunks.length === 0) return;
 
     // Re-ingesting a tab should replace its previous chunks instead of
     // accumulating duplicates on every navigation or refresh.
     this.embeddingStore.deleteByTabId(page.tabId);
 
-    // Store each chunk with embedding
-    for (const chunk of chunks) {
-      const embedding = await this.embeddingStore.generateEmbedding(chunk.content);
-      await this.embeddingStore.addChunk({
+    const records = await Promise.all(
+      chunks.map(async (chunk) => ({
         ...chunk,
         tabId: page.tabId,
         url: page.url,
         title: page.title,
-        embedding,
-      });
-    }
+        embedding: await this.embeddingStore.generateEmbedding(chunk.content),
+      }))
+    );
+    await this.embeddingStore.addChunks(records);
   }
 
   // Retrieve relevant context for a query
@@ -128,7 +128,7 @@ export class SessionContext {
     return {
       chunks: filteredChunks,
       query,
-      totalChunks: chunks.length,
+      totalChunks: filteredChunks.length,
     };
   }
 

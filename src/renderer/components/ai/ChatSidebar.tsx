@@ -812,10 +812,6 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         notify('Agent mode requires a non-private tab.', 'error')
         return
       }
-      if (isNewTab(activeTab.url)) {
-        notify('Agent mode requires a real page to work with. Navigate to a website first.', 'error')
-        return
-      }
 
       const rag = await retrieveRag(trimmed)
       const request = buildRequest(trimmed, baseMessages, rag?.context || undefined)

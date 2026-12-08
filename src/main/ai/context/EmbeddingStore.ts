@@ -43,7 +43,15 @@ export class EmbeddingStore {
       if (fs.existsSync(this.dbPath)) {
         const data = JSON.parse(fs.readFileSync(this.dbPath, 'utf-8'));
         this.chunks = new Map<number, ContextChunk>(
-          Object.entries(data.chunks || {}).map(([id, chunk]) => [Number(id), chunk as ContextChunk])
+          Object.entries(data.chunks || {}).map(([id, chunk]) => {
+            const c = chunk as ContextChunk;
+            // Older versions stored character length in tokenCount; normalize to ~chars/4.
+            const maxExpectedTokens = Math.ceil((c.content?.length || 0) / 2) + 1;
+            const tokenCount = c.tokenCount > maxExpectedTokens
+              ? Math.ceil((c.content?.length || 0) / 4)
+              : c.tokenCount;
+            return [Number(id), { ...c, tokenCount }];
+          })
         );
         this.nextId = Math.max(...this.chunks.keys(), 0) + 1;
       }
@@ -102,6 +110,19 @@ export class EmbeddingStore {
     return id;
   }
 
+  async addChunks(chunks: Array<Omit<ContextChunk, 'id' | 'timestamp'>>): Promise<number[]> {
+    if (chunks.length === 0) return [];
+    const now = Date.now();
+    const ids: number[] = [];
+    for (const chunk of chunks) {
+      const id = this.nextId++;
+      this.chunks.set(id, { ...chunk, id, timestamp: now });
+      ids.push(id);
+    }
+    this.save();
+    return ids;
+  }
+
   // Retrieve most relevant chunks based on the query. Scores are normalized to
   // 0..1 so callers can apply a minScore threshold. This is a local BM25-style
   // ranker, not a network embedding call, so it works offline and instantly.
@@ -116,61 +137,58 @@ export class EmbeddingStore {
   }
 
   // Chunk content into smaller pieces for better retrieval
-  async chunkContent(text: string, maxTokens: number = 8000): Promise<ContextChunk[]> {
+  async chunkContent(text: string, maxTokens: number = 400): Promise<ContextChunk[]> {
     const chunks: ContextChunk[] = [];
-    
-    // Simple chunking by sentences
-    const sentences = text.split(/[.!?]+/).map(s => s.trim()).filter(Boolean);
-    
-    let currentChunk = '';
-    let chunkIndex = 0;
-    
-    for (const sentence of sentences) {
-      if ((currentChunk + ' ' + sentence).length > maxTokens * 4) {
-        if (currentChunk) {
-          chunks.push({
-            id: 0, // Will be assigned on save
-            tabId: '',
-            url: '',
-            title: '',
-            content: currentChunk,
-            chunkIndex,
-            embedding: [],
-            tokenCount: currentChunk.length,
-            timestamp: 0,
-          });
-          chunkIndex++;
-          currentChunk = sentence;
-        } else {
-          currentChunk = sentence;
-        }
-      } else {
-        currentChunk = currentChunk ? currentChunk + ' ' + sentence : sentence;
-      }
-    }
-    
-    if (currentChunk) {
+    const maxChars = Math.max(200, Math.floor(maxTokens * 4));
+    const segments = text
+      .split(/(?<=[.!?])\s+|\r?\n+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const pushChunk = (content: string) => {
+      const trimmed = content.trim();
+      if (!trimmed) return;
       chunks.push({
         id: 0,
         tabId: '',
         url: '',
         title: '',
-        content: currentChunk,
-        chunkIndex,
+        content: trimmed,
+        chunkIndex: chunks.length,
         embedding: [],
-        tokenCount: currentChunk.length,
+        tokenCount: Math.ceil(trimmed.length / 4),
         timestamp: 0,
       });
+    };
+
+    let currentChunk = '';
+    for (const seg of segments) {
+      if (seg.length > maxChars) {
+        if (currentChunk) {
+          pushChunk(currentChunk);
+          currentChunk = '';
+        }
+        for (let i = 0; i < seg.length; i += maxChars) {
+          pushChunk(seg.slice(i, i + maxChars));
+        }
+        continue;
+      }
+      if (currentChunk && currentChunk.length + 1 + seg.length > maxChars) {
+        pushChunk(currentChunk);
+        currentChunk = seg;
+      } else {
+        currentChunk = currentChunk ? `${currentChunk} ${seg}` : seg;
+      }
     }
-    
+    if (currentChunk) pushChunk(currentChunk);
+
     return chunks;
   }
 
   // Placeholder for actual embedding generation
   // In Phase 4, this will call an embedding provider
   async generateEmbedding(text: string): Promise<number[]> {
-    // For testing, return a simple hash-based vector
-    // In production, call embedding API
+    if (this.embeddingProviderId === 'none') return [];
     const hash = this.simpleHash(text);
     return Array.from({ length: 1536 }, (_, i) => (hash + i) % 1000 / 1000);
   }

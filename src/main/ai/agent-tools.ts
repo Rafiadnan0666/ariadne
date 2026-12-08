@@ -1321,28 +1321,40 @@ export async function executeAgentTool(
           wc,
           `
           const needle = ${JSON.stringify(text)}.toLowerCase();
+          const textNodes = [];
           const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
             acceptNode(node) {
               if (!node.textContent || !node.textContent.trim()) return NodeFilter.FILTER_REJECT;
               return NodeFilter.FILTER_ACCEPT;
             }
           });
-          const matches = [];
           let node;
-          while ((node = walker.nextNode()) && matches.length < 20) {
-            const idx = node.textContent.toLowerCase().indexOf(needle);
+          while ((node = walker.nextNode()) && textNodes.length < 100) {
+            textNodes.push(node);
+          }
+          const matches = [];
+          for (const textNode of textNodes) {
+            const idx = textNode.textContent.toLowerCase().indexOf(needle);
             if (idx === -1) continue;
-            const parent = node.parentElement;
+            const parent = textNode.parentElement;
             if (!parent) continue;
-            matches.push({ tag: parent.tagName, text: node.textContent.trim().slice(0, 160) });
-            if (${highlight}) {
-              const range = document.createRange();
-              range.setStart(node, idx);
-              range.setEnd(node, Math.min(idx + needle.length, node.textContent.length));
-              const mark = document.createElement('mark');
-              mark.style.background = 'rgba(250, 204, 21, 0.5)';
-              mark.style.color = 'inherit';
-              try { range.surroundContents(mark); } catch (e) {}
+            matches.push({ tag: parent.tagName, text: textNode.textContent.trim().slice(0, 160) });
+            if (matches.length >= 20) break;
+          }
+          if (${highlight}) {
+            for (const textNode of textNodes) {
+              if (matches.length >= 20) break;
+              const idx = textNode.textContent.toLowerCase().indexOf(needle);
+              if (idx === -1) continue;
+              try {
+                const range = document.createRange();
+                range.setStart(textNode, idx);
+                range.setEnd(textNode, Math.min(idx + needle.length, textNode.textContent.length));
+                const mark = document.createElement('mark');
+                mark.style.background = 'rgba(250, 204, 21, 0.5)';
+                mark.style.color = 'inherit';
+                range.surroundContents(mark);
+              } catch (e) {}
             }
           }
           return { count: matches.length, matches };
