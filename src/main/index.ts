@@ -55,7 +55,7 @@ import {
   type TabState,
 } from './tabs'
 import { aiSystem } from './ai'
-import { registerAgentToolHandlers, type AgentTabInfo } from './ai/agent-tools'
+import { registerAgentToolHandlers, executeAgentTool, type AgentTabInfo } from './ai/agent-tools'
 import { initToolApprovals, isToolAllowed, setToolAllowed, getToolApprovalDecisions, clearToolApprovals } from './ai/tool-approvals'
 import { storeCredential } from './ai/credentials'
 import { contextService } from './context/service'
@@ -2858,9 +2858,6 @@ function registerIpc(): void {
     if (!winState) throw new Error('No window')
     const tab = getTabById(context.tabId)
     if (!tab || tab.windowId !== winState.id) throw new Error('Tab not found')
-    if (!tab.url || tab.url === 'about:blank' || tab.url === 'ariadne://newtab') {
-      throw new Error('Agent mode requires a real page. Navigate to a website first.')
-    }
     ensureTabView(tab)
     if (!tab.webContentsId) throw new Error('Tab has no web contents')
 
@@ -2988,6 +2985,94 @@ function registerIpc(): void {
     } finally {
       agentTabs.delete(tab.id)
     }
+  })
+
+  handle('ai:agent:execute-tools', async (event, toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>, context: { tabId: string; windowId: number }) => {
+    const winState = ownerWindow(event)
+    if (!winState) throw new Error('No window')
+    const tab = getTabById(context.tabId)
+    if (!tab || tab.windowId !== winState.id) throw new Error('Tab not found')
+    ensureTabView(tab)
+    if (!tab.webContentsId) throw new Error('Tab has no web contents')
+
+    const toolContext = {
+      tabId: tab.id,
+      webContentsId: tab.webContentsId,
+      activeTabId: tab.id,
+      window: winState.window,
+      permissions: getSettings().agentPermissions,
+      sessionId: researchStore.getState().activeSessionId || undefined,
+      getTabContents: (tabId: string) => {
+        const target = getTabById(tabId)
+        if (!target?.webContentsId) return null
+        return webContents.fromId(target.webContentsId) ?? null
+      },
+      listTabs: () =>
+        getTabs(winState.id)
+          .filter((candidate) => !candidate.isPrivate)
+          .map(agentTabInfo),
+      openTabs: (urls: string[], options: { background: boolean }) =>
+        openAgentTabs(winState, urls, options),
+      switchTab: (tabId: string) => switchAgentTab(winState, tabId),
+      waitForTab: (tabId: string, timeoutMs: number) => waitForAgentTab(tabId, timeoutMs),
+      ingestTab: async (tabId: string) => {
+        const allowed = getTabs(winState.id).some((candidate) => candidate.id === tabId);
+        if (!allowed) return;
+        await ingestTabForRag(tabId, 8000, true);
+      },
+      ragContext: async (query: string, options?: { maxChunks?: number; tabIds?: string[]; minScore?: number; includePrivate?: boolean; ensurePerTab?: boolean }) => {
+        const allowedTabs = getTabs(winState.id).filter((candidate) => !candidate.isPrivate);
+        const allowed = allowedTabs.map((candidate) => candidate.id);
+        const scoped = options?.tabIds?.filter((id) => allowed.includes(id)) || allowed;
+        if (scoped.length === 0) return { context: '', sources: [], totalChunks: 0 };
+        const cached = await aiSystem.getRagContext(query, scoped, options);
+        if (cached.totalChunks > 0) {
+          for (const tabId of scoped) {
+            if (Date.now() - (ragIngestedAt.get(tabId) || 0) >= RAG_FRESH_MS) {
+              void ingestTabForRag(tabId);
+            }
+          }
+          return cached;
+        }
+        await ingestTabsForRag(scoped, 7000);
+        return aiSystem.getRagContext(query, scoped, options);
+      },
+      requestApproval: async (toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } }, preview: string) => {
+        const wc = tab.webContentsId ? webContents.fromId(tab.webContentsId) : null
+        const currentUrl = wc?.getURL() || tab.url
+        const origin = currentUrl ? originOf(currentUrl) : null
+        if (origin) {
+          const cached = isToolAllowed(toolCall.function.name, origin)
+          if (cached !== undefined) return cached
+        }
+        return new Promise<boolean>((resolve) => {
+          if (event.sender.isDestroyed()) {
+            resolve(false)
+            return
+          }
+          pendingAgentApprovals.set(toolCall.id, resolve)
+          event.sender.send('ai:agent:tool-call', {
+            toolCall,
+            preview,
+            requiresApproval: true,
+            origin,
+          })
+          setTimeout(() => {
+            if (pendingAgentApprovals.delete(toolCall.id)) resolve(false)
+          }, 120000)
+        })
+      },
+    }
+
+    const results = []
+    for (const toolCall of toolCalls) {
+      const result = await executeAgentTool(toolCall.function.name, JSON.parse(toolCall.function.arguments), toolContext)
+      results.push({ toolCallId: toolCall.id, success: result.success, result: result.result, error: result.error, denied: result.denied })
+      if (!event.sender.isDestroyed()) {
+        event.sender.send('ai:agent:tool-result', { toolCall, result })
+      }
+    }
+    return { results }
   })
 
   handle('ai:agent:approve', async (_event, toolCallId: string, approved: boolean, remember?: boolean, origin?: string, tool?: string) => {

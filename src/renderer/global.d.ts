@@ -202,6 +202,7 @@ declare global {
         getTotalUsage: (since?: number) => Promise<any>
         getAgentTools: () => Promise<any[]>
         runAgent: (request: any, context: { tabId: string; windowId?: number }) => Promise<any>
+        executeAgentTools: (toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>, context: { tabId: string; windowId?: number }) => Promise<any>
         onAgentStep: (
           callback: (step: { type: 'plan' | 'execute' | 'observe'; content: string }) => void
         ) => () => void

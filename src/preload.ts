@@ -221,6 +221,7 @@ const ai = {
   // Agent
   getAgentTools: () => invoke<any[]>('ai:agent:tools'),
   runAgent: (request: any, context: any) => invoke<any>('ai:agent:run', request, context),
+  executeAgentTools: (toolCalls: any[], context: any) => invoke<any>('ai:agent:execute-tools', toolCalls, context),
   approveTool: (toolCallId: string, approved: boolean, remember?: boolean, origin?: string, tool?: string) => invoke<any>('ai:agent:approve', toolCallId, approved, remember, origin, tool),
   onAgentStep: (callback: (step: any) => void) => on('ai:agent:step', callback),
   onAgentToolCall: (callback: (payload: { toolCall: any; preview: string; requiresApproval: boolean; origin?: string }) => void) => on('ai:agent:tool-call', callback),

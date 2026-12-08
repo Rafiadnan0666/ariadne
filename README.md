@@ -33,42 +33,42 @@ Ariadne is a desktop browser built with Electron, React and TypeScript. The brow
 
 Version 0.4.0 makes Ariadne a complete AI-native workspace:
 
-### 🧩 Chrome Web Store Extension Install
+### Chrome Web Store Extension Install
 - Paste any extension ID, click **Install** — downloads and installs the `.crx` automatically (no manual unzip)
 - Load unpacked folders, `.zip`, or `.crx` packages
 - Popup and options pages open in native windows
 - Extensions persist across restarts in `persist:ariadne` session
 
-### 🌐 DNS-over-HTTPS with Live Test
+### DNS-over-HTTPS with Live Test
 - Providers: Google, Cloudflare, Quad9, System (off)
 - **Test DNS** button in Settings runs a real `session.resolveHost()` lookup
 - Instant feedback — no restart required
 
-### 🛡️ Real Threat Intelligence
+### Real Threat Intelligence
 - 36,000+ malicious hosts from URLhaus (mirror) + OpenPhish
 - Auto-refresh every 30 min, manual refresh in Settings
 - Local URL/host/hash checks + optional Google Safe Browsing API key
 - Feed status panel shows last update, counts, and any errors
 
-### 🌍 Translation (Selected Text + Full Page)
+### Translation (Selected Text + Full Page)
 - Right-click → **Translate selection** or **Translate page**
 - In-place page translation with **Restore** button
 - Google GTX endpoint, 34 languages
 - Target language persists in Settings
 
-### 🔖 Bookmarks with Nested Folders
+### Bookmarks with Nested Folders
 - Add folder, move bookmarks between folders via modal
 - Drag-to-reorder in bookmarks bar
 - Keyboard: `Ctrl+Shift+B` toggles bar
 
-### 🧠 Advanced RAG (Retrieval-Augmented Generation)
+### Advanced RAG (Retrieval-Augmented Generation)
 - **Off / This tab / All tabs** selector in AI sidebar
 - Extracts page content, chunks, indexes with normalized BM25 ranking
 - Pages read by the agent are indexed automatically, so `retrieve` can search every tab opened during a run
 - Context injected into chat and agent requests with source citations
 - Cached passages return instantly while stale pages refresh in the background
 
-### 📚 Full-Page AI Research Workspace
+### Full-Page AI Research Workspace
 - Open with the **expand** button or `Ctrl+Shift+E` — a ChatGPT-style full-page chat, not just a sidebar
 - The agent opens multiple real browser tabs, reads them, and writes findings, sources and papers into a persistent session
 - **Summary, Findings, Papers, References and Personality** pages, all editable by you or the agent
@@ -77,7 +77,7 @@ Version 0.4.0 makes Ariadne a complete AI-native workspace:
 - Citation tokens (`[[cite:source-id]]`) render to in-text citations plus a generated bibliography
 - One-click **DOCX** export with title page, headings, tables, page numbers and references; self-contained HTML snapshot for sharing
 
-### 🤖 Multi-Tab Browser Agent
+### Multi-Tab Browser Agent
 - Tools: `open_tabs`, `list_tabs`, `switch_tab`, `navigate`, `search`, `retrieve`, `click`, `type`, `select`, `check`, `uncheck`, `submit`, `fileUpload`, `extract`, `scroll`, `find`, `highlight`, `screenshot`, `wait`, plus workspace tools
 - **Native tool calls first, text protocol fallback** — models and proxies that write calls as chat text (or reject the `tools` field) still execute real browser actions; JSON, XML, function syntax and single-argument calls are recovered and duplicates removed
 - Live agent steps stream into chat, and the completed answer keeps a collapsed execution trace with tool calls, results and sources
@@ -86,22 +86,22 @@ Version 0.4.0 makes Ariadne a complete AI-native workspace:
 - Runtime login barrier: the agent never types credentials or submits authentication forms, even when asked
 - Persistent per-tool, per-site approvals with an easy reset list
 
-### 🧬 Local Personality Vault
+### Local Personality Vault
 - Obsidian-compatible Markdown notes in `userData/personality-vault`: Profile, Job preferences, Form answers, Writing style
 - Used for job applications, form filling and document voice
 - Credentials, one-time codes and government identifiers are deliberately never stored or auto-filled
 
-### 🪟 Multi-Pane Split View (2–4 panes)
+### Multi-Pane Split View (2–4 panes)
 - Real `WebContentsView` per pane — independent renderer, DevTools, crash isolation
 - Grid (rows/columns), focus/expand/close individual panes
 - `Ctrl+Shift+S` to split, `Ctrl+Shift+L` to flip layout
 
-### 🔀 Tab Detach & Merge
+### Tab Detach & Merge
 - Pull any tab into its own window (`Ctrl+Shift+M`)
 - Move tabs between compatible windows (same partition/privacy mode)
 - **Windows** button lists mergeable windows
 
-### 📥 Windows Defender Download Scanning
+### Windows Defender Download Scanning
 - Real `MpCmdRun.exe` integration with fallback extension-risk check
 
 ---
@@ -209,24 +209,24 @@ The AI system is local-first and runs entirely in the trusted main process.
 
 | Feature | Status | Detail |
 |---------|--------|--------|
-| **Provider adapters** | 14 | OpenAI, Anthropic, Mistral, OpenRouter, Groq, Together, DeepSeek, xAI, Perplexity, Gemini, Cohere, 9Router, LM Studio, Ollama/Custom |
-| **Credential storage** | keytar | Keys never touch the renderer; stored in OS keychain |
-| **Multi-key per provider** | ✅ | Unlimited keys with round-robin and backoff |
-| **Auto-fallback** | ✅ | Key rotation, exponential backoff (1s–10s), provider fallback |
-| **Model slot routing** | 5 slots | fastBrowsing, research, reasoning, coding, verification |
-| **Streaming chat sidebar** | ✅ | Stop button, source citations for cross-tab context |
-| **Full-page AI workspace** | ✅ | ChatGPT-style chat surface with live research brief, sessions and tabs |
-| **Cross-tab RAG** | BM25 | Extracts pages, chunks, ranks with normalized BM25, answers with citations; agent reads are indexed automatically |
-| **Research store** | ✅ | Session summary, findings, papers and references persisted locally as JSON |
-| **Citation engine** | 6 styles | APA, MLA, Chicago, IEEE, Vancouver, Harvard; author-date and numeric |
-| **DOCX / HTML export** | ✅ | Dependency-free OOXML writer; editable Word output and shareable web snapshot |
-| **Personality vault** | ✅ | Obsidian-style Markdown in the local profile folder |
-| **Agent runtime** | 26 tools | Multi-tab research, RAG retrieval, extraction, forms, workspace editing, login handoff |
-| **Permissions** | Granular | Per-action capability flags, per-site approvals, runtime login barrier |
-| **Page extraction** | Injected script | Works on static pages; limited on heavy SPAs, infinite scroll, closed Shadow DOM |
-| **Model discovery** | ✅ | **Discover Models** calls `/v1/models` |
-| **Ariadne Search** | ✅ | Privacy-focused aggregator (DuckDuckGo + Brave) |
-| **Document viewing** | ✅ | PDF, DOCX text extraction; XLSX table rendering |
+| Provider adapters | 14 | OpenAI, Anthropic, Mistral, OpenRouter, Groq, Together, DeepSeek, xAI, Perplexity, Gemini, Cohere, 9Router, LM Studio, Ollama/Custom |
+| Credential storage | keytar | Keys never touch the renderer; stored in OS keychain |
+| Multi-key per provider | Yes | Unlimited keys with round-robin and backoff |
+| Auto-fallback | Yes | Key rotation, exponential backoff (1s–10s), provider fallback |
+| Model slot routing | 5 slots | fastBrowsing, research, reasoning, coding, verification |
+| Streaming chat sidebar | Yes | Stop button, source citations for cross-tab context |
+| Full-page AI workspace | Yes | ChatGPT-style chat surface with live research brief, sessions and tabs |
+| Cross-tab RAG | BM25 | Extracts pages, chunks, ranks with normalized BM25, answers with citations; agent reads are indexed automatically |
+| Research store | Yes | Session summary, findings, papers and references persisted locally as JSON |
+| Citation engine | 6 styles | APA, MLA, Chicago, IEEE, Vancouver, Harvard; author-date and numeric |
+| DOCX / HTML export | Yes | Dependency-free OOXML writer; editable Word output and shareable web snapshot |
+| Personality vault | Yes | Obsidian-style Markdown in the local profile folder |
+| Agent runtime | 26 tools | Multi-tab research, RAG retrieval, extraction, forms, workspace editing, login handoff |
+| Permissions | Granular | Per-action capability flags, per-site approvals, runtime login barrier |
+| Page extraction | Injected script | Works on static pages; limited on heavy SPAs, infinite scroll, closed Shadow DOM |
+| Model discovery | Yes | Discover Models calls /v1/models |
+| Ariadne Search | Yes | Privacy-focused aggregator (DuckDuckGo + Brave) |
+| Document viewing | Yes | PDF, DOCX text extraction; XLSX table rendering |
 
 ### RAG Modes
 - **Off** — no cross-tab context
@@ -266,17 +266,17 @@ The personality vault is plain Markdown, so you can edit it here, in Obsidian, o
 
 | Feature | Implementation | Status |
 |---------|----------------|--------|
-| **Safe Browsing** | Local URL/host/hash lists from URLhaus mirror + OpenPhish; optional Google Safe Browsing API key | ✅ Real |
-| **HTTPS-Only** | `webRequest.onBeforeRequest` upgrade | ✅ |
-| **Insecure warnings** | HTTP warning banner | ✅ |
-| **DNS-over-HTTPS** | Chromium `configureHostResolver` (Google, Cloudflare, Quad9, System) with live test | ✅ |
-| **Password breach check** | HIBP k-anonymity (SHA-1 prefix) | ✅ |
+| **Safe Browsing** | Local URL/host/hash lists from URLhaus mirror + OpenPhish; optional Google Safe Browsing API key | Real |
+| **HTTPS-Only** | `webRequest.onBeforeRequest` upgrade | Yes |
+| **Insecure warnings** | HTTP warning banner | Yes |
+| **DNS-over-HTTPS** | Chromium `configureHostResolver` (Google, Cloudflare, Quad9, System) with live test | Yes |
+| **Password breach check** | HIBP k-anonymity (SHA-1 prefix) | Yes |
 | **Ad/tracker blocker** | `declarativeNetRequest` with EasyList (limited on custom partitions) + `webRequest` fallback | Partial |
-| **CSP headers** | Injected via `webRequest.onHeadersReceived` | ✅ |
-| **Certificate manager** | Opens `chrome://settings/certificates` | ✅ |
+| **CSP headers** | Injected via `webRequest.onHeadersReceived` | Yes |
+| **Certificate manager** | Opens `chrome://settings/certificates` | Yes |
 | **Renderer sandbox** | `sandbox: true`, `contextIsolation: true` | Enforced |
 | **IPC validation** | Sender checks on sensitive handlers | Enforced |
-| **Private windows** | Unique ephemeral partition per window | ✅ |
+| **Private windows** | Unique ephemeral partition per window | Yes |
 
 **API keys** remain in main process and OS keychain. Cross-tab context stays local unless explicitly sent through **Ask AI**.
 
@@ -485,19 +485,19 @@ node tests/agent-e2e.cjs # or C:\Users\BRAVO\AppData\Local\Temp\opencode\agent-u
 
 | Scenario | Task | Result |
 |----------|------|--------|
-| **zero-arg** | Call `list_tabs()` with no arguments | ✅ Recovered and executed |
-| **react** | ReAct format (`Action: list_tabs`) | ✅ Parsed and executed |
-| **broken-call-retry** | Unparseable tool call | ✅ Auto-retry, recovered |
-| **approval-click** | Click with user approval | ✅Approved, result captured |
-| **deny-click** | Click then deny | ✅Stopped, message confirmed |
-| **select-option** | Select blue option | ✅ Selected with approval |
-| **file-upload** | Upload prepared file | ✅ CDP `setFileInputFiles` |
-| **stop-agent** | Cancel during run | ✅ Graceful abort |
-| **stop-during-approval** | Stop while waiting | ✅ Released approval, stopped |
+| **zero-arg** | Call `list_tabs()` with no arguments | Yes - Recovered and executed |
+| **react** | ReAct format (`Action: list_tabs`) | Yes - Parsed and executed |
+| **broken-call-retry** | Unparseable tool call | Yes - Auto-retry, recovered |
+| **approval-click** | Click with user approval | Yes - Approved, result captured |
+| **deny-click** | Click then deny | Yes - Stopped, message confirmed |
+| **select-option** | Select blue option | Yes - Selected with approval |
+| **file-upload** | Upload prepared file | Yes - CDP `setFileInputFiles` |
+| **stop-agent** | Cancel during run | Yes - Graceful abort |
+| **stop-during-approval** | Stop while waiting | Yes - Released approval, stopped |
 
 ### Features Verified
 
-#### ✅ Agent Mode
+#### Agent Mode
 - **Zero-argument calls**: `list_tabs()`, `read_session()`, `extract()` recover correctly
 - **ReAct format**: `Action: tool_name\nAction Input: {}` parsed and executed
 - **Broken call recovery**: Unparseable markup triggers auto-retry, then plain-text explanation
@@ -506,7 +506,7 @@ node tests/agent-e2e.cjs # or C:\Users\BRAVO\AppData\Local\Temp\opencode\agent-u
 - **Stop button**: Aborts running agent and releases pending approvals
 - **Permissions**: Navigation/search/ tabs run autonomously; forms require approval
 
-#### ✅ UI Components
+#### UI Components
 - **AI sidebar**: Toggle (`Ctrl+Shift+A`), composer, chat history, agent trace
 - **Full-page workspace**: `Ctrl+Shift+E`, sessions, findings, papers, references, summary
 - **Settings panels**: AI providers, Agent permissions, extensions, DNS, threat feeds, adblock allowlist
@@ -514,7 +514,7 @@ node tests/agent-e2e.cjs # or C:\Users\BRAVO\AppData\Local\Temp\opencode\agent-u
 - **Split view**: 2–4 panes with grid layout (`Ctrl+Shift+S`, `Ctrl+Shift+L`)
 - **Detach/merge**: `Ctrl+Shift+M` for window move, Windows button for merge
 
-#### ✅ Security & Privacy
+#### Security & Privacy
 - **Local threat feeds**: URLhaus (mirror) + OpenPhish, auto-refresh 30 min, manual refresh
 - **DNS-over-HTTPS**: Google, Cloudflare, Quad9, System (off), live test button
 - **Ad/tracker blocking**: `declarativeNetRequest` + `webRequest` fallback, allowlist management
@@ -524,14 +524,14 @@ node tests/agent-e2e.cjs # or C:\Users\BRAVO\AppData\Local\Temp\opencode\agent-u
 - **Renderer sandbox**: `contextIsolation: true`, no `nodeIntegration`
 - **IPC validation**: Sender checks on sensitive handlers
 
-#### ✅ Extensions
+#### Extensions
 - **Install from Chrome Web Store**: Paste extension ID, automatic `.crx` download and install
 - **Load unpacked**: Folder with `manifest.json`
 - **Load .zip / .crx**: File picker for package installation
 - **Popup/options windows**: Native windows, DevTools available
 - **Persist across restarts**: `persist:ariadne` session
 
-#### ✅ Automation (E2E Test Results)
+#### Automation (E2E Test Results)
 ```
 zero-arg:        PASS — zero-argument tool completed
 react:           PASS — ReAct path listed the tabs successfully

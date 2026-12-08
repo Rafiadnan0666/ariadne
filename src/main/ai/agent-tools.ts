@@ -1321,43 +1321,82 @@ export async function executeAgentTool(
           wc,
           `
           const needle = ${JSON.stringify(text)}.toLowerCase();
+          if (!needle) return { count: 0, matches: [] };
+
+          // First pass: collect all text nodes (no cap)
           const textNodes = [];
           const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
             acceptNode(node) {
               if (!node.textContent || !node.textContent.trim()) return NodeFilter.FILTER_REJECT;
+              const parent = node.parentElement;
+              if (!parent) return NodeFilter.FILTER_REJECT;
+              const tag = parent.tagName.toLowerCase();
+              // Skip script, style, noscript, textarea, input, and existing marks
+              if (['script', 'style', 'noscript', 'textarea', 'input', 'mark'].includes(tag)) {
+                return NodeFilter.FILTER_REJECT;
+              }
               return NodeFilter.FILTER_ACCEPT;
             }
           });
           let node;
-          while ((node = walker.nextNode()) && textNodes.length < 100) {
+          while ((node = walker.nextNode())) {
             textNodes.push(node);
           }
+
           const matches = [];
-          for (const textNode of textNodes) {
-            const idx = textNode.textContent.toLowerCase().indexOf(needle);
-            if (idx === -1) continue;
-            const parent = textNode.parentElement;
-            if (!parent) continue;
-            matches.push({ tag: parent.tagName, text: textNode.textContent.trim().slice(0, 160) });
-            if (matches.length >= 20) break;
-          }
+          let firstMark = null;
+
           if (${highlight}) {
+            // Highlight ALL occurrences in each text node
             for (const textNode of textNodes) {
-              if (matches.length >= 20) break;
-              const idx = textNode.textContent.toLowerCase().indexOf(needle);
-              if (idx === -1) continue;
-              try {
-                const range = document.createRange();
-                range.setStart(textNode, idx);
-                range.setEnd(textNode, Math.min(idx + needle.length, textNode.textContent.length));
-                const mark = document.createElement('mark');
-                mark.style.background = 'rgba(250, 204, 21, 0.5)';
-                mark.style.color = 'inherit';
-                range.surroundContents(mark);
-              } catch (e) {}
+              const content = textNode.textContent;
+              if (!content) continue;
+              const lower = content.toLowerCase();
+              let searchIdx = 0;
+              while (true) {
+                const idx = lower.indexOf(needle, searchIdx);
+                if (idx === -1) break;
+                try {
+                  const range = document.createRange();
+                  range.setStart(textNode, idx);
+                  range.setEnd(textNode, idx + needle.length);
+                  const mark = document.createElement('mark');
+                  mark.style.background = 'rgba(250, 204, 21, 0.5)';
+                  mark.style.color = 'inherit';
+                  range.surroundContents(mark);
+                  if (!firstMark) firstMark = mark;
+                } catch (e) {
+                  // Range may be invalid if node was already split; skip
+                }
+                searchIdx = idx + needle.length;
+              }
+            }
+          } else {
+            // No highlight: just collect match snippets
+            for (const textNode of textNodes) {
+              const content = textNode.textContent || '';
+              const lower = content.toLowerCase();
+              let searchIdx = 0;
+              while (true) {
+                const idx = lower.indexOf(needle, searchIdx);
+                if (idx === -1) break;
+                const parent = textNode.parentElement;
+                if (parent) {
+                  matches.push({ tag: parent.tagName, text: content.trim().slice(0, 160) });
+                  if (matches.length >= 50) break;
+                }
+                searchIdx = idx + needle.length;
+              }
+              if (matches.length >= 50) break;
             }
           }
-          return { count: matches.length, matches };
+
+          // Scroll first highlight into view
+          if (firstMark) {
+            firstMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+
+          return { count: matches.length || (firstMark ? 'highlighted' : 0), matches: matches.slice(0, 50) };
           `
         );
         return { success: true, result: output };

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ModelInfoDTO, ProviderConfigDTO, TabDTO } from '../../types'
 import { Icon } from '../Icon'
 import { Logo } from '../Logo'
+import { parseToolCallsInContent, type ParsedToolCall } from '../../../shared/tool-calls'
 
 // Simple markdown renderer for AI responses
 const MarkdownRenderer: React.FC<{ content: string }> = ({ content }) => {
@@ -731,17 +732,63 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
 
       try {
         await window.electronAPI.ai.chatStream(request, requestId)
-        setMessages((current) =>
-          current.map((message) =>
-            message.id === assistantId
-              ? {
-                  ...message,
-                  streaming: false,
-                  content: message.content || '(The model returned an empty response.)',
-                }
-              : message
-          )
-        )
+
+        // After stream completes, check for tool calls in the response
+        const finalMessages = messagesRef.current
+        const assistantMsg = finalMessages.find((m) => m.id === assistantId)
+        if (assistantMsg) {
+          const parsed = parseToolCallsInContent(assistantMsg.content)
+          if (parsed.hadToolCalls && parsed.toolCalls.length > 0 && activeTab && !isPrivate) {
+            // Execute tool calls via agent infrastructure
+            notify(`Executing ${parsed.toolCalls.length} tool call(s)...`, 'info')
+            try {
+              const toolContext = {
+                tabId: activeTab.id,
+                windowId: (await window.electronAPI.window.getInfo?.())?.id || 0,
+              }
+              const toolCalls = parsed.toolCalls.map((tc) => ({
+                id: tc.id,
+                type: 'function' as const,
+                function: tc.function,
+              }))
+              const result = await window.electronAPI.ai.executeAgentTools(toolCalls, toolContext)
+              // Append tool results to the conversation
+              const toolResults = result.results?.map((r: any, i: number) => ({
+                toolCallId: toolCalls[i].id,
+                name: toolCalls[i].function.name,
+                result: r.success ? r.result : `Error: ${r.error}`,
+                error: r.error,
+              })) || []
+              setMessages((current) =>
+                current.map((msg) =>
+                  msg.id === assistantId
+                    ? {
+                        ...msg,
+                        streaming: false,
+                        content: parsed.text,
+                        toolCalls: parsed.toolCalls,
+                        toolResults,
+                      }
+                    : msg
+                )
+              )
+            } catch (toolError) {
+              notify(`Tool execution failed: ${errorText(toolError)}`, 'error')
+            }
+          } else {
+            setMessages((current) =>
+              current.map((message) =>
+                message.id === assistantId
+                  ? {
+                      ...message,
+                      streaming: false,
+                      content: message.content || '(The model returned an empty response.)',
+                    }
+                  : message
+              )
+            )
+          }
+        }
       } catch (error) {
         const message = errorText(error)
         const cancelled = /cancel/i.test(message)
