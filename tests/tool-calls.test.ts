@@ -346,6 +346,35 @@ test('flags tool-call text that could not be parsed', () => {
   assert.equal(looksLikeUnparsedToolCall('Use search("x") to look things up.', KNOWN), false);
 });
 
+test('recovers deep research and paper tools in the text protocol', () => {
+  const known = [...KNOWN, 'research', 'append_paper_section', 'read_paper', 'export_document'];
+  const content = [
+    'research("solid state batteries 2026")',
+    'appendPaperSection({"heading":"History","body":"Early experiments."})',
+    'readPaper("paper-1")',
+    'exportDocument({"target":"paper","format":"pdf"})',
+  ].join('\n');
+
+  const parsed = parseToolCallsInContent(content, { knownTools: known });
+
+  assert.deepEqual(
+    parsed.toolCalls.map((call) => call.function.name),
+    ['research', 'append_paper_section', 'read_paper', 'export_document']
+  );
+  assert.deepEqual(JSON.parse(parsed.toolCalls[0].function.arguments), {
+    query: 'solid state batteries 2026',
+  });
+  assert.deepEqual(JSON.parse(parsed.toolCalls[1].function.arguments), {
+    heading: 'History',
+    body: 'Early experiments.',
+  });
+  assert.deepEqual(JSON.parse(parsed.toolCalls[2].function.arguments), { paperId: 'paper-1' });
+  assert.deepEqual(JSON.parse(parsed.toolCalls[3].function.arguments), {
+    target: 'paper',
+    format: 'pdf',
+  });
+});
+
 test('builds single-argument coercions from tool schemas', () => {
   const map = singleArgMapFromTools([
     {

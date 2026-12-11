@@ -899,7 +899,15 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         const finalToolCalls = agentCallsRef.current
         const finalToolResults = agentResultsRef.current
         const finalSteps = agentTraceRef.current
-        const finalContent = result.choices?.[0]?.message?.content
+        const rawContent = result.choices?.[0]?.message?.content
+        const finalContent = Array.isArray(rawContent)
+          ? rawContent
+              .map((part: { type?: string; text?: string }) => (part?.type === 'text' ? part.text || '' : ''))
+              .filter(Boolean)
+              .join('\n')
+          : typeof rawContent === 'string'
+            ? rawContent
+            : ''
 
         // Final response plus the complete execution trace. Keeping the trace
         // on the message makes the run reviewable after the live panel hides.
@@ -963,6 +971,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
     setMessages([])
     setAgentSteps([])
     setPendingToolCalls([])
+    setAgentMode(false)
   }, [])
 
   const savePrompt = useCallback(async () => {
@@ -1745,9 +1754,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
             <div className="ai-welcome-mark">
               <Logo size={28} withBackground />
             </div>
-            <h3>What are you reading?</h3>
+            <h3>What should I look into?</h3>
             <p>
-              Ask about the current page, or open cross-tab context to compare and cite several tabs.
+              Ask about the current page, or switch on Agent mode to have Ariadne open several
+              tabs, read them and build a cited research workspace.
             </p>
             <div className="ai-prompts">
               {[
@@ -1759,7 +1769,17 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                   {prompt}
                 </button>
               ))}
-              <button className="ai-prompt context" onClick={onOpenContext}>
+              <button
+                className="ai-prompt context"
+                onClick={() => {
+                  setAgentMode(true)
+                  setInput('Research this topic across several independent sources: ')
+                }}
+                title="Switches to Agent mode: searches, opens several tabs, reads each page and cites the findings"
+              >
+                <Icon name="bot" size={12} /> Deep research — open and read several sources
+              </button>
+              <button className="ai-prompt" onClick={onOpenContext}>
                 Compare tabs with sources…
               </button>
             </div>
@@ -1846,19 +1866,32 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           placeholder={
             !currentModel
               ? 'Configure a model to start'
-              : 'Ask about this page…'
+              : agentMode
+                ? 'Give the agent a task — it can open and read several pages…'
+                : 'Ask about this page…'
           }
           rows={2}
           disabled={loading}
         />
         <div className="ai-composer-row">
-          <span className="ai-composer-hint">
-            <kbd>Enter</kbd> send · <kbd>Shift</kbd> <kbd>Enter</kbd> newline
-            {agentMode && <span className="ai-agent-hint"> · Agent mode</span>}
-            {agentMode && currentModel?.capabilities.supportsTools === false && (
-              <span className="ai-agent-warning"> · Text tool protocol</span>
-            )}
-          </span>
+          <div className="ai-composer-left">
+            <button
+              className={`ai-mode-toggle ${agentMode ? 'active' : ''}`}
+              onClick={() => setAgentMode((value) => !value)}
+              disabled={agentRunning}
+              aria-pressed={agentMode}
+              title={agentMode ? 'Agent mode is on. Click for normal chat.' : 'Turn on agent mode to let Ariadne browse, open tabs and use tools.'}
+            >
+              <Icon name="bot" size={11} />
+              {agentMode ? 'Agent on' : 'Agent'}
+            </button>
+            <span className="ai-composer-hint">
+              <kbd>Enter</kbd> send · <kbd>Shift</kbd> <kbd>Enter</kbd> newline
+              {agentMode && currentModel?.capabilities.supportsTools === false && (
+                <span className="ai-agent-warning"> · Text tool protocol</span>
+              )}
+            </span>
+          </div>
           {loading || agentRunning ? (
             <button className="danger-btn small" onClick={() => void stopGeneration()}>
               <Icon name="stop" size={13} /> {agentRunning ? 'Stop Agent' : 'Stop'}

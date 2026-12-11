@@ -654,11 +654,16 @@ const FALLBACK_BLOCKED_DOMAINS: string[] = [
   'comscore.com',
 ]
 
+const FALLBACK_BLOCKED_SET = new Set(FALLBACK_BLOCKED_DOMAINS)
+
 function isBlockedHost(host: string, cfg: SecurityConfig): boolean {
-  for (const domain of FALLBACK_BLOCKED_DOMAINS) {
-    if (!hostMatches(host, domain)) continue
-    const tracker = isTrackerDomain(domain)
-    return tracker ? cfg.blockTrackers : cfg.blockAds
+  if (!cfg.blockAds && !cfg.blockTrackers) return false
+  const parts = host.split('.')
+  for (let index = 0; index < parts.length - 1; index += 1) {
+    const candidate = parts.slice(index).join('.')
+    if (TRACKER_HOSTS.has(candidate)) return cfg.blockTrackers
+    if (!cfg.blockAds) continue
+    if (FALLBACK_BLOCKED_SET.has(candidate)) return cfg.blockAds
   }
   return false
 }
@@ -690,10 +695,24 @@ function installNetworkHandlers(ses: Session): void {
   ses.webRequest.onBeforeRequest((details, callback) => {
     try {
       const cfg = getSettings()
-      const url = new URL(details.url)
+      let url: URL
+      try {
+        url = new URL(details.url)
+      } catch {
+        callback({})
+        return
+      }
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        callback({})
+        return
+      }
 
-      // Safe Browsing check (enhanced mode blocks, standard mode warns)
-      if (cfg.safeBrowsing !== 'none' && (url.protocol === 'http:' || url.protocol === 'https:')) {
+      // Safe Browsing is a navigation-level check. Running an async threat
+      // lookup for every image, font and script on a heavy page added latency
+      // to hundreds of requests and made sites feel broken. Only top-level
+      // documents and frames are checked; subresources use the static lists.
+      const isNavigation = details.resourceType === 'mainFrame' || details.resourceType === 'subFrame'
+      if (cfg.safeBrowsing !== 'none' && isNavigation) {
         checkUrlSafe(details.url, { online: details.resourceType === 'mainFrame' }).then(({ safe, threatType }) => {
           if (threatType) {
             log.warn(`[SafeBrowsing] ${safe ? 'Warning' : 'Blocked'} ${threatType}: ${details.url}`)
@@ -703,7 +722,6 @@ function installNetworkHandlers(ses: Session): void {
             callback({ cancel: true })
             return
           }
-          // Continue with other checks
           continueRequestChecks(details, cfg, callback)
         }).catch(() => continueRequestChecks(details, cfg, callback))
         return
@@ -726,39 +744,42 @@ function installNetworkHandlers(ses: Session): void {
       /* ignore malformed URLs in the warning path */
     }
 
-    const responseHeaders = details.responseHeaders || {}
-    if (!responseHeaders['X-Content-Type-Options']) responseHeaders['X-Content-Type-Options'] = ['nosniff']
-    if (!responseHeaders['Referrer-Policy']) responseHeaders['Referrer-Policy'] = ['strict-origin-when-cross-origin']
-    if (!responseHeaders['Content-Security-Policy']) {
-      responseHeaders['Content-Security-Policy'] = [
-        [
-          "default-src 'self' data: blob:;",
-          "script-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:;",
-          "style-src 'self' 'unsafe-inline' data:;",
-          "img-src 'self' data: blob:;",
-          "font-src 'self' data:;",
-          "connect-src 'self' data: blob: https: wss:;",
-          "frame-src 'self' data:;",
-          "media-src 'self' data: blob:;",
-          "worker-src 'self' blob:;",
-        ].join(' '),
-      ]
-    }
+    const responseHeaders = { ...(details.responseHeaders || {}) }
+    // Header names are case-insensitive. Writing a second "Content-Security-
+    // Policy" key next to a site's lowercase `content-security-policy` made
+    // Chromium enforce BOTH policies, which blocked cross-origin images,
+    // fonts, frames and scripts on many sites. A browser must never invent a
+    // CSP for the open web: fill in only conservative headers that are absent.
+    const hasHeader = (name: string): boolean =>
+      Object.keys(responseHeaders).some((key) => key.toLowerCase() === name.toLowerCase())
+    if (!hasHeader('X-Content-Type-Options')) responseHeaders['X-Content-Type-Options'] = ['nosniff']
+    if (!hasHeader('Referrer-Policy')) responseHeaders['Referrer-Policy'] = ['strict-origin-when-cross-origin']
     callback({ responseHeaders })
   })
 }
 
 function continueRequestChecks(details: Electron.OnBeforeRequestListenerDetails, cfg: SecurityConfig, callback: (response: { cancel?: boolean; redirectURL?: string }) => void): void {
-  if (cfg.httpsOnly && details.url.startsWith('http://')) {
-    const url = new URL(details.url)
-    if (!isPrivateHostname(url.hostname)) {
-      callback({ redirectURL: `https://${details.url.slice('http://'.length)}` })
-      return
-    }
+  let url: URL
+  try {
+    url = new URL(details.url)
+  } catch {
+    callback({})
+    return
   }
 
-  if ((cfg.blockAds || cfg.blockTrackers) && !isAllowlisted(new URL(details.url).hostname.toLowerCase(), details.referrer)) {
-    if (isBlockedHost(new URL(details.url).hostname.toLowerCase(), cfg)) {
+  if (cfg.httpsOnly && url.protocol === 'http:' && !isPrivateHostname(url.hostname)) {
+    callback({ redirectURL: `https://${details.url.slice('http://'.length)}` })
+    return
+  }
+
+  // Never block a top-level navigation with the ad/tracker fallback. If the
+  // user explicitly opens a domain, that is their decision; blocking here just
+  // produces a blank page with no explanation. Subresources still follow the
+  // configured lists.
+  const isMainFrame = details.resourceType === 'mainFrame'
+  if (!isMainFrame && (cfg.blockAds || cfg.blockTrackers)) {
+    const host = url.hostname.toLowerCase()
+    if (!isAllowlisted(host, details.referrer) && isBlockedHost(host, cfg)) {
       callback({ cancel: true })
       return
     }

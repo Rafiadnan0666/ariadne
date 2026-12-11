@@ -89,10 +89,10 @@ function isToolSupportError(error: unknown): boolean {
 }
 
 const TEXT_TOOL_PROTOCOL = `TEXT TOOL PROTOCOL (fallback when native tool calling is unavailable)
-If native tool calls are not available, write tool calls as one JSON object per line, exactly like this:
-{"tool":"search","args":{"query":"current population of Japan"}}
+If native tool calls are not available, make tool calls as one JSON object per line. You may write one brief plan first, but a plan is never a substitute for a tool call. Make the first required tool call in the same response, immediately after the plan. Examples:
+{"tool":"research","args":{"query":"why life may exist beyond Earth","maxSources":6}}
 {"tool":"open_tabs","args":{"urls":["https://example.com"],"background":true}}
-After the tools run, the results appear in the conversation. Continue with the next call or write the final answer. Never wrap a tool call in Markdown fences and never invent tool names or parameter names.`;
+After the tools run, results appear in the conversation. Continue with the next call or write the final answer. Never wrap calls in Markdown fences. Never invent tool names or parameters.`;
 
 export class ProviderRegistry {
   private providers = new Map<string, ProviderAdapter>();
@@ -664,6 +664,10 @@ export class ProviderRegistry {
       return { success: false, denied: true, error: permissionDeniedMessage(requiredFlag) };
     }
 
+    if (AGENT_APPROVAL_TOOLS.has(name) && !context.requestApproval) {
+      return { success: false, denied: true, error: 'This action requires user approval.' };
+    }
+
     if (AGENT_APPROVAL_TOOLS.has(name) && context.requestApproval) {
       const autoApproved =
         (RESEARCH_APPROVAL_TOOLS.has(name) && permissions.autoApproveResearch) ||
@@ -753,7 +757,8 @@ You drive real Chromium tabs, read pages, fill forms on the user's behalf, and p
 AVAILABLE TOOLS — USE EXACT PARAMETER NAMES:
 - navigate({ "url": "https://..." }) — go to URL or search query in CURRENT tab only
 - search({ "query": "search terms" }) — search web, returns links + snippets directly
-- open_tabs({ "urls": ["https://...", "https://..."], "background": true }) — OPEN MULTIPLE TABS AT ONCE (use this for research!)
+- research({ "query": "topic", "maxSources": 4 }) — SEARCH + OPEN MULTIPLE TABS + READ EVERY PAGE in one call. Use this first for research, comparisons, papers and fact-checking
+- open_tabs({ "urls": ["https://...", "https://..."], "background": true }) — OPEN MULTIPLE TABS AT ONCE (use when you already have URLs)
 - list_tabs({}) — list all open tabs with IDs
 - switch_tab({ "tabId": "tab-id" }) — switch agent target to another tab
 - extract({ "tabId": "tab-id" }) — read page content from specific tab
@@ -771,7 +776,10 @@ AVAILABLE TOOLS — USE EXACT PARAMETER NAMES:
 - update_summary({ "append": "..." }) — edit session summary
 - add_finding({ "title": "...", "body": "...", "sourceUrls": ["..."] }) — record finding
 - add_source({ "title": "...", "url": "..." }) — add reference
-- write_paper({ "title": "...", "sections": [...] }) — create paper
+- write_paper({ "title": "...", "sections": [...] }) — create or replace a paper
+- append_paper_section({ "heading": "...", "body": "..." }) — add/continue one section (use for long papers)
+- read_paper({ "paperId": "..." }) — read full paper text before editing
+- export_document({ "target": "paper", "format": "docx" }) — write a DOCX, PDF or HTML file in Downloads
 - read_personality({}) — read local notes
 - request_user_action({ "reason": "..." }) — hand control to user
 
@@ -782,23 +790,28 @@ AVAILABLE TOOLS — USE EXACT PARAMETER NAMES:
 ${TEXT_TOOL_PROTOCOL}
 
 CORRECT MULTI-TAB RESEARCH WORKFLOW:
-1. search({ "query": "your topic" }) — get result URLs
-2. open_tabs({ "urls": ["url1", "url2", "url3", "url4"] }) — open 4+ tabs at once
-3. extract({ "tabId": "tab-id-from-list_tabs" }) — read each tab; extraction indexes it for retrieval
-4. retrieve({ "query": "specific evidence you need" }) — search across every page extracted so far
-5. switch_tab({ "tabId": "..." }) — if you need to click/type on another tab
-6. add_source({ "title": "...", "url": "..." }) — save each source
-7. write_paper({ "title": "...", "sections": [...] }) — write the paper
+1. research({ "query": "your topic", "maxSources": 4 }) — searches, opens 4 tabs, reads them, indexes them and saves sources in ONE call
+2. retrieve({ "query": "specific evidence you need" }) — pull exact passages across every page read so far
+3. list_tabs({}) — see every source tab when you need to interact with one
+4. switch_tab({ "tabId": "..." }) + extract({ "tabId": "..." }) — inspect a single page more closely
+5. add_finding({ "title": "...", "body": "...", "sourceUrls": ["..."] }) — save each key finding
+6. add_source({ ... }) — only for sources you found outside research/extract (research saves its sources automatically)
+7. write_paper({ "title": "...", "sections": [...] }) — create the paper with real prose
+8. append_paper_section({ "heading": "...", "body": "..." }) — deepen long papers section by section
+9. export_document({ "target": "paper", "format": "docx" }) — only when the user asks for a file
 
 User policy: ${permissionSummary}
 
 WORKSPACE (editable by user and by you)
 - read_session first if you will modify the workspace.
+- read_paper before editing an existing paper so you do not overwrite the user's prose.
 - add_source creates a Mendeley-ready reference and returns [[cite:source-id]].
 - add_finding records evidence on //ariadne/session/findings.
 - update_summary edits //ariadne/session/summary. Append unless the user explicitly asks for a rewrite; never silently erase their prose.
-- write_paper creates or updates an editable paper with sections, abstract and citation style. Cite with [[cite:id]] tokens; Ariadne renders them and builds the bibliography.
+- write_paper creates or replaces an editable paper with sections, abstract and citation style. Cite with [[cite:id]] tokens; Ariadne renders them and builds the bibliography.
+- append_paper_section writes one section at a time. Reusing an existing heading appends to that section. Use it for long papers instead of regenerating all sections.
 - If the user asks for a paper, report, essay or literature review, you MUST call write_paper and populate real sections before you finish. Do not paste the whole paper into chat only.
+- If the user asks for a Word/PDF/HTML document or a downloadable file, call export_document and report the file path.
 
 LOGINS AND HUMAN CHECKS
 - You must NEVER type a password, one-time code, or account credential, and never submit a login/sign-up/authentication form. This is enforced at runtime.
@@ -811,8 +824,9 @@ RULES
 4. If an action fails, change approach once (different query, engine, selector).
 5. Do not repeat a plan announcement. Either call a tool or finish.
 6. Finish with a direct written answer, not with another plan. Mention blocked sources and what the user can do next.
-7. You may open several background tabs; this is expected for research, not a reason to stop.
-8. Keep final answers concise but complete, with source titles/URLs or citation tokens when the workspace is involved.
+7. RESEARCH DEPTH: never stop after one page for a research, comparison, news, paper or "find out about" task. Use research() or open_tabs() to gather at least 3 independent sources before synthesising. One page is only acceptable for a narrow lookup or when the user asked about the current page.
+8. When the answer depends on facts, cite the source title/URL or the [[cite:id]] token. Prefer primary sources and independent outlets.
+9. Keep final answers concise but complete. For papers, the workspace document is the deliverable; the chat message is a short summary.
 
 ${researchContext ? `LIVE RESEARCH WORKSPACE\n${researchContext}\n` : ''}
 ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or credentials)\n${personalityContext}\n` : ''}`
@@ -827,10 +841,15 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     // Loop guard state. Models can get stuck announcing a plan and re-calling
     // the same tool forever; we detect identical calls and cut them off.
     const callSignatures = new Map<string, number>();
+    // Read-only tools may legitimately be called twice on the same tab (the
+    // page can change after scrolling, clicking or waiting). Mutating tools
+    // still run exactly once per identical argument set.
+    const repeatableReads = new Set(['extract', 'screenshot', 'retrieve']);
     let lastAssistantText = '';
     let consecutiveBlockedSteps = 0;
     let emptyResponseRetries = 0;
     let unparsedCallRetries = 0;
+    let planOnlyRetries = 0;
 
     // Native tool calls are preferred, but many proxies/models either omit the
     // capability flag or reject the `tools` field. Both cases fall back to the
@@ -889,7 +908,7 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         }
       }
 
-      return history.map((entry) => {
+      const converted: ChatMessage[] = history.map((entry): ChatMessage => {
         if (entry.role === 'assistant' && entry.toolCalls && entry.toolCalls.length > 0) {
           const text = asText(entry.content).trim();
           const calls = entry.toolCalls
@@ -917,6 +936,18 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         }
         return entry;
       });
+      // Several local chat templates only permit a system message first.
+      // Agent nudges added later in the loop must not break that ordering.
+      const systemMessages = converted.filter((entry) => entry.role === 'system');
+      const otherMessages = converted.filter((entry) => entry.role !== 'system');
+      const systemPrompt = systemMessages
+        .map((entry) => asText(entry.content).trim())
+        .filter(Boolean)
+        .join('\n\n');
+      return [
+        ...(systemPrompt ? [{ role: 'system' as const, content: systemPrompt }] : []),
+        ...otherMessages,
+      ];
     };
 
     while (steps < stepBudget) {
@@ -937,7 +968,7 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
       const requestMessages = useNativeTools ? messages : textModeMessages(messages);
       if (!useNativeTools && nearStepLimit) {
         requestMessages.push({
-          role: 'system',
+          role: 'user',
           content: 'Step limit reached. Do not call any tools. Write the final answer now using the evidence already gathered.',
         });
       }
@@ -1035,8 +1066,9 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         for (const toolCall of toolCalls) {
           const signature = signatureOf(toolCall);
           const timesCalled = callSignatures.get(signature) ?? 0;
+          const maxSameCall = repeatableReads.has(toolCall.function.name) ? 2 : 1;
 
-          if (timesCalled >= 1) {
+          if (timesCalled >= maxSameCall) {
             blockedThisStep++;
             const duplicateMessage =
               `Error: blocked duplicate call. You already called ${toolCall.function.name} with these exact arguments. ` +
@@ -1112,6 +1144,23 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
       }
 
       const finalText = asText(message.content).trim();
+      const requestedAction = [...messages].reverse().find((entry) => entry.role === 'user')?.content;
+      const requestText = typeof requestedAction === 'string' ? requestedAction : '';
+      const requestedToolAction = /\b(research|find|search|look up|open|gather|verify|check|browse|navigate|click|type|fill|select|submit|scroll|screenshot|export)\b/i.test(requestText);
+      const promisedToolAction =
+        /\b(i(?:'|’)ll|i will|let me|next i|first i)\b.{0,180}\b(find|search|research|look up|open|gather|verify|check|browse)\b/i.test(finalText) ||
+        /\b(can't|cannot|couldn't|could not|unable to|i can’t|i cannot|i'm unable)\b.{0,120}\b(search|open|browse|access|find|research)\b/i.test(finalText);
+      if (requestedToolAction && promisedToolAction && planOnlyRetries < 1) {
+        planOnlyRetries++;
+        messages.push({ role: 'assistant', content: finalText });
+        messages.push({
+          role: 'user',
+          content:
+            'You announced an action but did not call a tool. Do it now. Reply with one JSON tool call on its own line, e.g. {"tool":"research","args":{"query":"...","maxSources":5}}. Do not repeat the plan.',
+        });
+        onStep({ type: 'observe', content: 'The model announced a plan without acting; prompting once for the first tool call.' });
+        continue;
+      }
 
       // A call the parser could not understand must never end the run as if it
       // were the final answer. Ask once for a clean call, then continue.
@@ -1119,7 +1168,7 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         unparsedCallRetries++;
         messages.push({ role: 'assistant', content: finalText });
         messages.push({
-          role: 'system',
+          role: 'user',
           content:
             'Your last message contained a tool call that could not be parsed. Do not explain it. ' +
             'Reply with exactly one line per call: {"tool":"tool_name","args":{...}} using one of the available tool names, ' +
@@ -1146,7 +1195,7 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         // returned an empty response.)" to the user.
         emptyResponseRetries++;
         messages.push({
-          role: 'system',
+          role: 'user',
           content:
             'Your previous response was empty. Either call a tool that moves the task forward or write the final answer for the user now.',
         });

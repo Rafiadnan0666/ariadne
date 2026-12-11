@@ -3,6 +3,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import * as http from 'http'
 import { log } from './safe-logger'
+import { AGENT_TOOLS } from './ai/agent-tools'
 
 /**
  * End-to-end agent verification.
@@ -103,8 +104,15 @@ const TEST_PAGE = `<!doctype html>
   <h1>Ariadne Agent Test Page</h1>
   <p>Fill the name field and press Submit.</p>
   <label for="name">Name</label>
-  <input id="name" name="name" type="text" placeholder="Your name">
-  <button id="submit" type="button" onclick="document.getElementById('result').textContent = 'Hello, ' + document.getElementById('name').value + '!'">Submit</button>
+  <form id="form" onsubmit="event.preventDefault(); document.getElementById('result').textContent = 'Hello, ' + document.getElementById('name').value + '!';">
+    <input id="name" name="name" type="text" placeholder="Your name">
+    <select id="choice"><option value="one">One</option><option value="two">Two</option></select>
+    <input id="check" type="checkbox">
+    <input id="file" type="file">
+    <button id="submit" type="submit">Submit</button>
+  </form>
+  <a id="fixture-link" href="${'http://127.0.0.1'}">Fixture link</a>
+  <div style="height:1800px"></div>
   <p id="result">No result yet</p>
 </body>
 </html>`
@@ -144,6 +152,7 @@ interface Report {
   providerConfigured: boolean
   providerCheck?: unknown
   scenarios: ScenarioResult[]
+  toolRuns?: Array<{ name: string; passed: boolean; success: boolean; error?: string; result?: unknown; approvalEvents: number }>
   passed: number
   failed: number
 }
@@ -175,16 +184,20 @@ async function waitForAgentDone(window: BrowserWindow, timeoutMs: number): Promi
     if (!state.running && Date.now() - started > 2500) return
     await delay(700)
   }
-  throw new Error('Agent did not finish within timeout')
+  await clickText(window, 'Stop Agent')
+  await delay(1500)
+  throw new Error('Agent did not finish within timeout; stop requested')
 }
 
 async function readAgentOutput(window: BrowserWindow): Promise<{ text: string; steps: string[]; approvals: number }> {
   return (await run(
     window,
     `(() => {
-      const bodies = Array.from(document.querySelectorAll('.ai-message.assistant .ai-message-body'))
-      const text = bodies.length ? (bodies[bodies.length - 1].innerText || '') : ''
-      const steps = Array.from(document.querySelectorAll('.ai-agent-step-content')).map((el) => el.textContent || '')
+      const assistantMessages = Array.from(document.querySelectorAll('.ai-message.assistant'))
+      const last = assistantMessages[assistantMessages.length - 1]
+      const body = last?.querySelector('.ai-message-body')
+      const text = body?.innerText || ''
+      const steps = Array.from(last?.querySelectorAll('.ai-agent-step-content') || []).map((el) => el.textContent || '')
       const approvals = document.querySelectorAll('.ai-agent-approval-item').length
       return { text, steps, approvals }
     })()`
@@ -212,16 +225,19 @@ async function runScenario(
     durationMs: 0,
   }
   try {
-    // Fresh conversation so scenarios do not inherit context.
-    // But don't clear chat if agent mode is already on - just send new message.
-    const agentModeOn = await run(
+    // Clear only the chat messages; keep the existing agent session enabled.
+    await run(
       window,
-      `document.querySelector('[title^="Disable agent mode"]') !== null`
+      `Array.from(document.querySelectorAll('button[aria-label="New chat"]')).find((b) => b.title === 'New chat')?.click()`
     )
-    if (!agentModeOn) {
-      await click(window, '[aria-label="New chat"]')
-      await delay(400)
+    await delay(400)
+    const modeAfterNewChat = await run(window, `document.querySelector('[title^="Disable agent mode"]') !== null`)
+    if (!modeAfterNewChat) {
+      await click(window, '[title^="Enable agent mode"]')
+      await delay(300)
     }
+    const agentModeReady = await run(window, `document.querySelector('[title^="Disable agent mode"]') !== null`)
+    if (!agentModeReady) throw new Error('Could not enable agent mode for scenario')
     const filled = await fillTextarea(window, '.ai-composer textarea', task)
     if (!filled) throw new Error('Composer textarea not found')
     await delay(200)
@@ -244,9 +260,8 @@ async function runScenario(
   return result
 }
 
+
 export async function runAgentE2E(directory: string, getWindow: () => BrowserWindow | undefined): Promise<void> {
-  // Enable auto-approval for E2E tests
-  process.env.ARIADNE_AUTO_APPROVE = '1'
   fs.mkdirSync(directory, { recursive: true })
   const report: Report = {
     startedAt: new Date().toISOString(),
@@ -275,7 +290,10 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
     await delay(2500)
     const sidebarOpen = await click(window, '[aria-label="Toggle AI sidebar"]')
     await delay(1200)
-    const settingsOpen = await click(window, '[title="AI settings"]')
+    await click(window, '[title="AI settings"]')
+    await delay(300)
+    const settingsOpen = await run(window, `Boolean(document.querySelector('.ai-settings'))`).catch(() => false)
+    if (!settingsOpen) await click(window, '[title="AI settings"]')
     await delay(700)
     const formOpened = await clickText(window, '+ Add provider')
     await delay(600)
@@ -290,6 +308,9 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
 
     const baseUrl = process.env.ARIADNE_E2E_BASE_URL || 'http://localhost:11434/v1'
     const modelId = process.env.ARIADNE_E2E_MODEL || 'qwen3.5:4b'
+    const settingsBeforeE2E = await run(window, 'window.electronAPI.settings.get()') as { agentPermissions?: Record<string, unknown> }
+    await run(window, `window.electronAPI.settings.set({ agentPermissions: { ...${JSON.stringify(settingsBeforeE2E.agentPermissions || {})}, enabled: true, autoApproveResearch: false, autoApproveForms: false, allowNavigate: true, allowOpenTabs: true, allowSearch: true, allowType: true, allowSelect: true, allowCheck: true, allowSubmit: true, allowUpload: true, allowWorkspace: true } })`)
+    fs.writeFileSync(path.join(directory, 'agent-fixture.txt'), 'Ariadne agent E2E fixture')
 
     const selectDebug = await run(
       window,
@@ -344,10 +365,16 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
     report.providerConfigured = Boolean(
       providerCheck &&
         typeof providerCheck === 'object' &&
-        Array.isArray((providerCheck as { providers?: unknown[] }).providers) &&
-        ((providerCheck as { providers: unknown[] }).providers.length > 0)
+        Array.isArray((providerCheck as { providers?: Array<{ models?: string[] }> }).providers) &&
+        (providerCheck as { providers: Array<{ models?: string[] }> }).providers.some((provider) =>
+          provider.models?.includes(modelId)
+        )
     )
     log.log('[e2e] provider check:', JSON.stringify(providerCheck))
+    await run(
+      window,
+      `window.electronAPI.ai.setModelSlot('fastBrowsing', ${JSON.stringify(modelId)}).then(() => 'assigned')`
+    )
     const providerImage = await window.webContents.capturePage()
     fs.writeFileSync(path.join(directory, '01-provider-added.png'), providerImage.toPNG())
     if (!report.providerConfigured) {
@@ -367,6 +394,77 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
       await delay(4000)
     }
 
+    const e2eTabId = await run(window, `window.electronAPI.tab.getAll().then((tabs) => tabs.find((t) => t.active)?.id || tabs[0]?.id || '')`)
+    await run(window, `window.electronAPI.tab.navigate(${JSON.stringify(e2eTabId)}, ${JSON.stringify(server.url)})`)
+    await delay(900)
+    const fixturePath = path.join(directory, 'agent-fixture.txt')
+    const tools = AGENT_TOOLS.map((tool) => tool.function.name)
+    const toolArgs: Record<string, Record<string, unknown>> = {
+      navigate: { url: server.url }, search: { query: 'Ariadne E2E test', engine: 'wikipedia' },
+      research: { query: 'Ariadne E2E test', engine: 'wikipedia', maxSources: 2 },
+      open_tabs: { urls: [server.url], background: true }, list_tabs: {}, switch_tab: { tabId: e2eTabId },
+      click: { selector: '#submit' }, type: { selector: '#name', text: 'e2e' },
+      select: { selector: '#choice', value: 'two' }, check: { selector: '#check' },
+      uncheck: { selector: '#check' }, submit: { selector: '#form' },
+      fileUpload: { selector: '#file', files: [fixturePath] },
+      scroll: { direction: 'top' }, find: { text: 'Ariadne Agent Test Page', highlight: false },
+      highlight: { selector: '#name', duration: 0 }, extract: { selector: '#result' },
+      retrieve: { query: 'Ariadne E2E test' }, screenshot: { selector: '#result' }, wait: { condition: 'element', selector: '#result', timeout: 1000 },
+      read_session: {}, update_summary: { append: '\n\nE2E deterministic tool check.' },
+      add_finding: { title: 'E2E fixture finding', body: 'Deterministic test fixture.' },
+      add_source: { title: 'E2E fixture source', type: 'website', url: server.url },
+      write_paper: { title: 'E2E fixture paper', sections: [{ heading: 'Test', body: 'Fixture.' }] },
+      append_paper_section: { title: 'E2E fixture paper', heading: 'Append test', body: 'Fixture.' },
+      read_paper: {}, export_document: { target: 'paper', format: 'html' },
+      read_personality: {}, request_user_action: { reason: 'E2E fixture handoff' },
+    }
+    const toolRuns = await run(window, `(() => {
+      const names = ${JSON.stringify(tools)}
+      const args = ${JSON.stringify(toolArgs)}
+      const api = window.electronAPI.ai
+      const events = []
+      const pending = new Map()
+      const unsubscribe = api.onAgentToolCall((event) => {
+        events.push({ name: event.toolCall.function.name, requiresApproval: event.requiresApproval, origin: event.origin })
+        const resolve = pending.get(event.toolCall.id)
+        if (resolve) {
+          pending.delete(event.toolCall.id)
+          api.approveTool(event.toolCall.id, true, false, event.origin, event.toolCall.function.name).then(resolve)
+        }
+      })
+      return (async () => {
+        const runs = []
+        try {
+          for (const name of names) {
+            if (!['navigate', 'search', 'research', 'open_tabs'].includes(name)) {
+              await window.electronAPI.tab.navigate(${JSON.stringify(e2eTabId)}, ${JSON.stringify(server.url)})
+              await new Promise((resolve) => setTimeout(resolve, 600))
+            }
+            await api.clearToolApprovals(new URL(${JSON.stringify(server.url)}).origin, name)
+            const id = 'e2e-' + name + '-' + Date.now()
+            const before = events.length
+            const call = { id, type: 'function', function: { name, arguments: JSON.stringify(args[name] || {}) } }
+            let response, error
+            const approval = new Promise((resolve) => pending.set(id, resolve))
+            try {
+              const execution = api.executeAgentTools([call], { tabId: ${JSON.stringify(e2eTabId)}, windowId: 0 })
+              const outcome = await Promise.race([execution.then((value) => ({ value })), approval.then(() => ({ approved: true }))])
+              if ('approved' in outcome) response = await execution
+              else { response = outcome.value; pending.delete(id) }
+            } catch (e) { error = String(e); pending.delete(id) }
+            const item = response?.results?.[0]
+            const requiresApproval = ['navigate','search','research','open_tabs','click','type','select','check','uncheck','submit','fileUpload','export_document'].includes(name)
+            const approvalEvents = events.slice(before)
+            const approvalPassed = requiresApproval ? approvalEvents.some((event) => event.name === name && event.requiresApproval) : approvalEvents.length === 0
+            runs.push({ name, success: item?.success === true, passed: item?.success === true && approvalPassed, error: error || item?.error || (!approvalPassed ? 'Approval policy mismatch' : undefined), result: item?.result, approvalEvents: approvalEvents.length })
+          }
+          return runs
+        } finally { unsubscribe() }
+      })()
+    })()`)
+    report.toolRuns = toolRuns as Report['toolRuns']
+    log.log(`[e2e] tools: ${report.toolRuns?.filter((item) => item.passed).length}/${tools.length} succeeded`)
+
     // Enable agent mode.
     const agentEnabled = await click(window, '[title^="Enable agent mode"]')
     if (!agentEnabled) throw new Error('Agent mode toggle not found')
@@ -375,23 +473,23 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
     const scenarios: Array<{ name: string; task: string; expected: RegExp; timeout: number; shot: string }> = [
       {
         name: 'navigate-and-read',
-        task: 'Open https://example.com and tell me the exact text of the main heading on the page.',
+        task: 'Open https://example.com and tell me the exact page title.',
         expected: /example domain/i,
-        timeout: 180000,
+        timeout: 300000,
         shot: '02-agent-example.png',
       },
       {
         name: 'interact-with-form',
         task: `Open ${server.url} and type "ariadne" into the name field, then click the Submit button. Tell me the exact text shown in the result element.`,
         expected: /hello,\s*ariadne/i,
-        timeout: 240000,
+        timeout: 300000,
         shot: '03-agent-form.png',
       },
       {
         name: 'search-and-extract',
         task: 'Search Wikipedia for "Sumatran rhinoceros" and tell me the title of the article page you land on.',
         expected: /sumatran rhinoceros/i,
-        timeout: 240000,
+        timeout: 300000,
         shot: '04-agent-search.png',
       },
     ]

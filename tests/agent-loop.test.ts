@@ -100,11 +100,11 @@ async function run(
   task = 'list my tabs'
 ): Promise<{
   text: string;
-  toolCalls: Array<{ name: string; args: Record<string, unknown>; success: boolean }>;
+  toolCalls: Array<{ name: string; args: Record<string, unknown>; success: boolean; error?: string }>;
   steps: Array<{ type: string; content: string }>;
 }> {
   const { registry, maxSteps } = harness;
-  const toolCalls: Array<{ name: string; args: Record<string, unknown>; success: boolean }> = [];
+  const toolCalls: Array<{ name: string; args: Record<string, unknown>; success: boolean; error?: string }> = [];
   const steps: Array<{ type: string; content: string }> = [];
   const originalLog = console.log;
   const originalWarn = console.warn;
@@ -119,6 +119,7 @@ async function run(
         webContentsId: 1,
         window: null as never,
         permissions: { ...DEFAULT_AGENT_PERMISSIONS, maxSteps },
+        requestApproval: async () => true,
         listTabs: () => [
           { id: 'tab-1', title: 'One', url: 'https://one.test', active: true },
           { id: 'tab-2', title: 'Two', url: 'https://two.test', active: false },
@@ -129,6 +130,7 @@ async function run(
           name: toolCall.function.name,
           args: JSON.parse(toolCall.function.arguments || '{}'),
           success: result.success,
+          error: result.error,
         });
       },
       (step) => steps.push(step)
@@ -144,6 +146,38 @@ async function run(
     steps,
   };
 }
+
+test('registry denies approval-required calls without an approval callback', async () => {
+  const { registry } = createRegistry([], { supportsTools: false });
+  const result = await registry.executeToolCall(
+    { id: 'search-1', type: 'function', function: { name: 'search', arguments: '{"query":"test"}' } },
+    {
+      tabId: 'tab-1',
+      webContentsId: 1,
+      window: null as never,
+      permissions: { ...DEFAULT_AGENT_PERMISSIONS },
+    }
+  );
+  assert.equal(result.success, false);
+  assert.equal(result.denied, true);
+  assert.match(result.error || '', /requires user approval/i);
+});
+
+test('registry denies tool calls when agent is disabled', async () => {
+  const { registry } = createRegistry([], { supportsTools: false });
+  const result = await registry.executeToolCall(
+    { id: 'tabs-1', type: 'function', function: { name: 'list_tabs', arguments: '{}' } },
+    {
+      tabId: 'tab-1',
+      webContentsId: 1,
+      window: null as never,
+      permissions: { ...DEFAULT_AGENT_PERMISSIONS, enabled: false },
+    }
+  );
+  assert.equal(result.success, false);
+  assert.equal(result.denied, true);
+  assert.match(result.error || '', /agent is disabled/i);
+});
 
 test('text protocol continues after a zero-argument call', async () => {
   const harness = createRegistry(
@@ -195,6 +229,42 @@ test('unparsed tool markup triggers a retry instead of ending the run', async ()
   assert.equal(output.toolCalls[0].name, 'list_tabs');
   assert.match(output.text, /finished after reading the tabs/i);
   assert.ok(output.steps.some((step) => /could not parse/i.test(step.content)));
+});
+
+test('text protocol retries once when the model announces a plan without calling a tool', async () => {
+  const harness = createRegistry(
+    [
+      { content: "I'll list the open tabs now." },
+      { content: '{"tool":"list_tabs","args":{}}' },
+      { content: 'I listed the open tabs.' },
+    ],
+    { supportsTools: false }
+  );
+
+  const output = await run(harness, 'Open tabs and tell me what is open.');
+
+  assert.deepEqual(output.toolCalls.map((call) => call.name), ['list_tabs']);
+  assert.equal(output.toolCalls[0].success, true);
+  assert.match(output.text, /listed the open tabs/i);
+  assert.ok(output.steps.some((step) => /announced a plan without acting/i.test(step.content)));
+});
+
+test('text protocol turns claimed access failure into one real attempt', async () => {
+  const harness = createRegistry(
+    [
+      { content: 'I can\'t search the web from this chat session.' },
+      { content: '{"tool":"search","args":{"query":"life beyond Earth journal articles","engine":"wikipedia"}}' },
+      { content: 'I attempted the search, but the target tab is unavailable in this test.' },
+    ],
+    { supportsTools: false }
+  );
+
+  const output = await run(harness, 'Search the web for journal articles about life beyond Earth.');
+
+  assert.deepEqual(output.toolCalls.map((call) => call.name), ['search']);
+  assert.equal(output.toolCalls[0].success, false);
+  assert.match(output.toolCalls[0].error || '', /target tab .* not available/i);
+  assert.match(output.text, /attempted the search/i);
 });
 
 test('native tool calls continue the loop', async () => {

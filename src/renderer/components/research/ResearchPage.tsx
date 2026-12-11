@@ -242,6 +242,15 @@ export const ResearchPage: React.FC<ResearchPageProps> = ({
     if (!result?.canceled) notify(`Shareable page saved${result?.path ? `: ${result.path}` : ''}`, 'success')
   }
 
+  const exportPdf = async () => {
+    const result = await window.electronAPI.research.exportPdf({
+      sessionId: session.id,
+      target: exportTarget,
+      paperId: exportTarget === 'paper' ? activePaper?.id : undefined,
+    })
+    if (!result?.canceled) notify(`PDF saved${result?.path ? `: ${result.path}` : ''}`, 'success')
+  }
+
   return (
     <div className="research-page">
       <aside className="research-rail">
@@ -323,6 +332,9 @@ export const ResearchPage: React.FC<ResearchPageProps> = ({
           </button>
           <button className="secondary-btn small" onClick={() => void exportDocx()} disabled={busy === 'docx'}>
             <Icon name="download" size={13} /> Export DOCX
+          </button>
+          <button className="secondary-btn small" onClick={() => void exportPdf()}>
+            <Icon name="download" size={13} /> Export PDF
           </button>
           <button className="text-btn" onClick={() => void exportHtml()}>
             <Icon name="external" size={12} /> Save shareable HTML

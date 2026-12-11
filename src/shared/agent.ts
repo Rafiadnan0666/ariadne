@@ -61,6 +61,7 @@ export type AgentPermissionFlag =
 export const TOOL_PERMISSION: Record<string, AgentPermissionFlag | null> = {
   navigate: 'allowNavigate',
   search: 'allowSearch',
+  research: 'allowOpenTabs',
   open_tabs: 'allowOpenTabs',
   switch_tab: null,
   list_tabs: null,
@@ -77,16 +78,20 @@ export const TOOL_PERMISSION: Record<string, AgentPermissionFlag | null> = {
   extract: null,
   screenshot: null,
   wait: null,
+  retrieve: null,
   read_session: null,
   update_summary: 'allowWorkspace',
   add_finding: 'allowWorkspace',
   add_source: 'allowWorkspace',
   write_paper: 'allowWorkspace',
+  append_paper_section: 'allowWorkspace',
+  read_paper: null,
+  export_document: 'allowWorkspace',
   read_personality: null,
   request_user_action: null,
 }
 
-export const RESEARCH_APPROVAL_TOOLS = new Set(['navigate', 'search', 'open_tabs'])
+export const RESEARCH_APPROVAL_TOOLS = new Set(['navigate', 'search', 'research', 'open_tabs'])
 
 export const FORM_APPROVAL_TOOLS = new Set([
   'click',

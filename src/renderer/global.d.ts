@@ -335,6 +335,11 @@ declare global {
           target?: 'summary' | 'paper'
           paperId?: string
         }) => Promise<{ canceled: boolean; path?: string }>
+        exportPdf: (payload: {
+          sessionId?: string
+          target?: 'summary' | 'paper'
+          paperId?: string
+        }) => Promise<{ canceled: boolean; path?: string }>
         copyLink: (sessionId?: string) => Promise<{ link: string; copied: boolean }>
         onUpdated: (callback: (state: ResearchState) => void) => () => void
       }

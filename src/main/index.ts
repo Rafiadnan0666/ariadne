@@ -17,6 +17,7 @@ import {
   WebContentsView,
 } from 'electron'
 import * as path from 'path'
+import * as fs from 'fs'
 import Store from 'electron-store'
 import { randomUUID } from 'crypto'
 import {
@@ -55,7 +56,7 @@ import {
   type TabState,
 } from './tabs'
 import { aiSystem } from './ai'
-import { registerAgentToolHandlers, executeAgentTool, type AgentTabInfo } from './ai/agent-tools'
+import { type AgentTabInfo } from './ai/agent-tools'
 import { initToolApprovals, isToolAllowed, setToolAllowed, getToolApprovalDecisions, clearToolApprovals } from './ai/tool-approvals'
 import { storeCredential } from './ai/credentials'
 import { contextService } from './context/service'
@@ -1513,26 +1514,157 @@ function exportInputForSummary(session: ResearchSession): DocumentExportInput {
   }
 }
 
+function safeFileStem(value: string, fallback: string): string {
+  const stem = String(value || '')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '-')
+    .replace(/\s+/g, ' ')
+    .slice(0, 90)
+    .replace(/[. ]+$/g, '')
+    .trim()
+  if (!stem) return fallback
+  // Windows reserves these device names even when an extension is present.
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem)) return `${stem} document`
+  return stem
+}
+
+/**
+ * Render the shareable document HTML to PDF in a short-lived hidden window.
+ * This keeps PDF output dependency-free and visually consistent with the
+ * shareable HTML, including its print styles.
+ */
+async function writePdfDocument(
+  filePath: string,
+  input: DocumentExportInput,
+  sessionTitle: string
+): Promise<void> {
+  const tempPath = path.join(
+    app.getPath('temp'),
+    `ariadne-export-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.html`
+  )
+  writeShareHtml(tempPath, input, sessionTitle)
+  const win = new BrowserWindow({
+    show: false,
+    width: 900,
+    height: 1200,
+    webPreferences: {
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  })
+  try {
+    await win.loadFile(tempPath)
+    const pdf = await win.webContents.printToPDF({
+      printBackground: true,
+      pageSize: 'A4',
+      generateTaggedPDF: true,
+    })
+    fs.writeFileSync(filePath, pdf)
+  } finally {
+    if (!win.isDestroyed()) win.destroy()
+    try {
+      fs.unlinkSync(tempPath)
+    } catch {
+      // Temp cleanup is best-effort.
+    }
+  }
+}
+
+/**
+ * Agent-facing export. Unlike the save dialog path this writes straight into
+ * Downloads with a collision-safe name, so a headless agent run can finish the
+ * paper and hand the user a real file without another modal.
+ */
+async function exportResearchDocument(
+  sessionId: string | undefined,
+  request: { target: 'paper' | 'summary'; paperId?: string; format: 'docx' | 'html' | 'pdf' }
+): Promise<{ path: string; format: 'docx' | 'html' | 'pdf'; title: string }> {
+  const session = researchStore.getSession(sessionId)
+  const target = request?.target === 'summary' ? 'summary' : 'paper'
+  let input: DocumentExportInput
+  let title: string
+
+  if (target === 'paper') {
+    const paper =
+      session.papers.find((candidate) => candidate.id === request?.paperId) ||
+      session.papers.find((candidate) => candidate.id === session.activePaperId) ||
+      session.papers[0]
+    if (!paper) throw new Error('No paper selected. Create a paper first.')
+    input = exportInputForPaper(session, paper)
+    title = paper.title
+  } else {
+    input = exportInputForSummary(session)
+    title = session.title || 'Research session'
+  }
+
+  const format: 'docx' | 'html' | 'pdf' =
+    request?.format === 'html' ? 'html' : request?.format === 'pdf' ? 'pdf' : 'docx'
+  const extension = format === 'html' ? '.html' : format === 'pdf' ? '.pdf' : '.docx'
+  const dir = app.getPath('downloads')
+  fs.mkdirSync(dir, { recursive: true })
+  const stem = safeFileStem(title, 'Ariadne document')
+  let filePath = path.join(dir, `${stem}${extension}`)
+  for (let suffix = 1; fs.existsSync(filePath); suffix += 1) {
+    filePath = path.join(dir, `${stem} (${suffix})${extension}`)
+  }
+  if (format === 'html') {
+    writeShareHtml(filePath, input, session.title)
+  } else if (format === 'pdf') {
+    await writePdfDocument(filePath, input, session.title)
+  } else {
+    writeDocx(filePath, input)
+  }
+  return { path: filePath, format, title }
+}
+
 async function openAgentTabs(
   state: WindowState,
   urls: string[],
   options: { background: boolean }
 ): Promise<AgentTabInfo[]> {
-  const clean = urls.filter((url) => /^https?:/i.test(url)).slice(0, 12)
+  const clean = Array.from(
+    new Set(
+      urls
+        .filter((url) => /^https?:/i.test(url))
+        .map((url) => url.replace(/#.*$/, ''))
+        .filter(Boolean)
+    )
+  ).slice(0, 12)
   if (clean.length === 0) return []
+
+  // Reuse tabs the window already has open. Research runs often rediscover the
+  // same article; opening a second copy wastes a whole renderer process.
+  const existing = getTabs(state.id)
+  const byUrl = new Map<string, TabState>()
+  for (const tab of existing) {
+    if (!tab.url) continue
+    byUrl.set(tab.url.replace(/#.*$/, ''), tab)
+  }
+
   const created: string[] = []
   for (const url of clean) {
+    const reused = byUrl.get(url)
+    if (reused) {
+      created.push(reused.id)
+      continue
+    }
     const id = await createTabWithView(url, {
       windowId: state.id,
       isPrivate: state.isPrivate,
       active: options.background === false,
     })
     created.push(id)
+    const opened = getTabById(id)
+    if (opened?.url) byUrl.set(opened.url.replace(/#.*$/, ''), opened)
   }
   if (options.background !== false) {
     // Background research should not steal focus from the page the user is on.
     const active = activeTabFor(state.id)
     if (active) await setActiveTab(active.id, state.id)
+  } else if (created.length > 0) {
+    // Foreground calls end on the last requested tab, including reused ones.
+    await setActiveTab(created[created.length - 1], state.id)
   }
   await Promise.all(created.map((id) => waitForAgentTab(id)))
   const tabs = created
@@ -2891,6 +3023,8 @@ function registerIpc(): void {
       window: winState.window,
       permissions: getSettings().agentPermissions,
       sessionId: researchStore.getState().activeSessionId || undefined,
+      exportDocument: (input: { target: 'paper' | 'summary'; paperId?: string; format: 'docx' | 'html' | 'pdf' }) =>
+        exportResearchDocument(researchStore.getState().activeSessionId || undefined, input),
       getTabContents: (tabId: string) => {
         const target = getTabById(tabId)
         if (!target?.webContentsId) return null
@@ -2933,8 +3067,12 @@ function registerIpc(): void {
       },
       requestApproval: async (toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } }, preview: string) => {
         if (autoApprove) return true
-        const wc = tab.webContentsId ? webContents.fromId(tab.webContentsId) : null
-        const currentUrl = wc?.getURL() || tab.url
+        // Approvals are remembered per origin. Read the tab the agent is
+        // currently targeting (it may have switched since the run started),
+        // not the tab that happened to be active at launch.
+        const approvalTab = getTabById(toolContext.activeTabId || tab.id)
+        const wc = approvalTab?.webContentsId ? webContents.fromId(approvalTab.webContentsId) : null
+        const currentUrl = wc?.getURL() || approvalTab?.url || tab.url
         const origin = currentUrl ? originOf(currentUrl) : null
         
         if (origin) {
@@ -3002,6 +3140,8 @@ function registerIpc(): void {
       window: winState.window,
       permissions: getSettings().agentPermissions,
       sessionId: researchStore.getState().activeSessionId || undefined,
+      exportDocument: (input: { target: 'paper' | 'summary'; paperId?: string; format: 'docx' | 'html' | 'pdf' }) =>
+        exportResearchDocument(researchStore.getState().activeSessionId || undefined, input),
       getTabContents: (tabId: string) => {
         const target = getTabById(tabId)
         if (!target?.webContentsId) return null
@@ -3038,8 +3178,12 @@ function registerIpc(): void {
         return aiSystem.getRagContext(query, scoped, options);
       },
       requestApproval: async (toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } }, preview: string) => {
-        const wc = tab.webContentsId ? webContents.fromId(tab.webContentsId) : null
-        const currentUrl = wc?.getURL() || tab.url
+        // Approvals are remembered per origin. Read the tab the agent is
+        // currently targeting (it may have switched since the run started),
+        // not the tab that happened to be active at launch.
+        const approvalTab = getTabById(toolContext.activeTabId || tab.id)
+        const wc = approvalTab?.webContentsId ? webContents.fromId(approvalTab.webContentsId) : null
+        const currentUrl = wc?.getURL() || approvalTab?.url || tab.url
         const origin = currentUrl ? originOf(currentUrl) : null
         if (origin) {
           const cached = isToolAllowed(toolCall.function.name, origin)
@@ -3064,9 +3208,14 @@ function registerIpc(): void {
       },
     }
 
+    if (!Array.isArray(toolCalls) || toolCalls.length > 20) throw new Error('Invalid tool call batch')
     const results = []
     for (const toolCall of toolCalls) {
-      const result = await executeAgentTool(toolCall.function.name, JSON.parse(toolCall.function.arguments), toolContext)
+      if (!toolCall || toolCall.type !== 'function' || typeof toolCall.function?.name !== 'string' || typeof toolCall.function?.arguments !== 'string') {
+        results.push({ toolCallId: toolCall?.id, success: false, error: 'Invalid tool call' })
+        continue
+      }
+      const result = await aiSystem.getRegistry().executeToolCall(toolCall, toolContext)
       results.push({ toolCallId: toolCall.id, success: result.success, result: result.result, error: result.error, denied: result.denied })
       if (!event.sender.isDestroyed()) {
         event.sender.send('ai:agent:tool-result', { toolCall, result })
@@ -3240,6 +3389,35 @@ function registerIpc(): void {
     if (result.canceled || !result.filePath) return { canceled: true }
     const filePath = result.filePath.toLowerCase().endsWith('.html') ? result.filePath : `${result.filePath}.html`
     writeShareHtml(filePath, input, session.title)
+    clipboard.writeText(filePath)
+    return { canceled: false, path: filePath }
+  })
+  handle('research:export:pdf', async (event, payload: { sessionId?: string; target?: 'summary' | 'paper'; paperId?: string }) => {
+    const owner = ownerWindow(event)
+    const session = researchStore.getSession(payload?.sessionId)
+    const target = payload?.target === 'paper' ? 'paper' : 'summary'
+    let input: DocumentExportInput
+    let title: string
+    if (target === 'paper') {
+      const paper =
+        session.papers.find((candidate) => candidate.id === payload?.paperId) ||
+        session.papers.find((candidate) => candidate.id === session.activePaperId) ||
+        session.papers[0]
+      if (!paper) throw new Error('No paper selected. Create a paper first.')
+      input = exportInputForPaper(session, paper)
+      title = paper.title
+    } else {
+      input = exportInputForSummary(session)
+      title = session.title || 'Research session'
+    }
+    const result = await dialog.showSaveDialog(owner.window, {
+      title: 'Export to PDF',
+      defaultPath: path.join(app.getPath('documents'), `${safeFileStem(title, 'Ariadne document')}.pdf`),
+      filters: [{ name: 'PDF document', extensions: ['pdf'] }],
+    })
+    if (result.canceled || !result.filePath) return { canceled: true }
+    const filePath = result.filePath.toLowerCase().endsWith('.pdf') ? result.filePath : `${result.filePath}.pdf`
+    await writePdfDocument(filePath, input, session.title)
     clipboard.writeText(filePath)
     return { canceled: false, path: filePath }
   })
@@ -3449,7 +3627,6 @@ if (!hasLock) {
     await initTabs()
     await initExtensions()
     await aiSystem.getRegistry().initialize()
-    registerAgentToolHandlers()
     installApplicationMenu()
     registerIpc()
     initSafeBrowsing()

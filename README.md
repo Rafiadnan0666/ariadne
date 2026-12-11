@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="#whats-new-in-050"><strong>What's New in 0.5.0</strong></a> ·
   <a href="#whats-new-in-041"><strong>What's New in 0.4.1</strong></a> ·
   <a href="#whats-new-in-040"><strong>What's New in 0.4.0</strong></a> ·
   <a href="#quick-start"><strong>Quick Start</strong></a> ·
@@ -25,8 +26,52 @@ Ariadne is a desktop browser built with Electron, React and TypeScript. The brow
 
 **Platform:** Windows 11 (primary). No other OS is officially supported.
 
-**Download:** `dist-electron/Ariadne Browser Setup 0.4.0.exe` (148 MB) or latest release on [GitHub Releases](https://github.com/Rafiadnan0666/ariadne/releases)  
+**Download:** `dist-electron/Ariadne Browser Setup 0.5.0.exe` (148 MB) or latest release on [GitHub Releases](https://github.com/Rafiadnan0666/ariadne/releases)  
 **Repo:** https://github.com/Rafiadnan0666/ariadne
+
+---
+
+## What's New in 0.5.0
+
+Version 0.5.0 fixes rendering on heavy sites and turns agent research into a single, reliable workflow that reads several sources and can deliver a finished paper as a real file.
+
+### Heavy Sites Render Correctly Again
+
+- **Removed the browser-injected Content-Security-Policy.** Ariadne used to add its own CSP to responses that already had one. Because HTTP header names are case-insensitive, a site sending lowercase `content-security-policy` received a second policy with different key casing, and Chromium enforced both. That blocked cross-origin images, fonts, scripts, frames and media on many sites — the "missing images and dead animations" symptom.
+- **Header checks are now case-insensitive** and Ariadne only fills in `X-Content-Type-Options: nosniff` and `Referrer-Policy` when they are truly absent. It never invents a CSP for the open web.
+- **Safe Browsing runs on navigations, not subresources.** Live threat lookups now run only for main-frame and sub-frame documents instead of every image, font and script request. This removes hundreds of async checks per heavy page while keeping the local URLhaus/OpenPhish lists active.
+- **Adblock no longer cancels top-level navigations.** If you explicitly open a domain it loads, even when a fallback rule matches; subresources still follow the configured lists.
+- Faster blocked-host matching with a precomputed set, plus malformed/non-HTTP URLs are ignored safely.
+
+### Deep Research Tool
+
+- New `research({ query, maxSources })` agent tool performs the whole loop in one call: search, open several real background tabs, wait for client rendering, extract every page in parallel, index each page for RAG and auto-save citation-ready references.
+- Sources default to 4 and are bounded by the configured tab limit (2–8). Search-engine redirect pages, duplicates and the current host are skipped.
+- Opened URLs are deduplicated, and tabs already open are reused instead of spawning duplicate renderer processes.
+- Agent reads no longer leave infinite-scroll pages at the bottom: the extraction script restores the user's original scroll position afterwards.
+- The agent is now instructed to gather **at least three independent sources** for research, comparisons, news, papers and fact-checking instead of stopping after one page.
+
+### Paper & Document Workflow
+
+- `append_paper_section({ heading, body })` writes long papers section by section and appends to an existing heading instead of regenerating the whole document.
+- `read_paper({ paperId })` returns the full paper and its references so the agent can edit without overwriting the user's prose.
+- `export_document({ target, format })` writes a real DOCX, PDF or self-contained HTML file directly to Downloads with a collision-safe name, so an agent run can finish the deliverable without a save dialog. PDF output uses Chromium's print-to-PDF on the shareable document styles.
+- The agent prompt now requires a workspace paper (not a chat-only answer) when the user asks for a paper, report, essay or literature review, and requires export only when a file is requested.
+
+### Interface Refresh
+
+- A cohesive 0.5 visual layer: calmer surfaces, sharper type hierarchy, refined buttons, inputs, tabs, dialogs and research panes.
+- The chat composer has a visible **Agent** toggle, so agent mode is discoverable instead of hidden behind a hint.
+- New welcome copy and a one-click **Deep research** prompt that switches on agent mode and opens several sources.
+- Chat responses normalise content-part arrays from providers, so text is never silently dropped.
+
+### Reliability
+
+- Foreground `open_tabs` now aligns the agent's target tab with the last tab the user sees.
+- Tool approvals are keyed to the origin of the tab the agent is currently targeting, not the tab that was active when the run started.
+- Repeated read-only calls (`extract`, `screenshot`, `retrieve`) are allowed twice on the same arguments, since the page can change between reads; mutating tools remain single-shot per identical call.
+- Text-protocol mode now recognises the new research and paper tools (`deepResearch`, `appendPaperSection`, `readPaper`, `exportDocument`) and coerces scalar calls such as `research("topic")` and `readPaper("paper-id")`.
+- The unit suite passes: **72 tests**. Live Electron E2E passed all three model-driven smoke scenarios with `richardyoung/frognano-4b-2609:Q6_K`.
 
 ---
 
@@ -226,14 +271,16 @@ The AI system is local-first and runs entirely in the trusted main process.
 | Model slot routing | 5 slots | fastBrowsing, research, reasoning, coding, verification |
 | Streaming chat sidebar | Yes | Stop button, source citations for cross-tab context |
 | Full-page AI workspace | Yes | ChatGPT-style chat surface with live research brief, sessions and tabs |
-| Cross-tab RAG | BM25 | Extracts pages, chunks, ranks with normalized BM25, answers with citations; agent reads are indexed automatically |
+| Cross-tab RAG | BM25 | Extracts pages, chunks, ranks with normalized BM25, answers with citations; agent and deep-research reads are indexed automatically |
 | Research store | Yes | Session summary, findings, papers and references persisted locally as JSON |
 | Citation engine | 6 styles | APA, MLA, Chicago, IEEE, Vancouver, Harvard; author-date and numeric |
-| DOCX / HTML export | Yes | Dependency-free OOXML writer; editable Word output and shareable web snapshot |
+| DOCX / PDF / HTML export | Yes | Dependency-free OOXML writer; editable Word output, Chromium print-to-PDF, shareable web snapshot, and agent export straight to Downloads |
+| Deep research | Yes | `research({ query, maxSources })` searches, opens several background tabs, reads and indexes every page, and saves references in one call |
+| Paper editing | Incremental | `read_paper` + `append_paper_section` let the agent extend long papers without regenerating existing prose |
 | Personality vault | Yes | Obsidian-style Markdown in the local profile folder |
-| Agent runtime | 26 tools | Multi-tab research, RAG retrieval, extraction, forms, workspace editing, login handoff |
+| Agent runtime | 30 tools | Multi-tab deep research, RAG retrieval, extraction, forms, workspace editing, paper export, login handoff |
 | Permissions | Granular | Per-action capability flags, per-site approvals, runtime login barrier |
-| Page extraction | Injected script | Works on static pages; limited on heavy SPAs, infinite scroll, closed Shadow DOM |
+| Page extraction | Injected script | Static pages plus client-rendered pages after a short settle; restores scroll position; limited on closed Shadow DOM and virtualised lists |
 | Model discovery | Yes | Discover Models calls /v1/models |
 | Ariadne Search | Yes | Privacy-focused aggregator (DuckDuckGo + Brave) |
 | Document viewing | Yes | PDF, DOCX text extraction; XLSX table rendering |
@@ -247,12 +294,13 @@ Context is injected into normal chat and agent requests with source citations (t
 
 ### Research Workflow
 
-1. Open the full workspace (`Ctrl+Shift+E`) and describe a research question in agent mode.
-2. The agent opens several tabs, reads the pages, and records structured findings and references in the active session.
-3. Open **Summary** to edit the brief in Markdown. The agent sees your edits on its next run.
-4. Open **References** to correct metadata, then add citations to a paper with `[[cite:source-id]]` or use **Insert citation**.
-5. Open **Papers** to draft sections, preview the formatted document, and choose a citation style.
-6. Use **Copy share link**, **Export DOCX** or **Save shareable HTML**.
+1. Open the full workspace (`Ctrl+Shift+E`) and describe a research question in agent mode, or press **Deep research** in the chat composer.
+2. The agent calls `research()` — it searches, opens several real tabs in the background, reads every page and records citation-ready sources automatically. It gathers at least three independent sources for research tasks.
+3. Ask follow-up questions or use `retrieve` for exact passages across everything read so far.
+4. Open **Summary** to edit the brief in Markdown. The agent sees your edits on its next run.
+5. Open **References** to correct metadata, then add citations to a paper with `[[cite:source-id]]` or use **Insert citation**.
+6. Open **Papers** to draft sections, preview the formatted document, and choose a citation style. The agent can extend a paper incrementally with `append_paper_section` and reread it with `read_paper`.
+7. Use **Copy share link**, **Export DOCX**, **Export PDF**, **Save shareable HTML**, or ask the agent to `export_document`; files are written to Downloads.
 
 Everything is stored locally under the app's `userData` folder:
 - `research/sessions.json` — sessions, findings, sources and papers
@@ -262,7 +310,7 @@ Everything is stored locally under the app's `userData` folder:
 
 **Settings → Agent** separates capability from approval:
 
-- **Research without prompts** — navigation, search and opening tabs run autonomously.
+- **Research without prompts** — navigation, search, opening tabs and the deep-research sweep run autonomously.
 - **Ask before every form action** — click, type, select and check pause for approval.
 - **Page permissions** — each action can be disabled entirely; submit and upload are off by default.
 - **Always allow / deny** decisions are remembered per tool and site, and can be cleared from the same page.
@@ -276,13 +324,13 @@ The personality vault is plain Markdown, so you can edit it here, in Obsidian, o
 
 | Feature | Implementation | Status |
 |---------|----------------|--------|
-| **Safe Browsing** | Local URL/host/hash lists from URLhaus mirror + OpenPhish; optional Google Safe Browsing API key | Real |
+| **Safe Browsing** | Local URL/host/hash lists from URLhaus mirror + OpenPhish; optional Google Safe Browsing API key; live lookups run on main-frame/sub-frame navigations only | Real |
 | **HTTPS-Only** | `webRequest.onBeforeRequest` upgrade | Yes |
 | **Insecure warnings** | HTTP warning banner | Yes |
 | **DNS-over-HTTPS** | Chromium `configureHostResolver` (Google, Cloudflare, Quad9, System) with live test | Yes |
 | **Password breach check** | HIBP k-anonymity (SHA-1 prefix) | Yes |
-| **Ad/tracker blocker** | `declarativeNetRequest` with EasyList (limited on custom partitions) + `webRequest` fallback | Partial |
-| **CSP headers** | Injected via `webRequest.onHeadersReceived` | Yes |
+| **Ad/tracker blocker** | `declarativeNetRequest` with EasyList (limited on custom partitions) + `webRequest` fallback; never cancels top-level navigations | Partial |
+| **Security headers** | Adds `nosniff` and `Referrer-Policy` only when absent; never injects or duplicates a CSP | Yes |
 | **Certificate manager** | Opens `chrome://settings/certificates` | Yes |
 | **Renderer sandbox** | `sandbox: true`, `contextIsolation: true` | Enforced |
 | **IPC validation** | Sender checks on sensitive handlers | Enforced |
@@ -294,7 +342,7 @@ The personality vault is plain Markdown, so you can edit it here, in Obsidian, o
 
 ## Benchmarks
 
-> Baseline measurements from version 0.3.1 on Windows 11, 16 GB RAM, Ryzen 7 5800X. Version 0.4.0 adds no background services — profile expected to remain in same range.
+> Baseline measurements from version 0.3.1 on Windows 11, 16 GB RAM, Ryzen 7 5800X. Versions 0.4.x–0.5.0 add no background services — profile expected to remain in the same range.
 
 ### Cold Startup (lower is better)
 
@@ -349,7 +397,7 @@ For development: `npm run dev` rebuilds Electron side and launches.
 npm run build
 npx electron-builder --win --x64
 ```
-Output: `dist-electron/Ariadne Browser Setup 0.4.0.exe` (or current version)  
+Output: `dist-electron/Ariadne Browser Setup 0.5.0.exe` (or current version)  
 Code signing not configured — Windows shows unknown publisher warning.
 
 ### AI Setup
@@ -412,11 +460,11 @@ npm start
 │ MAIN PROCESS (TRUSTED)                                               │
 │                                                                      │
 │  Providers        Agent Tools        Credentials       Workspace     │
-│  multi-key        multi-tab research  keytar            windows/tabs  │
-│  fallback         forms + workspace   OS keychain       split layout  │
-│  rotation         login barrier       in-memory state   detach/merge  │
+│  multi-key        deep research      keytar            windows/tabs  │
+│  fallback         paper authoring     OS keychain       split layout  │
+│  rotation         forms + export      in-memory state   detach/merge  │
 │                                                                      │
-│  Research store (sessions/findings/papers)   DOCX/HTML exporter       │
+│  Research store (sessions/findings/papers)   DOCX/PDF/HTML exporter    │
 │  Personality vault (Markdown)               Tool approvals (per site) │
 │  Extensions (persist:ariadne)               Account profiles (Google) │
 └───────────────────────────────┬──────────────────────────────────────┘
@@ -449,7 +497,7 @@ src/
 ├── main/
 │   ├── index.ts               # App entry, IPC, windows, workspace, accounts, extensions
 │   ├── tabs.ts                # Tab state, ownership, SQLite history
-│   ├── security.ts            # HTTPS, adblock, breach check, DoH, CSP, threat feeds
+│   ├── security.ts            # HTTPS, adblock, breach check, DoH, threat feeds, safe headers
 │   ├── extensions.ts          # Extension manager (unpacked, .crx/.zip, CWS install)
 │   ├── accounts.ts            # Google account detection, profile store
 │   ├── menu.ts                # Application menu, keyboard shortcuts
@@ -459,11 +507,11 @@ src/
 │   │   ├── registry.ts        # ProviderRegistry: multi-key, fallback, retry
 │   │   ├── credentials.ts     # keytar secure storage
 │   │   ├── provider.ts        # ProviderAdapter and BaseProvider
-│   │   ├── agent-tools.ts     # Multi-tab research, forms, workspace tools, login guard
+│   │   ├── agent-tools.ts     # Deep research, forms, paper tools, export, login guard
 │   │   ├── tool-approvals.ts  # Persistent per-tool/per-site decisions
 │   │   ├── providers/         # 14 provider implementations
 │   │   └── context/           # Cross-tab intelligence (BM25, extraction, QA)
-│   ├── research/              # Research sessions, findings, papers, DOCX/HTML export
+│   ├── research/              # Research sessions, findings, papers, DOCX/PDF/HTML export
 │   ├── personality/           # Obsidian-compatible local Markdown vault
 ├── preload.ts                 # contextBridge IPC surface
 ├── shared/                    # Shared utilities and types
@@ -481,29 +529,27 @@ src/
 
 ## Verified Features
 
-All features tested with real models and real UI automation. Tests run against the built Electron app with isolated user data.
+Unit tests and selected Electron flows are verified. Do not treat the full tool list as end-to-end tested; the checked-in live harness currently covers three tasks.
 
 ### Unit Tests
 ```bash
-npm test                 # 67 tests: context pipeline, retrieval, tool-call recovery, agent loop, provider adapters
+npm test                 # 72 tests: context pipeline, retrieval, tool-call recovery, agent loop, provider adapters
 ```
 
-### E2E Agent Tests (8 scenarios, all pass)
-```bash
-node tests/agent-e2e.cjs # or C:\Users\BRAVO\AppData\Local\Temp\opencode\agent-ui-e2e.cjs
-```
+### Electron E2E Agent Harness
 
-| Scenario | Task | Result |
-|----------|------|--------|
-| **zero-arg** | Call `list_tabs()` with no arguments | Yes - Recovered and executed |
-| **react** | ReAct format (`Action: list_tabs`) | Yes - Parsed and executed |
-| **broken-call-retry** | Unparseable tool call | Yes - Auto-retry, recovered |
-| **approval-click** | Click with user approval | Yes - Approved, result captured |
-| **deny-click** | Click then deny | Yes - Stopped, message confirmed |
-| **select-option** | Select blue option | Yes - Selected with approval |
-| **file-upload** | Upload prepared file | Yes - CDP `setFileInputFiles` |
-| **stop-agent** | Cancel during run | Yes - Graceful abort |
-| **stop-during-approval** | Stop while waiting | Yes - Released approval, stopped |
+`src/main/e2e-agent.ts` runs when `ARIADNE_E2E_DIR` is set. It includes three model-driven smoke scenarios and a deterministic IPC pass over all 30 registered tools.
+
+Latest local run (`richardyoung/frognano-4b-2609:Q6_K`):
+
+- **Model-driven smoke:** 3/3 passed (navigation/read, form interaction, search/extract).
+- **Deterministic tool run:** 30/30 succeeded, including viewport screenshot capture.
+- **Approvals:** every approval-gated tool emitted the expected approval event; export used HTML and completed.
+- **External dependency:** `search` and `research` queried live Wikipedia; their data/results are not deterministic.
+- **Report:** `C:\Users\BRAVO\AppData\Local\Temp\opencode\ariadne-tools-e2e3\report.json`.
+- **Checks:** `npm run typecheck`, `npm test` (72/72), and `npm run build` passed.
+
+This deterministic pass covers every registered tool through renderer IPC; it is not a substitute for deterministic external search data or broader cross-platform UI testing.
 
 ### Features Verified
 
@@ -511,10 +557,11 @@ node tests/agent-e2e.cjs # or C:\Users\BRAVO\AppData\Local\Temp\opencode\agent-u
 - **Zero-argument calls**: `list_tabs()`, `read_session()`, `extract()` recover correctly
 - **ReAct format**: `Action: tool_name\nAction Input: {}` parsed and executed
 - **Broken call recovery**: Unparseable markup triggers auto-retry, then plain-text explanation
-- **Text protocol**: 9Router and other non-native tool adapters promote `reasoning_content` and `reasoning` into visible content
-- **Tool approvals**: Click/type/select/fileUpload pause for approval; allow/deny both work
-- **Stop button**: Aborts running agent and releases pending approvals
-- **Permissions**: Navigation/search/ tabs run autonomously; forms require approval
+- **Text protocol**: parser/agent-loop unit tests cover fallback, aliases, scalar calls, retries and native/tool-call recovery.
+- **Deep research**: runtime tool call passed; source results depend on live search. ScienceDirect-specific flow remains unverified.
+- **Paper workflow**: write, append, read, and HTML export tools passed runtime checks; full DOCX/PDF UI workflows remain unverified.
+- **Tool approvals**: current runtime pass verified approval events for each approval-gated tool.
+- **Live local-model smoke test**: 3/3 scenarios passed.
 
 #### UI Components
 - **AI sidebar**: Toggle (`Ctrl+Shift+A`), composer, chat history, agent trace
@@ -527,7 +574,8 @@ node tests/agent-e2e.cjs # or C:\Users\BRAVO\AppData\Local\Temp\opencode\agent-u
 #### Security & Privacy
 - **Local threat feeds**: URLhaus (mirror) + OpenPhish, auto-refresh 30 min, manual refresh
 - **DNS-over-HTTPS**: Google, Cloudflare, Quad9, System (off), live test button
-- **Ad/tracker blocking**: `declarativeNetRequest` + `webRequest` fallback, allowlist management
+- **Ad/tracker blocking**: `declarativeNetRequest` + `webRequest` fallback, allowlist management, top-level navigations always allowed
+- **Browser-safe headers**: Adds `nosniff`/`Referrer-Policy` only when missing and never duplicates a site's CSP
 - **Password breach check**: HIBP k-anonymity (SHA-1 prefix)
 - **HTTPS-Only**: Automatic upgrade via `webRequest.onBeforeRequest`
 - **Insecure warnings**: HTTP warning banner
@@ -541,18 +589,9 @@ node tests/agent-e2e.cjs # or C:\Users\BRAVO\AppData\Local\Temp\opencode\agent-u
 - **Popup/options windows**: Native windows, DevTools available
 - **Persist across restarts**: `persist:ariadne` session
 
-#### Automation (E2E Test Results)
-```
-zero-arg:        PASS — zero-argument tool completed
-react:           PASS — ReAct path listed the tabs successfully
-broken-call:     PASS — Recovered from the broken call and finished
-approval-click:  PASS — click ran after approval (1 approval)
-deny-click:      PASS — denied the click (1 denial)
-select-option:   PASS — selected the blue option (1 approval)
-file-upload:     PASS — uploaded the file successfully (1 approval)
-stop-agent:      PASS — Agent stopped
-stop-during-approval: PASS — Agent stopped (0 approvals)
-```
+#### Automation
+
+Latest live Electron run: 3/3 smoke tasks and all 30 deterministic tool checks passed with `richardyoung/frognano-4b-2609:Q6_K`. Approval events and HTML export passed; search/research used live Wikipedia. Report: `C:\Users\BRAVO\AppData\Local\Temp\opencode\ariadne-tools-e2e4\report.json`.
 
 ### Build & Run
 
@@ -589,7 +628,7 @@ stop-during-approval: PASS — Agent stopped (0 approvals)
 | **Agent UX** | Approval prompts plus remembered per-tool/per-site decisions; no bulk import/export of approval rules |
 | **Research scale** | Sessions are JSON files intended for personal research volumes; very large libraries will be slower than a dedicated reference manager |
 | **Bot checks** | The agent never attempts to defeat CAPTCHAs or "not human" checks; it hands control back to you |
-| **Extraction** | Fails on heavy SPAs, closed Shadow DOM, virtualised lists |
+| **Extraction** | Fails on closed Shadow DOM and heavily virtualised lists; heavy SPAs are read after a rendering pause and infinite-scroll pages are restored to their original scroll position |
 | **Google profiles** | Only settings synchronised; Google session belongs to Chromium profile |
 
 ---

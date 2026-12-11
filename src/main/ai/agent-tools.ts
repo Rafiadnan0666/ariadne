@@ -1,9 +1,9 @@
-import { BrowserWindow, webContents, app, ipcMain } from 'electron';
+import { BrowserWindow, webContents, app } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ToolDefinition } from './types';
 import { pageExtractor } from './context/PageExtractor';
-import { AgentPermissions } from '../../shared/agent';
+import { AgentPermissions, permissionDeniedMessage } from '../../shared/agent';
 import { CitationStyle, NewSourceInput, ResearchSource } from '../../shared/research';
 import { researchStore } from '../research/store';
 import { personalityVault } from '../personality/vault';
@@ -41,6 +41,12 @@ export interface AgentToolContext {
   }>;
   /** Feed a tab into the RAG store after the agent reads it. */
   ingestTab?: (tabId: string) => Promise<void>;
+  /** Write a paper or the session summary to a real DOCX/PDF/HTML file. */
+  exportDocument?: (input: {
+    target: 'paper' | 'summary';
+    paperId?: string;
+    format: 'docx' | 'html' | 'pdf';
+  }) => Promise<{ path: string; format: 'docx' | 'html' | 'pdf'; title: string }>;
 }
 
 export interface ToolResult {
@@ -52,8 +58,8 @@ export interface ToolResult {
   preview?: string;
 }
 
-/** Tools that change the page, navigate, or open tabs require user approval. */
-export const AGENT_APPROVAL_TOOLS = new Set(['navigate', 'search', 'open_tabs', 'click', 'type', 'select', 'check', 'uncheck', 'submit', 'fileUpload']);
+/** Tools that change the page, navigate, open tabs or export files require user approval. */
+export const AGENT_APPROVAL_TOOLS = new Set(['navigate', 'search', 'research', 'open_tabs', 'click', 'type', 'select', 'check', 'uncheck', 'submit', 'fileUpload', 'export_document']);
 
 /** Tools that do not need a live page (research workspace + tab management). */
 const LOCAL_TOOLS = new Set([
@@ -65,6 +71,9 @@ const LOCAL_TOOLS = new Set([
   'add_finding',
   'add_source',
   'write_paper',
+  'append_paper_section',
+  'read_paper',
+  'export_document',
   'read_personality',
   'request_user_action',
   'retrieve',
@@ -241,6 +250,8 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
       return `Navigate to ${String(args.url ?? '')}`;
     case 'search':
       return `Search ${String(args.engine ?? 'google')} for "${String(args.query ?? '')}"`;
+    case 'research':
+      return `Research "${String(args.query ?? '')}" across up to ${Number(args.maxSources) || 4} sources`;
     case 'open_tabs': {
       const urls = Array.isArray(args.urls) ? args.urls : [];
       return `Open ${urls.length} research tab${urls.length === 1 ? '' : 's'}: ${urls.slice(0, 4).join(', ')}${urls.length > 4 ? '…' : ''}`;
@@ -269,6 +280,12 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
       const tabIds = Array.isArray(args.tabIds) ? args.tabIds : [];
       return `Retrieve context for "${String(args.query ?? '')}"${args.maxChunks ? ` (max ${args.maxChunks} chunks)` : ''}${tabIds.length ? ` from ${tabIds.length} tab(s)` : ''}${args.minScore ? ` (min score ${args.minScore})` : ''}`;
     }
+    case 'read_paper':
+      return `Read paper ${String(args.paperId ?? 'active')}`;
+    case 'append_paper_section':
+      return `Add paper section "${String(args.heading ?? 'Section')}"`;
+    case 'export_document':
+      return `Export ${String(args.target ?? 'paper')} as ${String(args.format ?? 'docx').toUpperCase()}`;
     default:
       return toolName;
   }
@@ -308,6 +325,30 @@ export const AGENT_TOOLS: ToolDefinition[] = [
             type: 'string',
             description: 'Search engine to use',
             enum: ['google', 'duckduckgo', 'bing', 'brave', 'startpage', 'wikipedia'],
+          },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'research',
+      description:
+        'Deep research in one call: searches the web, opens several real source tabs in the background, reads each page, indexes the full text for retrieval, and saves the sources in the workspace. Use this for any question that needs more than one page (comparisons, papers, literature reviews, fact-checking). Prefer it over navigate+extract chains. Requires user permission.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Research question or search query' },
+          engine: {
+            type: 'string',
+            description: 'Search engine to use',
+            enum: ['google', 'duckduckgo', 'bing', 'brave', 'startpage', 'wikipedia'],
+          },
+          maxSources: {
+            type: 'number',
+            description: 'How many pages to open and read (2–8, defaults to 4). Respects the tab limit in Settings → Agent.',
           },
         },
         required: ['query'],
@@ -705,6 +746,58 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   {
     type: 'function',
     function: {
+      name: 'append_paper_section',
+      description:
+        'Add a section to an existing paper, or continue an existing section by reusing its heading. Use this to write long papers in focused chunks instead of regenerating every section. Safe workspace edit.',
+      parameters: {
+        type: 'object',
+        properties: {
+          paperId: { type: 'string', description: 'Paper id from read_session/read_paper; defaults to the active paper' },
+          title: { type: 'string', description: 'Paper title, only when creating a new paper' },
+          heading: { type: 'string', description: 'Section heading' },
+          body: { type: 'string', description: 'Markdown prose for this section' },
+          sourceIds: { type: 'array', items: { type: 'string' }, description: 'Reference ids cited in this section' },
+          citationStyle: { type: 'string', enum: ['apa', 'mla', 'chicago', 'ieee', 'vancouver', 'harvard'] },
+        },
+        required: ['heading', 'body'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_paper',
+      description:
+        'Read one paper with its full section text and attached references. Use this before editing an existing paper so you preserve what the user wrote. Safe.',
+      parameters: {
+        type: 'object',
+        properties: {
+          paperId: { type: 'string', description: 'Paper id; defaults to the active paper' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'export_document',
+      description:
+        'Export a paper or the session summary to a real DOCX, PDF or shareable HTML file in Downloads. Use only when the user asks for a document/file. Safe workspace action.',
+      parameters: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', enum: ['paper', 'summary'], description: 'What to export', default: 'paper' },
+          paperId: { type: 'string', description: 'Paper id when target=paper; defaults to the active paper' },
+          format: { type: 'string', enum: ['docx', 'pdf', 'html'], description: 'File format', default: 'docx' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'read_personality',
       description:
         'Read the local personality vault (Obsidian Markdown notes) for form answers and user preferences. Safe. Never use it for passwords, logins or government identifiers.',
@@ -1029,16 +1122,21 @@ export async function executeAgentTool(
         if (requested.length === 0) return { success: false, error: 'At least one URL is required' };
         if (!context.openTabs) return { success: false, error: 'Opening tabs is not available in this window' };
         const limit = Math.max(1, Math.min(20, Number(context.permissions?.maxTabs) || 6));
-        const urls = requested.slice(0, limit).map((raw) => resolveTargetUrl(raw, 'google'));
+        const urls = Array.from(new Set(requested.slice(0, limit).map((raw) => resolveTargetUrl(raw, 'google'))));
         const background = args.background !== false;
         const opened = await context.openTabs(urls, { background });
+        if (!background && opened.length > 0) {
+          // Keep the agent target aligned with the tab the user can see.
+          context.activeTabId = opened[opened.length - 1].id;
+        }
         return {
           success: true,
           result: {
             count: opened.length,
             tabs: opened,
+            activeTabId: currentTabId(context),
             note: background
-              ? 'Tabs opened in the background. Use extract with a tabId to read each source, or switch_tab before interacting.'
+              ? 'Tabs opened in the background. Use research or extract with a tabId to read each source, or switch_tab before interacting.'
               : 'Tabs opened and the last one is active.',
           },
         };
@@ -1177,6 +1275,130 @@ export async function executeAgentTool(
         return { success: true, result: { paper, link: '//ariadne/session/papers' } };
       }
 
+      case 'append_paper_section': {
+        const heading = String(args.heading ?? '').trim();
+        const body = String(args.body ?? '');
+        if (!heading || !body) return { success: false, error: 'Heading and body are required' };
+        const validStyles = new Set<CitationStyle>(['apa', 'mla', 'chicago', 'ieee', 'vancouver', 'harvard']);
+        const citationStyle = validStyles.has(args.citationStyle as CitationStyle)
+          ? (args.citationStyle as CitationStyle)
+          : undefined;
+        const sourceIds = Array.isArray(args.sourceIds)
+          ? args.sourceIds.map((id) => String(id))
+          : [];
+        const session = researchStore.getSession(context.sessionId);
+        const requestedId = args.paperId ? String(args.paperId) : session.activePaperId || '';
+        const paper = requestedId
+          ? session.papers.find((candidate) => candidate.id === requestedId)
+          : session.papers[0];
+        if (!paper) {
+          const title = String(args.title ?? '').trim();
+          if (!title) {
+            return {
+              success: false,
+              error: 'No paper exists yet. Pass a title (and paperId when editing) to create one.',
+            };
+          }
+          // Start with exactly the requested section. The store's blank
+          // template is only useful for papers created manually in the UI.
+          const created = researchStore.createPaper(
+            { title, citationStyle, sections: [{ id: '', heading, body }] },
+            context.sessionId
+          );
+          const updated = sourceIds.length
+            ? researchStore.updatePaper(created.id, { sourceIds }, context.sessionId) || created
+            : created;
+          const written = updated.sections.find(
+            (section) => section.heading.trim().toLowerCase() === heading.toLowerCase()
+          );
+          return {
+            success: true,
+            result: {
+              paperId: updated.id,
+              sectionId: written?.id,
+              sectionCount: updated.sections.length,
+              appendedToExisting: false,
+              link: '//ariadne/session/papers',
+            },
+          };
+        }
+
+        const sections = paper.sections.map((section) => ({ ...section }));
+        const existing = sections.find(
+          (section) => section.heading.trim().toLowerCase() === heading.toLowerCase()
+        );
+        if (existing) {
+          existing.body = existing.body.trim() ? `${existing.body.trim()}\n\n${body}` : body;
+        } else {
+          sections.push({ id: '', heading, body });
+        }
+        const updated = researchStore.updatePaper(
+          paper.id,
+          {
+            sections,
+            citationStyle,
+            sourceIds: Array.from(new Set([...paper.sourceIds, ...sourceIds])),
+          },
+          context.sessionId
+        );
+        if (!updated) return { success: false, error: `Paper ${paper.id} not found` };
+        const written = updated.sections.find(
+          (section) => section.heading.trim().toLowerCase() === heading.toLowerCase()
+        );
+        return {
+          success: true,
+          result: {
+            paperId: updated.id,
+            sectionId: written?.id,
+            sectionCount: updated.sections.length,
+            appendedToExisting: Boolean(existing),
+            link: '//ariadne/session/papers',
+          },
+        };
+      }
+
+      case 'read_paper': {
+        const session = researchStore.getSession(context.sessionId);
+        const paper = args.paperId
+          ? session.papers.find((candidate) => candidate.id === String(args.paperId))
+          : session.papers.find((candidate) => candidate.id === session.activePaperId) ||
+            session.papers[0];
+        if (!paper) return { success: false, error: 'No paper exists in this session yet' };
+        return {
+          success: true,
+          result: {
+            paper,
+            sources: session.sources.filter((source) => paper.sourceIds.includes(source.id)),
+            link: '//ariadne/session/papers',
+          },
+        };
+      }
+
+      case 'export_document': {
+        if (!context.exportDocument) {
+          return { success: false, error: 'Document export is not available in this window' };
+        }
+        const target = args.target === 'summary' ? 'summary' : 'paper';
+        const format =
+          args.format === 'pdf' ? 'pdf' : args.format === 'html' ? 'html' : 'docx';
+        try {
+          const exported = await context.exportDocument({
+            target,
+            paperId: args.paperId ? String(args.paperId) : undefined,
+            format,
+          });
+          return {
+            success: true,
+            result: {
+              ...exported,
+              note: `Exported ${target} to ${exported.path}. Tell the user where the file is.`,
+            },
+          };
+        } catch (error) {
+          return { success: false, error: describeError(error) };
+        }
+      }
+
       case 'read_personality': {
         return { success: true, result: { vaultPath: personalityVault.getPath(), content: personalityVault.getContext(12000) } };
       }
@@ -1203,6 +1425,205 @@ export async function executeAgentTool(
         const query = String(args.query ?? '').trim();
         if (!query) return { success: false, error: 'Query required' };
         return performSearch(wc, query, String(args.engine ?? 'google'));
+      }
+
+      case 'research': {
+        const query = String(args.query ?? '').trim();
+        if (!query) return { success: false, error: 'Query required' };
+        const permissions = context.permissions;
+        if (permissions && !permissions.allowSearch) {
+          return { success: false, denied: true, error: permissionDeniedMessage('allowSearch') };
+        }
+        if (permissions && !permissions.allowOpenTabs) {
+          return { success: false, denied: true, error: permissionDeniedMessage('allowOpenTabs') };
+        }
+        if (!context.openTabs) {
+          return { success: false, error: 'Opening research tabs is not available in this window' };
+        }
+
+        const engine = String(args.engine ?? 'google');
+        const tabLimit = Math.max(2, Math.min(8, Number(permissions?.maxTabs) || 6));
+        const maxSources = Math.max(2, Math.min(tabLimit, Number(args.maxSources) || 4));
+
+        // Run the search in its own background tab: deep research must never
+        // navigate away from the page the user is reading. The search tab is
+        // reused for the first source, so N sources cost N tabs, not N + 1.
+        let searchUrl = resolveTargetUrl(query, engine);
+        let searchTab: AgentTabInfo | null = null;
+        let searchWc: Electron.WebContents | null = null;
+        let searchPayload: { results?: ScrapedSearchResult[]; url?: string; pageText?: string } = {};
+        try {
+          const searchTabs = await context.openTabs([searchUrl], { background: true });
+          searchTab = searchTabs[0] || null;
+          searchWc = searchTab ? context.getTabContents?.(searchTab.id) || null : null;
+          if (searchWc) {
+            let scraped = await scrapeSearchResults(searchWc);
+            if (scraped.results.length === 0) {
+              const fallbackUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+              const fallback = await navigateTo(searchWc, fallbackUrl);
+              if (fallback.success) {
+                searchUrl = fallbackUrl;
+                scraped = await scrapeSearchResults(searchWc);
+              }
+            }
+            searchPayload = { results: scraped.results, url: scraped.url, pageText: scraped.bodyText };
+          }
+        } catch {
+          // Dedicated search tab failed; fall back to the current tab below.
+        }
+
+        if (!searchWc) {
+          const searchResult = await performSearch(wc, query, engine);
+          if (!searchResult.success) return searchResult;
+          searchPayload = (searchResult.result || {}) as typeof searchPayload;
+        }
+
+        const candidates = Array.isArray(searchPayload.results) ? searchPayload.results : [];
+        const picked: ScrapedSearchResult[] = [];
+        const seenHosts = new Set<string>();
+        let currentHost = '';
+        try {
+          currentHost = new URL(wc.getURL()).hostname.replace(/^www\./, '').toLowerCase();
+        } catch {
+          currentHost = '';
+        }
+
+        for (const candidate of candidates) {
+          try {
+            const parsed = new URL(candidate.url);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+            const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+            // Skip search-engine redirects and other results pages.
+            if (
+              host === 'duckduckgo.com' ||
+              host.endsWith('bing.com') ||
+              host.endsWith('google.com') ||
+              host.endsWith('googleusercontent.com') ||
+              host === 'search.brave.com' ||
+              host === 'startpage.com' ||
+              host === 'search.yahoo.com'
+            ) {
+              continue;
+            }
+            if (host === currentHost) continue;
+            if (seenHosts.has(host)) continue;
+            seenHosts.add(host);
+            picked.push(candidate);
+          } catch {
+            // Ignore malformed result URLs.
+          }
+          if (picked.length >= maxSources) break;
+        }
+
+        if (picked.length === 0) {
+          return {
+            success: true,
+            result: {
+              query,
+              engine,
+              searchUrl: searchPayload.url || searchUrl,
+              resultCount: candidates.length,
+              pages: [],
+              sources: [],
+              note:
+                'The search page had no usable result links. Try another query or engine, or navigate directly to known URLs.',
+            },
+          };
+        }
+
+        const opened: AgentTabInfo[] = [];
+        if (searchTab && searchWc) {
+          const first = picked[0];
+          const firstResult = await navigateTo(searchWc, first.url);
+          if (firstResult.success) {
+            // Read the URL/title from the live tab: `listTabs` can still hold
+            // the search URL until the next tab broadcast.
+            opened.push({
+              id: searchTab.id,
+              title: searchWc.getTitle() || first.title,
+              url: searchWc.getURL() || first.url,
+              active: false,
+            });
+          }
+        }
+        const remaining = picked.slice(opened.length);
+        if (remaining.length > 0) {
+          const extra = await context.openTabs(remaining.map((candidate) => candidate.url), {
+            background: true,
+          });
+          opened.push(...extra);
+        }
+
+        // Read every opened tab in parallel, index it for RAG, and create a
+        // citation-ready reference. This is the part the old single-tab flow
+        // skipped, and it is why the agent now actually gathers several sources.
+        const pages: Array<{
+          tabId: string;
+          title: string;
+          url: string;
+          text: string;
+          truncated: boolean;
+        }> = [];
+        const sources: Array<{ id: string; title: string; url: string; citationToken: string }> = [];
+        await Promise.all(
+          opened.map(async (tab) => {
+            try {
+              // Give client-rendered pages a beat after first load before
+              // reading, otherwise SPAs return only their shell.
+              await sleep(400);
+              const extraction = await extractPage(context, undefined, 1800, tab.id);
+              if (!extraction.success) return;
+              const data = (extraction.result || {}) as {
+                text?: string;
+                truncated?: boolean;
+              };
+              pages.push({
+                tabId: tab.id,
+                title: tab.title,
+                url: tab.url,
+                text: String(data.text ?? '').slice(0, 1800),
+                truncated: data.truncated === true,
+              });
+              try {
+                await context.ingestTab?.(tab.id);
+              } catch {
+                // Retrieval will retry ingestion on its next cold-cache query.
+              }
+              const source = sourceForUrl(context, tab.url);
+              sources.push({
+                id: source.id,
+                title: source.title || tab.title,
+                url: source.url,
+                citationToken: `[[cite:${source.id}]]`,
+              });
+            } catch {
+              // One broken page must not abort the whole research sweep.
+            }
+          })
+        );
+
+        const order = new Map(opened.map((tab, index) => [tab.id, index]));
+        pages.sort((a, b) => (order.get(a.tabId) ?? 99) - (order.get(b.tabId) ?? 99));
+        sources.sort((a, b) => {
+          const aIndex = opened.findIndex((tab) => tab.url === a.url);
+          const bIndex = opened.findIndex((tab) => tab.url === b.url);
+          return aIndex - bIndex;
+        });
+
+        return {
+          success: true,
+          result: {
+            query,
+            engine,
+            searchUrl: searchPayload.url || searchUrl,
+            resultCount: candidates.length,
+            opened: opened.map((tab) => ({ tabId: tab.id, title: tab.title, url: tab.url })),
+            pages,
+            sources,
+            note:
+              'All pages were read and indexed. Use retrieve({ "query": "..." }) for deeper passages, add_finding for evidence, and cite saved sources with the printed citation tokens. Do not stop after one source.',
+          },
+        };
       }
 
       case 'click': {
@@ -1502,11 +1923,16 @@ export async function executeAgentTool(
             `
           )) as { __error?: string; x: number; y: number; width: number; height: number };
           if (rect && rect.__error) return { success: false, error: rect.__error };
-          const image = await withTimeout(
-            target.capturePage({ x: rect.x, y: rect.y, width: Math.max(1, rect.width), height: Math.max(1, rect.height) }),
-            10000,
-            'Screenshot'
-          );
+          let image: Electron.NativeImage;
+          try {
+            image = await withTimeout(
+              target.capturePage({ x: rect.x, y: rect.y, width: Math.max(1, rect.width), height: Math.max(1, rect.height) }),
+              10000,
+              'Screenshot'
+            );
+          } catch {
+            image = await withTimeout(target.capturePage(), 10000, 'Screenshot');
+          }
           const dir = path.join(app.getPath('userData'), 'agent-screenshots');
           fs.mkdirSync(dir, { recursive: true });
           const file = path.join(dir, `shot-${Date.now()}.png`);
@@ -1739,35 +2165,3 @@ export async function executeAgentTool(
   }
 }
 
-/** Legacy IPC surface kept for the renderer-side tool playground. */
-export function registerAgentToolHandlers(): void {
-  ipcMain.handle('agent:execute-tool', async (_event, toolName: string, args: Record<string, unknown>, context: AgentToolContext) => {
-    return executeAgentTool(toolName, args, context);
-  });
-
-  ipcMain.handle('agent:execute-script', async (_event, script: string, webContentsId: number) => {
-    const wc = webContents.fromId(webContentsId);
-    if (!wc || wc.isDestroyed()) {
-      return { success: false, error: 'WebContents not available' };
-    }
-    try {
-      const result = await wc.executeJavaScript(script);
-      return { success: true, result };
-    } catch (error) {
-      return { success: false, error: String(error) };
-    }
-  });
-
-  ipcMain.handle('agent:screenshot', async (_event, webContentsId: number) => {
-    const wc = webContents.fromId(webContentsId);
-    if (!wc || wc.isDestroyed()) {
-      return { success: false, error: 'WebContents not available' };
-    }
-    try {
-      const image = await wc.capturePage();
-      return { success: true, data: image.toPNG().toString('base64'), mimeType: 'image/png' };
-    } catch (error) {
-      return { success: false, error: String(error) };
-    }
-  });
-}

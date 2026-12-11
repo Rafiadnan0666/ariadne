@@ -358,6 +358,8 @@ const research = {
     invoke<{ canceled: boolean; path?: string }>('research:export:docx', payload),
   exportHtml: (payload: { sessionId?: string; target?: 'summary' | 'paper'; paperId?: string }) =>
     invoke<{ canceled: boolean; path?: string }>('research:export:html', payload),
+  exportPdf: (payload: { sessionId?: string; target?: 'summary' | 'paper'; paperId?: string }) =>
+    invoke<{ canceled: boolean; path?: string }>('research:export:pdf', payload),
   copyLink: (sessionId?: string) => invoke<{ link: string; copied: boolean }>('research:copy-link', sessionId),
   onUpdated: (callback: (state: any) => void) => on('research:updated', callback),
 }

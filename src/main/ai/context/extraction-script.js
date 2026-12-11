@@ -303,7 +303,11 @@
       };
     }
 
-    // Scroll to bottom for infinite scroll pages before extracting, then return result
+    // Scroll to bottom for infinite scroll pages before extracting, then
+    // restore the user's original scroll position so reading a page with the
+    // agent never leaves the tab at the bottom or breaks scroll-driven UI.
+    var originalScrollX = window.scrollX;
+    var originalScrollY = window.scrollY;
     return scrollToBottomIfNeeded().then(function() {
       var root = pickRoot();
       var headings = getHeadings();
@@ -327,6 +331,10 @@
         timestamp: Date.now(),
         readyState: document.readyState
       };
+
+      try {
+        window.scrollTo(originalScrollX, originalScrollY);
+      } catch (e) {}
 
       return JSON.stringify(result);
     });
