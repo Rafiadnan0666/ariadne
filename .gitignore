@@ -3,5 +3,6 @@ dist/
 dist-electron/
 dist-tests/
 tauri/
+e2e-artifacts/
 *.log
 .DS_Store

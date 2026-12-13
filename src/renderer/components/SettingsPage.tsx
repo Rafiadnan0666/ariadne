@@ -1231,8 +1231,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <section className="settings-section">
                 <h3>Google accounts</h3>
                 <p className="settings-note">
-                  Ariadne reads the Google accounts already signed in to this profile and keeps a separate settings
-                  snapshot for each one. When you switch accounts, the matching profile is applied automatically.
+                  Ariadne detects Google accounts from this browser’s saved cookies and stores browser settings by email. It does not sign in to Google or switch Google accounts; change the signed-in account on Google, then detect accounts here.
                 </p>
 
                 <label className="toggle-row">
@@ -1606,7 +1605,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         value={permissions.maxTabs}
                         onChange={(event) => patchPermissions({ maxTabs: Number(event.target.value) })}
                       />
-                      <small>Opened in parallel for one research task.</small>
+                      <small>Opened in parallel for one research task. Maximum 20.</small>
                     </label>
                     <label className="field">
                       <span>Maximum agent steps</span>

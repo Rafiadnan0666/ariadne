@@ -124,6 +124,14 @@ async function run(
           { id: 'tab-1', title: 'One', url: 'https://one.test', active: true },
           { id: 'tab-2', title: 'Two', url: 'https://two.test', active: false },
         ],
+        openTabs: async (urls) => urls.map((url, index) => ({
+          id: `opened-${index}`,
+          title: `Source ${index + 1}`,
+          url,
+          active: false,
+        })),
+        getTabContents: () => null,
+        ingestTab: async () => undefined,
       },
       (toolCall, result) => {
         toolCalls.push({
@@ -231,6 +239,63 @@ test('unparsed tool markup triggers a retry instead of ending the run', async ()
   assert.ok(output.steps.some((step) => /could not parse/i.test(step.content)));
 });
 
+test('open ten tabs and return every opened tab', async () => {
+  const urls = Array.from({ length: 10 }, (_, index) => `https://source${index + 1}.test`);
+  const harness = createRegistry(
+    [
+      { content: JSON.stringify({ tool: 'open_tabs', args: { urls, background: true } }) },
+      { content: 'Opened ten tabs.' },
+    ],
+    { supportsTools: true }
+  );
+
+  const output = await run(harness, 'Open these ten URLs in separate background tabs.');
+
+  assert.deepEqual(output.toolCalls.map((call) => call.name), ['open_tabs']);
+  assert.equal(output.toolCalls[0].success, true);
+  assert.equal((output.toolCalls[0].args.urls as string[]).length, 10);
+  assert.match(output.text, /opened ten tabs/i);
+});
+
+test('open all Instagram profiles from the prior answer in separate tabs', async () => {
+  const harness = createRegistry(
+    [
+      { content: 'I can open the eight verified profiles, but I cannot perform the tab-opening action in this turn.' },
+      { content: '{"tool":"open_tabs","args":{"urls":["https://www.instagram.com/zendaya/","https://www.instagram.com/taylorswift/","https://www.instagram.com/beyonce/","https://www.instagram.com/badgalriri/","https://www.instagram.com/selenagomez/","https://www.instagram.com/arianagrande/","https://www.instagram.com/billieeilish/","https://www.instagram.com/therock/"],"background":true}}' },
+      { content: 'Opened eight profiles in background tabs.' },
+    ],
+    { supportsTools: true }
+  );
+
+  const output = await run(harness, 'Open all of them in separate tabs.');
+
+  assert.deepEqual(output.toolCalls.map((call) => call.name), ['open_tabs']);
+  assert.equal((output.toolCalls[0].args.urls as string[]).length, 8);
+  assert.equal(output.toolCalls[0].args.background, true);
+  assert.match(output.text, /opened eight profiles/i);
+});
+
+test('open request turns URLs from prior assistant answers into an open_tabs action', async () => {
+  const harness = createRegistry(
+    [
+      { content: 'I can’t open those profiles. Use https://www.imdb.com/name/nm0647634/ and https://www.imdb.com/name/nm0424060/.' },
+      { content: 'I will open both IMDb pages.' },
+      { content: '{"tool":"open_tabs","args":{"urls":["https://www.imdb.com/name/nm0647634/","https://www.imdb.com/name/nm0424060/"]}}' },
+      { content: 'Opened both IMDb profiles in separate tabs.' },
+    ],
+    { supportsTools: true }
+  );
+
+  const output = await run(harness, 'Yeah, click the link and open it on separate tabs. Open IMDb for Elizabeth Olsen and Scarlett Johansson.');
+
+  assert.deepEqual(output.toolCalls.map((call) => call.name), ['open_tabs']);
+  assert.deepEqual(output.toolCalls[0].args.urls, [
+    'https://www.imdb.com/name/nm0647634/',
+    'https://www.imdb.com/name/nm0424060/',
+  ]);
+  assert.match(output.text, /opened both imdb profiles/i);
+});
+
 test('text protocol retries once when the model announces a plan without calling a tool', async () => {
   const harness = createRegistry(
     [
@@ -247,6 +312,26 @@ test('text protocol retries once when the model announces a plan without calling
   assert.equal(output.toolCalls[0].success, true);
   assert.match(output.text, /listed the open tabs/i);
   assert.ok(output.steps.some((step) => /announced a plan without acting/i.test(step.content)));
+});
+
+test('plan-only research retries in text protocol until the model calls a tool', async () => {
+  const harness = createRegistry(
+    [
+      { content: 'Searching interviews and career profiles across independent outlets.' },
+      { content: 'I will search the web now.' },
+      { content: '{"tool":"research","args":{"query":"Scarlett Johansson career interviews","maxSources":3}}' },
+      { content: 'I read three independent sources.' },
+    ],
+    { supportsTools: true }
+  );
+
+  const output = await run(harness, 'Search for Scarlett Johansson career interviews, open 3 independent sources, compare them.');
+
+  assert.deepEqual(output.toolCalls.map((call) => call.name), ['research']);
+  assert.equal(output.toolCalls[0].args.query, 'Scarlett Johansson career interviews');
+  assert.equal(output.toolCalls[0].args.maxSources, 3);
+  assert.match(output.text, /read three independent sources/i);
+  assert.ok(output.steps.some((step) => /forcing a text-protocol tool call/i.test(step.content)));
 });
 
 test('text protocol turns claimed access failure into one real attempt', async () => {

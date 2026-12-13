@@ -1193,6 +1193,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       className={`ai-sidebar ai-sidebar-${position} ${windowed ? 'ai-sidebar-window' : ''} ${compact ? 'ai-compact' : ''}`}
       style={sidebarStyle}
       aria-label="Ariadne AI assistant"
+      aria-busy={agentRunning}
     >
       <header className="ai-header">
         <div className="ai-title">
@@ -1310,19 +1311,21 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       )}
 
       {agentMode && agentTools.length > 0 && (
-        <div className="ai-agent-tools-bar" title="Available agent tools">
-          <span className="ai-agent-tools-label">Tools:</span>
-          {agentTools.map((tool) => (
-            <span key={tool.function.name} className="ai-agent-tool-chip" title={tool.function.description}>
-              {tool.function.name}
-            </span>
-          ))}
-          {currentModel?.capabilities.supportsTools === false && (
-            <span className="ai-agent-tool-chip warning" title="Native tool calls are unavailable; Ariadne recovers them from the model's text output">
-              Text protocol
-            </span>
-          )}
-        </div>
+        <details className="ai-agent-tools-bar" title="Available agent tools">
+          <summary className="ai-agent-tools-label">{agentTools.length} tools available</summary>
+          <div className="ai-agent-tools-list">
+            {agentTools.map((tool) => (
+              <span key={tool.function.name} className="ai-agent-tool-chip" title={tool.function.description}>
+                {tool.function.name}
+              </span>
+            ))}
+            {currentModel?.capabilities.supportsTools === false && (
+              <span className="ai-agent-tool-chip warning" title="Native tool calls are unavailable; Ariadne recovers them from the model's text output">
+                Text protocol
+              </span>
+            )}
+          </div>
+        </details>
       )}
 
       {showSettings && (
@@ -1683,6 +1686,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           <div className="ai-agent-steps-header">
             <span className="ai-agent-steps-title">
               <Icon name="bot" size={12} /> Agent working…
+              <span className="ai-agent-live-dot" aria-hidden="true" />
             </span>
             {activeTab && (
               <span className="ai-agent-steps-tab" title={activeTab.url}>
@@ -1851,6 +1855,11 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       </div>
 
       <div className="ai-composer">
+        {agentRunning && (
+          <div className="ai-composer-progress" aria-hidden="true">
+            <span />
+          </div>
+        )}
         <textarea
           value={input}
           onChange={(event) => setInput(event.target.value)}

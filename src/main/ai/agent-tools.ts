@@ -1,4 +1,4 @@
-import { BrowserWindow, webContents, app } from 'electron';
+import { BrowserWindow, nativeImage, webContents, app } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ToolDefinition } from './types';
@@ -238,6 +238,100 @@ async function runScript(wc: Electron.WebContents, body: string): Promise<unknow
   return withTimeout(wc.executeJavaScript(code, true), SCRIPT_TIMEOUT_MS, 'Page script');
 }
 
+/**
+ * `capturePage()` can fail on Windows with "Current display surface not
+ * available" while the compositor is busy, the view is partly occluded or a
+ * tab switch has only just reattached the view. A viewport-rect capture uses a
+ * different path; the DevTools capture renders the page without relying on the
+ * compositor surface at all, so it also works for background tabs.
+ */
+async function captureViaDebugger(
+  wc: Electron.WebContents,
+  rect?: Electron.Rectangle
+): Promise<Electron.NativeImage> {
+  const client = wc.debugger
+  const alreadyAttached = client.isAttached()
+  try {
+    if (!alreadyAttached) client.attach('1.3')
+    // CDP clips use document coordinates, while getBoundingClientRect() is
+    // viewport-relative. Add the scroll offset so selector shots stay aligned.
+    let clip: Record<string, number> | undefined
+    if (rect && rect.width > 0 && rect.height > 0) {
+      const scroll = (await runScript(wc, `({ x: window.scrollX || 0, y: window.scrollY || 0 })`)) as {
+        x?: number;
+        y?: number;
+      }
+      clip = {
+        x: Math.max(0, Number(rect.x) + Number(scroll?.x || 0)),
+        y: Math.max(0, Number(rect.y) + Number(scroll?.y || 0)),
+        width: Math.max(1, Number(rect.width) || 1),
+        height: Math.max(1, Number(rect.height) || 1),
+        scale: 1,
+      }
+    }
+    const result = (await client.sendCommand('Page.captureScreenshot', {
+      format: 'png',
+      fromSurface: true,
+      captureBeyondViewport: true,
+      ...(clip ? { clip } : {}),
+    })) as { data?: string }
+    if (!result?.data) throw new Error('DevTools screenshot returned no data')
+    const image = nativeImage.createFromBuffer(Buffer.from(result.data, 'base64'))
+    if (image.getSize().width <= 0 || image.getSize().height <= 0) {
+      throw new Error('DevTools screenshot returned an empty image')
+    }
+    return image
+  } finally {
+    if (!alreadyAttached && client.isAttached()) {
+      try {
+        client.detach()
+      } catch {
+        /* the tab may have navigated while the debugger was attached */
+      }
+    }
+  }
+}
+
+async function capturePageWithFallback(
+  wc: Electron.WebContents,
+  rect?: Electron.Rectangle
+): Promise<Electron.NativeImage> {
+  let viewport: { width?: number; height?: number } | null = null
+  try {
+    viewport = (await runScript(wc, `({ width: window.innerWidth, height: window.innerHeight })`)) as {
+      width?: number;
+      height?: number;
+    }
+  } catch {
+    // The page may be mid-navigation; the plain capture below can still work.
+  }
+  const width = Math.max(0, Math.round(Number(viewport?.width) || 0))
+  const height = Math.max(0, Math.round(Number(viewport?.height) || 0))
+  const attempts: Array<Electron.Rectangle | undefined> = rect ? [rect] : [undefined]
+  if (width > 1 && height > 1) attempts.push({ x: 0, y: 0, width, height })
+  if (rect) attempts.push(undefined)
+  let lastError: unknown
+  for (const bounds of attempts) {
+    try {
+      const image = await withTimeout(
+        bounds ? wc.capturePage(bounds) : wc.capturePage(),
+        10000,
+        'Screenshot'
+      )
+      if (image.getSize().width > 0 && image.getSize().height > 0) return image
+      lastError = new Error(`Screenshot capture returned an empty image`)
+    } catch (error) {
+      lastError = error
+    }
+  }
+  try {
+    return await withTimeout(captureViaDebugger(wc, rect), 10000, 'Screenshot')
+  } catch (error) {
+    lastError = error
+  }
+  throw lastError instanceof Error ? lastError : new Error('Screenshot capture failed')
+}
+
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
@@ -407,7 +501,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'click',
-      description: 'Click an element on the page by CSS selector or visible text. Requires user approval.',
+      description: 'Click a visible page control or link by CSS selector or its visible/accessible text. Supports links, buttons, menus, tabs and custom clickable elements. Use text when the selector is unknown; if a click fails, inspect/extract the page and try a different selector or exact label. Requires user approval.',
       parameters: {
         type: 'object',
         properties: {
@@ -861,11 +955,13 @@ interface ScrapedSearchResult {
   title: string;
   url: string;
   snippet?: string;
+  score?: number;
 }
 
 /** Pull result links and nearby snippets out of a search results page. */
 async function scrapeSearchResults(
-  wc: Electron.WebContents
+  wc: Electron.WebContents,
+  query = ''
 ): Promise<{ results: ScrapedSearchResult[]; bodyText: string; url: string }> {
   const output = await runScript(
     wc,
@@ -874,6 +970,8 @@ async function scrapeSearchResults(
     const isSearchHost = (h) => SEARCH_HOSTS.some((s) => h === s || h.endsWith('.' + s));
     const seen = new Set();
     const results = [];
+    const queryTerms = ${JSON.stringify(query.toLowerCase().split(/\s+/).filter((word) => word.length > 3 && !['across','using','independent','reputable','sources','source','exclude','excluding','wikipedia','wikis','interviews','career','awards','compare','open','read','search','research','several','multiple','every','claim','short','paper','write','save','find','five','three','tabs','separate'].includes(word)).slice(0, 8))};
+    const excludeWiki = /\\b(exclude|excluding|without|no)\\b.{0,50}\\b(wikipedia|wiki|fan\\s*wiki)\\b/i.test(${JSON.stringify(query)});
     const anchors = Array.from(document.querySelectorAll('a[href]'));
     for (const a of anchors) {
       let href = '';
@@ -889,10 +987,10 @@ async function scrapeSearchResults(
       try { host = new URL(href).hostname.toLowerCase(); } catch { continue; }
       if (isSearchHost(host)) continue;
       if (host === location.hostname.toLowerCase() && !location.hostname.endsWith('wikipedia.org')) continue;
+      if (excludeWiki && (host.endsWith('wikipedia.org') || /fandom\\.com$|wikia\\.com$/i.test(host) || /\\bwiki\\b/i.test(a.innerText || a.textContent || ''))) continue;
       const title = (a.innerText || a.textContent || a.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
       if (title.length < 6) continue;
       if (seen.has(href)) continue;
-      seen.add(href);
       let snippet = '';
       let node = a;
       for (let i = 0; i < 4 && node; i++) {
@@ -901,7 +999,13 @@ async function scrapeSearchResults(
         const t = (node.innerText || '').replace(/\\s+/g, ' ').trim();
         if (t && t.length > title.length + 40 && t.length < 1200) { snippet = t.slice(0, 300); break; }
       }
-      results.push({ title: title.slice(0, 200), url: href, snippet: snippet || undefined });
+      const titleText = title.toLowerCase();
+      const snippetText = snippet.toLowerCase();
+      const titleMatches = queryTerms.filter((term) => titleText.includes(term)).length;
+      const matchingTerms = queryTerms.filter((term) => titleText.includes(term) || snippetText.includes(term)).length;
+      if (queryTerms.length > 0 && (titleMatches === 0 || matchingTerms < Math.min(2, queryTerms.length))) continue;
+      seen.add(href);
+      results.push({ title: title.slice(0, 200), url: href, snippet: snippet || undefined, score: titleMatches * 3 + matchingTerms });
       if (results.length >= 12) break;
     }
     const bodyText = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 2500);
@@ -926,7 +1030,7 @@ async function performSearch(wc: Electron.WebContents, query: string, engine: st
   const primary = await navigateTo(wc, resolveTargetUrl(query, engine));
   if (!primary.success) return primary;
 
-  let scraped = await scrapeSearchResults(wc);
+  let scraped = await scrapeSearchResults(wc, query);
   let usedEngine = engine;
 
   if (scraped.results.length === 0) {
@@ -935,7 +1039,7 @@ async function performSearch(wc: Electron.WebContents, query: string, engine: st
       `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`
     );
     if (fallback.success) {
-      scraped = await scrapeSearchResults(wc);
+      scraped = await scrapeSearchResults(wc, query);
       usedEngine = 'duckduckgo-html';
     }
   }
@@ -1457,13 +1561,13 @@ export async function executeAgentTool(
           searchTab = searchTabs[0] || null;
           searchWc = searchTab ? context.getTabContents?.(searchTab.id) || null : null;
           if (searchWc) {
-            let scraped = await scrapeSearchResults(searchWc);
+            let scraped = await scrapeSearchResults(searchWc, query);
             if (scraped.results.length === 0) {
               const fallbackUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
               const fallback = await navigateTo(searchWc, fallbackUrl);
               if (fallback.success) {
                 searchUrl = fallbackUrl;
-                scraped = await scrapeSearchResults(searchWc);
+                scraped = await scrapeSearchResults(searchWc, query);
               }
             }
             searchPayload = { results: scraped.results, url: scraped.url, pageText: scraped.bodyText };
@@ -1638,27 +1742,36 @@ export async function executeAgentTool(
 
         const output = await runScript(
           wc,
-          selector
-            ? `
-            const elements = document.querySelectorAll(${JSON.stringify(selector)});
-            const el = elements[${index}];
-            if (!el) return { __error: 'Element not found at index ${index} (matched ' + elements.length + ')' };
-            el.scrollIntoView({ block: 'center' });
-            el.click();
-            return { clicked: true, tag: el.tagName, text: (el.innerText || el.textContent || '').trim().slice(0, 120) };
-            `
-            : `
-            const candidates = Array.from(document.querySelectorAll('a, button, [role="button"], input[type="submit"], input[type="button"], summary'));
-            const needle = ${JSON.stringify(text)}.toLowerCase();
-            const match = candidates.find((el) => ((el.innerText || el.textContent || el.getAttribute('aria-label') || '').toLowerCase().includes(needle)));
-            if (!match) return { __error: 'No clickable element found containing: ' + ${JSON.stringify(text)} };
-            match.scrollIntoView({ block: 'center' });
-            match.click();
-            return { clicked: true, tag: match.tagName, text: (match.innerText || match.textContent || '').trim().slice(0, 120) };
-            `
+          `
+          const selector = ${JSON.stringify(selector)};
+          const needle = ${JSON.stringify(text)}.trim().toLowerCase();
+          const wantedIndex = ${index};
+          const isVisible = (el) => {
+            const style = getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0;
+          };
+          const labelOf = (el) => [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('alt'), el.value].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();
+          const safeSelector = (value) => {
+            try { return document.querySelectorAll(value); } catch { return []; }
+          };
+          const candidates = Array.from(document.querySelectorAll('a[href], button, [role="button"], [role="link"], [role="tab"], summary, input[type="submit"], input[type="button"], [onclick], [tabindex]:not([tabindex="-1"])'))
+            .filter(isVisible)
+            .filter((el) => !el.matches(':disabled, [aria-disabled="true"]'));
+          let matches = selector ? Array.from(safeSelector(selector)).filter(isVisible) : [];
+          if (!matches.length && needle) matches = candidates.filter((el) => labelOf(el) === needle);
+          if (!matches.length && needle) matches = candidates.filter((el) => labelOf(el).includes(needle));
+          const el = matches[wantedIndex];
+          if (!el) return { __error: selector && safeSelector(selector).length ? 'Element is not visible or enabled: ' + selector : 'No visible clickable element found for: ' + (${JSON.stringify(selector)} || ${JSON.stringify(text)}), candidateCount: candidates.length };
+          const beforeUrl = location.href;
+          el.scrollIntoView({ block: 'center', inline: 'center' });
+          el.focus?.({ preventScroll: true });
+          el.click();
+          return { clicked: true, tag: el.tagName, text: (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().slice(0, 120), href: el.href || el.closest('a[href]')?.href || null, beforeUrl, selector: el.id ? '#' + el.id : el.tagName.toLowerCase(), candidateCount: candidates.length };
+          `
         );
-        const data = output as { __error?: string; clicked?: boolean; tag?: string; text?: string };
-        if (data && data.__error) return { success: false, error: data.__error };
+        const data = output as { __error?: string; clicked?: boolean; tag?: string; text?: string; href?: string | null; beforeUrl?: string; selector?: string; candidateCount?: number };
+        if (data && data.__error) return { success: false, error: data.__error, result: { candidateCount: data.candidateCount } };
         await sleep(400);
         return { success: true, result: { ...data, url: wc.getURL() } };
       }
@@ -1909,10 +2022,10 @@ export async function executeAgentTool(
       }
 
       case 'screenshot': {
-        const target = wc;
         const selector = args.selector ? String(args.selector) : '';
+        let rect: Electron.Rectangle | undefined;
         if (selector) {
-          const rect = (await runScript(
+          const bounds = (await runScript(
             wc,
             `
             const el = document.querySelector(${JSON.stringify(selector)});
@@ -1922,31 +2035,25 @@ export async function executeAgentTool(
             return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
             `
           )) as { __error?: string; x: number; y: number; width: number; height: number };
-          if (rect && rect.__error) return { success: false, error: rect.__error };
-          let image: Electron.NativeImage;
-          try {
-            image = await withTimeout(
-              target.capturePage({ x: rect.x, y: rect.y, width: Math.max(1, rect.width), height: Math.max(1, rect.height) }),
-              10000,
-              'Screenshot'
-            );
-          } catch {
-            image = await withTimeout(target.capturePage(), 10000, 'Screenshot');
-          }
-          const dir = path.join(app.getPath('userData'), 'agent-screenshots');
-          fs.mkdirSync(dir, { recursive: true });
-          const file = path.join(dir, `shot-${Date.now()}.png`);
-          fs.writeFileSync(file, image.toPNG());
-          const base64 = image.toPNG().toString('base64');
-          return { success: true, result: { path: file, width: image.getSize().width, height: image.getSize().height, dataUrl: `data:image/png;base64,${base64}` } };
+          if (bounds && bounds.__error) return { success: false, error: bounds.__error };
+          rect = { x: bounds.x, y: bounds.y, width: Math.max(1, bounds.width), height: Math.max(1, bounds.height) };
         }
-        const image = await withTimeout(target.capturePage(), 10000, 'Screenshot');
+        const image = await capturePageWithFallback(wc, rect);
+        const png = image.toPNG();
         const dir = path.join(app.getPath('userData'), 'agent-screenshots');
         fs.mkdirSync(dir, { recursive: true });
         const file = path.join(dir, `shot-${Date.now()}.png`);
-        fs.writeFileSync(file, image.toPNG());
-        const base64 = image.toPNG().toString('base64');
-        return { success: true, result: { path: file, width: image.getSize().width, height: image.getSize().height, dataUrl: `data:image/png;base64,${base64}` } };
+        fs.writeFileSync(file, png);
+        return {
+          success: true,
+          result: {
+            path: file,
+            width: image.getSize().width,
+            height: image.getSize().height,
+            selector: selector || undefined,
+            dataUrl: `data:image/png;base64,${png.toString('base64')}`,
+          },
+        };
       }
 
       case 'select': {

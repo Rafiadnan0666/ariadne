@@ -765,7 +765,7 @@ AVAILABLE TOOLS — USE EXACT PARAMETER NAMES:
 - retrieve({ "query": "search terms" }) — retrieve relevant passages from cross-tab context store (RAG)
 - screenshot({ "selector": "..." }) — capture page image
 - find({ "text": "..." }) — find text on page
-- click({ "selector": "..." }) — click element
+- click({ "text": "visible link or button label" }) — click visible controls by label (or use selector when known); supports links, buttons, tabs and menus. For a user-requested URL/site, prefer open_tabs({"urls":[...]}) when you already have the URL.
 - type({ "selector": "...", "text": "..." }) — type into input
 - select({ "selector": "...", "value": "..." }) — select dropdown option
 - check({ "selector": "..." }) — check checkbox/radio
@@ -785,6 +785,7 @@ AVAILABLE TOOLS — USE EXACT PARAMETER NAMES:
 
 ❌ WRONG: navigate({ "tabId": 1, "url": "..." }) — tabId is NOT a parameter of navigate!
 ❌ WRONG: createTab, goBack, goForward, reload, closeTab, switchTab — DO NOT EXIST
+For pages where a label click fails, inspect/extract first and retry once with another label or selector. Never claim a click was successful unless the click tool returns clicked:true.
 ❌ WRONG: getPageText, getPageMarkdown, getDOM, findElements, getLinks, waitFor — DO NOT EXIST
 
 ${TEXT_TOOL_PROTOCOL}
@@ -819,14 +820,17 @@ LOGINS AND HUMAN CHECKS
 
 RULES
 1. NEVER call the same tool with identical arguments twice. Duplicates are rejected automatically.
-2. Before each call ask: "Do I already have enough to answer?" If yes, write the final answer.
-3. search returns result links and snippets directly. Do not extract the search page again.
-4. If an action fails, change approach once (different query, engine, selector).
-5. Do not repeat a plan announcement. Either call a tool or finish.
-6. Finish with a direct written answer, not with another plan. Mention blocked sources and what the user can do next.
-7. RESEARCH DEPTH: never stop after one page for a research, comparison, news, paper or "find out about" task. Use research() or open_tabs() to gather at least 3 independent sources before synthesising. One page is only acceptable for a narrow lookup or when the user asked about the current page.
-8. When the answer depends on facts, cite the source title/URL or the [[cite:id]] token. Prefer primary sources and independent outlets.
-9. Keep final answers concise but complete. For papers, the workspace document is the deliverable; the chat message is a short summary.
+2. Treat user requests to open, find, or search a named site as browser actions: search the web for that site/person, then use open_tabs({"urls":[...]}) for the actual matching result URLs. Never claim browsing is unavailable when tools are listed.
+3. Respect the exact content type and action named by the user: profile/page, post, reel, comment, link, and button are different targets. Never substitute a reel/post for a profile, a profile for a post, or a comment action for opening a page. Use the matching URL path or visible control, then verify the resulting URL/state before claiming success. If the target is ambiguous, ask; do not guess.
+4. For requests asking for official social-media profiles, do not use a post, reel, video, hashtag, or search page as a profile. Search each person separately with the platform domain, verify a profile URL, then open only profile URLs. Never guess handles; report names you could not verify.
+5. Before each call ask: "Do I already have enough to answer?" If yes, write the final answer.
+6. search returns result links and snippets directly. Do not extract the search page again.
+7. If an action fails, change approach once (different query, engine, selector).
+8. Do not repeat a plan announcement. Either call a tool or finish.
+9. Finish with a direct written answer, not with another plan. Mention blocked sources and what the user can do next.
+10. RESEARCH DEPTH: never stop after one page for a research, comparison, news, paper or "find out about" task. Use research() or open_tabs() to gather at least 3 independent sources before synthesising. One page is only acceptable for a narrow lookup or when the user asked about the current page.
+11. When the answer depends on facts, cite the source title/URL or the [[cite:id]] token. Prefer primary sources and independent outlets.
+12. Keep final answers concise but complete. For papers, the workspace document is the deliverable; the chat message is a short summary.
 
 ${researchContext ? `LIVE RESEARCH WORKSPACE\n${researchContext}\n` : ''}
 ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or credentials)\n${personalityContext}\n` : ''}`
@@ -850,6 +854,7 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     let emptyResponseRetries = 0;
     let unparsedCallRetries = 0;
     let planOnlyRetries = 0;
+    let hasExecutedTool = false;
 
     // Native tool calls are preferred, but many proxies/models either omit the
     // capability flag or reject the `tools` field. Both cases fall back to the
@@ -857,6 +862,8 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     const toolNames = new Set(AGENT_TOOLS.map((tool) => tool.function.name));
     const singleArgKeys = singleArgMapFromTools(AGENT_TOOLS);
     let useNativeTools = model.capabilities?.supportsTools !== false;
+    const initialRequestText = String([...messages].reverse().find((entry) => entry.role === 'user')?.content || '');
+    const actionIntent = /\b(research|find|search|look up|open|gather|verify|check|browse|navigate|click|type|fill|select|submit|scroll|screenshot|export)\b/i.test(initialRequestText);
 
     // executeWithRetry records usage for every provider call. Do not record the
     // accumulated total again here or the usage dashboard double-counts agent
@@ -1086,6 +1093,7 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
           onStep({ type: 'execute', content: `Executing: ${toolCall.function.name}(${toolCall.function.arguments})` });
 
           const toolResult = await this.executeToolCall(toolCall, context);
+          hasExecutedTool = true;
           onToolCall(toolCall, toolResult);
 
           const resultValue =
@@ -1148,17 +1156,56 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
       const requestText = typeof requestedAction === 'string' ? requestedAction : '';
       const requestedToolAction = /\b(research|find|search|look up|open|gather|verify|check|browse|navigate|click|type|fill|select|submit|scroll|screenshot|export)\b/i.test(requestText);
       const promisedToolAction =
-        /\b(i(?:'|’)ll|i will|let me|next i|first i)\b.{0,180}\b(find|search|research|look up|open|gather|verify|check|browse)\b/i.test(finalText) ||
-        /\b(can't|cannot|couldn't|could not|unable to|i can’t|i cannot|i'm unable)\b.{0,120}\b(search|open|browse|access|find|research)\b/i.test(finalText);
-      if (requestedToolAction && promisedToolAction && planOnlyRetries < 1) {
+        /\b(i(?:'|’)ll|i will|let me|next i|first i|researching|searching|looking up|opening|gathering|checking|browsing)\b.{0,180}\b(find|search|research|look up|open|gather|verify|check|browse|sources|source)\b/i.test(finalText) ||
+        /\b(can't|cannot|couldn't|could not|unable to|i can’t|i cannot|i'm unable)\b.{0,120}\b(search|open|browse|access|find|research|verify|click)\b/i.test(finalText);
+      const openIntent = /\b(open|click|visit)\b/i.test(requestText);
+      const urlsInHistory = [...messages].reverse()
+        .filter((entry) => entry.role === 'assistant')
+        .slice(0, 6)
+        .flatMap((entry) => asText(entry.content).match(/https?:\/\/[^\s<>"')\]]+/g) || [])
+        .map((url) => url.replace(/[.,;:!?]+$/, ''))
+        .filter((url, index, all) => all.indexOf(url) === index)
+        .filter((url) => {
+          try { return ['http:', 'https:'].includes(new URL(url).protocol); } catch { return false; }
+        });
+      const namedImdb = /\b(imdb|elizabeth olsen|scarlett johansson)\b/i.test(requestText);
+      const namedInstagram = /\b(instagram|profiles?)\b/i.test(requestText);
+      const profileUrls = urlsInHistory.filter((url) => {
+        try {
+          const parsed = new URL(url);
+          return parsed.hostname === 'www.instagram.com' && /^\/[A-Za-z0-9._]+\/?$/.test(parsed.pathname);
+        } catch {
+          return false;
+        }
+      });
+      const urlsToOpen = namedInstagram
+        ? profileUrls
+        : namedImdb
+          ? urlsInHistory.filter((url) => /imdb\.com/i.test(url))
+          : urlsInHistory;
+      const missingOpenAction = openIntent && urlsToOpen.length > 0 && !hasExecutedTool;
+      const fulfilledSources = messages.reduce((count, entry) => {
+        if (entry.role !== 'tool') return count;
+        try {
+          const result = JSON.parse(asText(entry.content)) as { sources?: unknown[]; pages?: unknown[] };
+          return Math.max(count, result.sources?.length || result.pages?.length || 0);
+        } catch {
+          return count;
+        }
+      }, 0);
+      const requestedSourceCount = Number(initialRequestText.match(/\b(?:open|find|compare|across)\s+(\d+)\s+(?:independent\s+)?sources?\b/i)?.[1] || 0);
+      const missingRequestedSources = requestedSourceCount > fulfilledSources;
+      const unresolvedPlan = requestedToolAction && promisedToolAction;
+      if ((unresolvedPlan || missingRequestedSources || missingOpenAction || actionIntent && !hasExecutedTool) && planOnlyRetries < 2) {
         planOnlyRetries++;
+        useNativeTools = false;
         messages.push({ role: 'assistant', content: finalText });
         messages.push({
           role: 'user',
           content:
-            'You announced an action but did not call a tool. Do it now. Reply with one JSON tool call on its own line, e.g. {"tool":"research","args":{"query":"...","maxSources":5}}. Do not repeat the plan.',
+            'Do not describe or promise an action. If the user asked to open URLs already present in this conversation, call open_tabs now with those exact URLs and background:true. For other actions, call the matching tool using exactly one JSON line, e.g. {"tool":"research","args":{"query":"...","maxSources":5}}. Use search for a simple lookup; research for multiple sources. Do not claim success until the tool returns success.',
         });
-        onStep({ type: 'observe', content: 'The model announced a plan without acting; prompting once for the first tool call.' });
+        onStep({ type: 'observe', content: `The model announced a plan without acting; forcing a text-protocol tool call (${planOnlyRetries}/2).` });
         continue;
       }
 

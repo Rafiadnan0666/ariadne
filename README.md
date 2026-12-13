@@ -26,7 +26,9 @@ Ariadne is a desktop browser built with Electron, React and TypeScript. The brow
 
 **Platform:** Windows 11 (primary). No other OS is officially supported.
 
-**Download:** `dist-electron/Ariadne Browser Setup 0.5.0.exe` (148 MB) or latest release on [GitHub Releases](https://github.com/Rafiadnan0666/ariadne/releases)  
+**What it is:** an Electron web browser with multi-tab/split-view browsing, a local AI chat sidebar, optional browser-agent actions, RAG over pages, a research workspace, and DOCX/PDF/HTML export. AI features require a configured provider. Google support detects browser-signed-in email and associates local Ariadne settings profiles; it is not Google OAuth or account switching. The research workspace is not a general-purpose DOCX editor, and there is no Figma-style design canvas yet.
+
+**Build installer:** `npm run build` then `npx electron-builder --win nsis`. Output: `dist-electron/Ariadne Browser Setup 0.5.0.exe`.  
 **Repo:** https://github.com/Rafiadnan0666/ariadne
 
 ---
@@ -65,13 +67,14 @@ Version 0.5.0 fixes rendering on heavy sites and turns agent research into a sin
 - New welcome copy and a one-click **Deep research** prompt that switches on agent mode and opens several sources.
 - Chat responses normalise content-part arrays from providers, so text is never silently dropped.
 
-### Reliability
+### Reliability & Verification
 
-- Foreground `open_tabs` now aligns the agent's target tab with the last tab the user sees.
-- Tool approvals are keyed to the origin of the tab the agent is currently targeting, not the tab that was active when the run started.
-- Repeated read-only calls (`extract`, `screenshot`, `retrieve`) are allowed twice on the same arguments, since the page can change between reads; mutating tools remain single-shot per identical call.
-- Text-protocol mode now recognises the new research and paper tools (`deepResearch`, `appendPaperSection`, `readPaper`, `exportDocument`) and coerces scalar calls such as `research("topic")` and `readPaper("paper-id")`.
-- The unit suite passes: **72 tests**. Live Electron E2E passed all three model-driven smoke scenarios with `richardyoung/frognano-4b-2609:Q6_K`.
+- Foreground `open_tabs` aligns the agent's target tab with the last tab the user sees. Tool approvals use the targeted tab's origin.
+- Read-only calls (`extract`, `screenshot`, `retrieve`) may repeat twice for identical arguments; mutating calls remain single-shot. Text-protocol mode recognises research/paper aliases and scalar arguments.
+- Screenshot capture retries empty or unavailable compositor surfaces, then falls back to Chromium DevTools capture for background tabs.
+- Verification run: **30/30 agent tools** executed through renderer IPC with individual screenshots; **14/14** continuous multi-tab workflow checks passed (open two tabs, switch, type, click, find, highlight, screenshot); **2/2** real approval-panel checks passed (allow and deny); **3/3** live model-driven agent scenarios passed; **8/8** AI sidebar/tab-strip dock checks passed across left, right, top and bottom. Motion and reduced-motion checks passed.
+- Evidence: gitignored `e2e-artifacts/latest/report.json` and `e2e-artifacts/latest/gallery.html` (tool screenshots in `tool-screenshots/`, workflow, approvals, scenarios and positions).
+- Tests: **72/72** unit tests passed; `npm run typecheck` and `npm run build` passed. Model smoke used local Ollama `ariadne-verify:latest`; deterministic search/research checks used the local fixture. Live public search remains nondeterministic.
 
 ---
 
@@ -227,13 +230,13 @@ Normal tabs keep live `WebContentsView` when moved — scroll position, form sta
 
 Extensions load into `persist:ariadne` session and persist across restarts. Not available in private windows (isolated partitions).
 
-### Google Account Profiles
-1. Sign in to Google in an Ariadne tab
-2. **Settings → Account** → **Detect account** → reads accounts from `google.com`
-3. Detected account gets its own profile snapshot; changes saved automatically while auto-apply is on
-4. Sign in to a different Google account → Ariadne applies that account's snapshot
+### Google Account Settings Profiles
+1. Sign in to Google in an Ariadne tab.
+2. Open **Settings → Account → Detect Google accounts now**. Ariadne reads signed-in email addresses from the browser's existing Google cookies.
+3. Save the current Ariadne settings under a detected email. Settings profiles are stored locally and can be applied from this page.
+4. To change the Google account, use Google's own account switcher, then detect accounts again. Ariadne does not sign in to Google, change Google accounts, or save Google credentials.
 
-Profiles include: appearance, search, privacy, security, content-blocking settings. Window geometry, downloads, and AI provider keys stay device-local.
+Profiles cover selected Ariadne preferences only. They are not Google account backups.
 
 ### Keyboard Shortcuts
 

@@ -40,7 +40,7 @@ export const DEFAULT_AGENT_PERMISSIONS: AgentPermissions = {
   allowSubmit: false,
   allowUpload: false,
   allowWorkspace: true,
-  maxTabs: 6,
+  maxTabs: 20,
   maxSteps: 20,
 }
 
