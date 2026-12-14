@@ -30,6 +30,8 @@ const WORKSPACE_PAGES: Array<{ id: InternalPage; label: string; icon: Parameters
   { id: 'papers', label: 'Papers', icon: 'book' },
   { id: 'references', label: 'References', icon: 'copy' },
   { id: 'personality', label: 'Personality', icon: 'user' },
+  { id: 'design', label: 'Design', icon: 'layers' },
+  { id: 'docs', label: 'Documents', icon: 'layout' },
 ]
 
 export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
@@ -331,7 +333,7 @@ export const AiWorkspace: React.FC<AiWorkspaceProps> = ({
             </aside>
           </div>
 
-          {page !== 'ai' && (
+          {page !== 'ai' && page !== 'design' && page !== 'docs' && (
             <div className="ai-workspace-research">
               <ResearchPage
                 page={page}

@@ -32,11 +32,13 @@
     "react-dnd-html5-backend": "^16.0.1",
     "sqlite3": "^6.0.1",
     "tiktoken": "^1.0.22",
-    "uuid": "^14.0.3"
+    "uuid": "^14.0.3",
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",
     "@types/react-dom": "^19.3.0",
+    "@types/ws": "^8.18.2",
     "@typescript-eslint/eslint-plugin": "^8.18.0",
     "@typescript-eslint/parser": "^8.18.0",
     "@vitejs/plugin-react": "^4.3.3",

@@ -28,6 +28,10 @@ const EVENT_CHANNELS = new Set([
   'extensions-updated',
   'accounts-updated',
   'research:updated',
+  'design:updated',
+  'docs:updated',
+  'collab:presence',
+  'collab:stopped',
   'open-internal',
 ])
 
@@ -316,6 +320,51 @@ const security = {
   },
 }
 
+const design = {
+  state: () => invoke<any>('design:state'),
+  get: (documentId?: string) => invoke<any>('design:get', documentId),
+  create: (input?: Record<string, unknown>) => invoke<any>('design:create', input),
+  createTemplate: (prompt: string, title?: string) => invoke<any>('design:create-template', prompt, title),
+  fromHtml: (payload: { html: string; title?: string; width?: number; height?: number; replaceId?: string }) =>
+    invoke<any>('design:from-html', payload),
+  apply: (documentId: string, operations: unknown[]) => invoke<any>('design:apply', documentId, operations),
+  replace: (document: unknown) => invoke<any>('design:replace', document),
+  setActive: (documentId: string) => invoke<any>('design:set-active', documentId),
+  rename: (documentId: string, title: string) => invoke<any>('design:rename', documentId, title),
+  delete: (documentId: string) => invoke<any>('design:delete', documentId),
+  duplicate: (documentId: string) => invoke<any>('design:duplicate', documentId),
+  generate: (prompt: string, options?: { title?: string; width?: number; height?: number }) =>
+    invoke<any>('design:generate', prompt, options),
+  saveImage: (payload: { dataUrl: string; title?: string }) => invoke<any>('design:save-image', payload),
+  onUpdated: (callback: (state: any) => void) => on('design:updated', callback),
+}
+
+const docs = {
+  state: () => invoke<any>('docs:state'),
+  get: (documentId?: string) => invoke<any>('docs:get', documentId),
+  create: (input?: Record<string, unknown>) => invoke<any>('docs:create', input),
+  apply: (documentId: string, operations: unknown[]) => invoke<any>('docs:apply', documentId, operations),
+  replace: (document: unknown) => invoke<any>('docs:replace', document),
+  setActive: (documentId: string) => invoke<any>('docs:set-active', documentId),
+  delete: (documentId: string) => invoke<any>('docs:delete', documentId),
+  duplicate: (documentId: string) => invoke<any>('docs:duplicate', documentId),
+  import: () => invoke<any>('docs:import'),
+  export: (payload: { documentId?: string; title?: string }) => invoke<any>('docs:export', payload),
+  mirrorPath: (documentId: string) => invoke<string | null>('docs:mirror-path', documentId),
+  openFolder: () => invoke<string>('docs:open-folder'),
+  generate: (prompt: string, options?: { title?: string }) => invoke<any>('docs:generate', prompt, options),
+  onUpdated: (callback: (state: any) => void) => on('docs:updated', callback),
+}
+
+const collab = {
+  host: (payload: { kind: 'design' | 'docs'; documentId: string }) => invoke<any>('collab:host', payload),
+  invite: () => invoke<any>('collab:invite'),
+  stop: () => invoke<any>('collab:stop'),
+  cursor: (payload: { x: number; y: number }) => invoke<any>('collab:cursor', payload),
+  onPresence: (callback: (participants: any[]) => void) => on('collab:presence', callback),
+  onStopped: (callback: () => void) => on('collab:stopped', callback),
+}
+
 const personality = {
   list: () => invoke<Array<{ name: string; content: string; updatedAt: number; size: number }>>('personality:list'),
   read: (name: string) => invoke<any>('personality:read', name),
@@ -439,6 +488,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   clearDownloads: downloads.clear,
   getDownloadPath: downloads.getPath,
   setDownloadPath: downloads.setPath,
+  design,
+  docs,
+  collab,
   createWindow: windowApi.create,
   closeWindow: windowApi.close,
   minimizeWindow: windowApi.minimize,

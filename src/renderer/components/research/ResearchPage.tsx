@@ -18,7 +18,7 @@ import {
 } from '../../../shared/research'
 import { Icon } from '../Icon'
 
-type ResearchSubPage = Exclude<InternalPage, 'ai'>
+type ResearchSubPage = 'summary' | 'findings' | 'papers' | 'references' | 'personality'
 type NoticeKind = 'info' | 'success' | 'error' | 'warning'
 
 interface ResearchPageProps {

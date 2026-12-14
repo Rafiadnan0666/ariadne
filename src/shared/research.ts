@@ -434,14 +434,21 @@ export function describeSource(source: ResearchSource): string {
   return `[${source.id}] ${bits.join(' · ')}`
 }
 
-export type InternalPage = 'ai' | 'summary' | 'findings' | 'papers' | 'references' | 'personality'
+export type InternalPage = 'ai' | 'summary' | 'findings' | 'papers' | 'references' | 'personality' | 'design' | 'docs'
+
+export interface InternalRoute {
+  page: InternalPage
+  sessionId?: string
+  /** Raw query string for `ariadne://live?...` invite links. */
+  live?: string
+}
 
 /**
  * Ariadne's in-app links. `//ariadne/session/summary` is the canonical
  * shareable findings link; the other routes make the workspace navigable from
  * the address bar and from agent messages.
  */
-export function parseInternalRoute(input: string): { page: InternalPage; sessionId?: string } | null {
+export function parseInternalRoute(input: string): InternalRoute | null {
   const raw = String(input ?? '').trim()
   if (!raw) return null
   let path = raw
@@ -454,6 +461,11 @@ export function parseInternalRoute(input: string): { page: InternalPage; session
   const params = new URLSearchParams(query)
   const sessionId = params.get('session') || undefined
   if (parts.length === 0) return { page: 'ai', sessionId }
+  if (parts[0] === 'design' || parts[0] === 'studio') return { page: 'design', sessionId }
+  if (parts[0] === 'docs' || parts[0] === 'documents') return { page: 'docs', sessionId }
+  if (parts[0] === 'live') {
+    return { page: params.get('kind') === 'docs' ? 'docs' : 'design', sessionId, live: query }
+  }
   if (parts[0] === 'ai' || parts[0] === 'chat') return { page: 'ai', sessionId }
   if (parts[0] === 'personality') return { page: 'personality', sessionId }
   if (parts[0] === 'papers' || (parts[0] === 'session' && parts[1] === 'papers')) {

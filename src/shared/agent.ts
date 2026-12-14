@@ -87,6 +87,16 @@ export const TOOL_PERMISSION: Record<string, AgentPermissionFlag | null> = {
   append_paper_section: 'allowWorkspace',
   read_paper: null,
   export_document: 'allowWorkspace',
+  design_list: null,
+  design_read: null,
+  design_create: 'allowWorkspace',
+  design_apply: 'allowWorkspace',
+  design_from_html: 'allowWorkspace',
+  docs_list: null,
+  docs_read: null,
+  docs_create: 'allowWorkspace',
+  docs_edit: 'allowWorkspace',
+  docs_export: 'allowWorkspace',
   read_personality: null,
   request_user_action: null,
 }
@@ -136,7 +146,7 @@ export function permissionDeniedMessage(flag: AgentPermissionFlag): string {
     allowCheck: 'check boxes and radio buttons',
     allowSubmit: 'submit forms',
     allowUpload: 'upload files',
-    allowWorkspace: 'edit the research workspace',
+    allowWorkspace: 'edit workspaces, designs and documents',
   }
   return `The user has not granted permission to ${labels[flag]}. Ask the user to enable it in Settings → Agent.`
 }

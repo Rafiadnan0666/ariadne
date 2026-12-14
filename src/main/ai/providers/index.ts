@@ -98,21 +98,21 @@ export const PROVIDER_TYPES: ProviderType[] = [
 
 export function getDefaultConfig(type: ProviderType): Partial<ProviderConfig> {
   const defaults: Record<ProviderType, Partial<ProviderConfig>> = {
-    openai: { baseUrl: 'https://api.openai.com/v1', timeout: 60000 },
-    anthropic: { baseUrl: 'https://api.anthropic.com/v1', timeout: 60000 },
-    mistral: { baseUrl: 'https://api.mistral.ai/v1', timeout: 60000 },
-    openrouter: { baseUrl: 'https://openrouter.ai/api/v1', timeout: 60000 },
-    groq: { baseUrl: 'https://api.groq.com/openai/v1', timeout: 60000 },
-    together: { baseUrl: 'https://api.together.xyz/v1', timeout: 60000 },
-    deepseek: { baseUrl: 'https://api.deepseek.com/v1', timeout: 60000 },
-    xai: { baseUrl: 'https://api.x.ai/v1', timeout: 60000 },
-    perplexity: { baseUrl: 'https://api.perplexity.ai', timeout: 60000 },
-    gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', timeout: 60000 },
-    cohere: { baseUrl: 'https://api.cohere.com/v2', timeout: 60000 },
-    '9router': { baseUrl: 'http://localhost:20128/v1', timeout: 60000 },
+    openai: { baseUrl: 'https://api.openai.com/v1', timeout: 120000 },
+    anthropic: { baseUrl: 'https://api.anthropic.com/v1', timeout: 120000 },
+    mistral: { baseUrl: 'https://api.mistral.ai/v1', timeout: 120000 },
+    openrouter: { baseUrl: 'https://openrouter.ai/api/v1', timeout: 120000 },
+    groq: { baseUrl: 'https://api.groq.com/openai/v1', timeout: 120000 },
+    together: { baseUrl: 'https://api.together.xyz/v1', timeout: 120000 },
+    deepseek: { baseUrl: 'https://api.deepseek.com/v1', timeout: 120000 },
+    xai: { baseUrl: 'https://api.x.ai/v1', timeout: 120000 },
+    perplexity: { baseUrl: 'https://api.perplexity.ai', timeout: 120000 },
+    gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', timeout: 120000 },
+    cohere: { baseUrl: 'https://api.cohere.com/v2', timeout: 120000 },
+    '9router': { baseUrl: 'http://localhost:20128/v1', timeout: 120000 },
     lmstudio: { baseUrl: 'http://localhost:1234/v1', timeout: 120000 },
     ollama: { baseUrl: 'http://localhost:11434', timeout: 120000 },
-    custom: { timeout: 60000 },
+    custom: { timeout: 120000 },
   };
   return defaults[type];
 }

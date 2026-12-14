@@ -36,6 +36,8 @@ import {
   permissionDeniedMessage,
 } from '../../shared/agent';
 import { researchStore } from '../research/store';
+import { designStore } from '../design/store';
+import { docsStore } from '../docs/store';
 import { personalityVault } from '../personality/vault';
 import { log } from '../safe-logger';
 import {
@@ -515,6 +517,29 @@ export class ProviderRegistry {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 
+  /**
+   * Turn a terminal provider/fallback failure into an assistant answer. An
+   * agent run must end with a response; rethrowing here rejected the IPC call
+   * and surfaced as "AbortError: This operation was aborted" after long jobs.
+   */
+  private describeAgentFailure(error: unknown): string {
+    const raw = error instanceof Error ? error.message : String(error);
+    const message = raw.toLowerCase();
+    if (message.includes('cancelled') || message.includes('aborted')) {
+      return 'Agent stopped. Your work so far is saved.';
+    }
+    if (message.includes('timeout') || message.includes('timed out')) {
+      return 'The model took too long to respond, so this run stopped. The conversation, research notes and any Studio changes are saved. Try again, or switch to a faster model in Settings → AI.';
+    }
+    if (message.includes('429') || message.includes('rate limit') || message.includes('quota')) {
+      return 'The model provider is rate-limited or out of quota right now. Your work is saved. Wait a moment and retry, or choose another provider in Settings → AI.';
+    }
+    if (message.includes('401') || message.includes('403') || message.includes('unauthorized') || message.includes('api key')) {
+      return 'The model provider rejected the API key. Your work is saved. Check the provider credentials in Settings → AI, then retry.';
+    }
+    return `The agent could not finish this run${raw ? `: ${raw}` : ''}. Your work so far is saved. Try again, or switch models in Settings → AI.`;
+  }
+
   private async executeWithRetry(
     provider: ProviderAdapter,
     request: ChatCompletionRequest,
@@ -552,6 +577,8 @@ export class ProviderRegistry {
         const backoffMs = Math.min(1000 * Math.pow(2, attempt), 10000);
         log.log(`Retrying ${provider.config.id} in ${backoffMs}ms (attempt ${attempt + 1}/${maxRetries})`);
         await this.sleep(backoffMs);
+        // Stop pressed during the backoff must not start another request.
+        if (provider instanceof BaseProvider && provider.wasCancelled()) throw new Error('CANCELLED');
         return this.executeWithRetry(provider, request, config, model, startTime, attempt + 1);
       }
       
@@ -719,6 +746,7 @@ export class ProviderRegistry {
     // same boundaries so the model plans within them instead of retrying.
     let personalityContext = '';
     let researchContext = '';
+    let studioContext = '';
     try {
       personalityContext = personalityVault.getContext(5000);
     } catch (error) {
@@ -728,6 +756,30 @@ export class ProviderRegistry {
       researchContext = researchStore.getContext(context.sessionId, 7000);
     } catch (error) {
       log.warn('[Agent] Could not read research session:', error);
+    }
+    try {
+      const designs = designStore.getState();
+      const documents = docsStore.getState();
+      if (designs.documents.length > 0 || documents.documents.length > 0) {
+        studioContext = [
+          designs.documents.length
+            ? `Designs: ${designs.documents
+                .slice(0, 8)
+                .map((document) => `${document.id} "${document.title}" (${document.width}x${document.height}, ${document.pages.reduce((count, page) => count + page.nodes.length, 0)} layers${document.id === designs.activeDocumentId ? ', active' : ''})`)
+                .join('; ')}`
+            : '',
+          documents.documents.length
+            ? `Documents: ${documents.documents
+                .slice(0, 8)
+                .map((document) => `${document.id} "${document.title}" (${document.blocks.length} blocks${document.id === documents.activeDocumentId ? ', active' : ''})`)
+                .join('; ')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+      }
+    } catch (error) {
+      log.warn('[Agent] Could not read Studio documents:', error);
     }
 
     const permissionSummary = context.permissions
@@ -780,6 +832,16 @@ AVAILABLE TOOLS — USE EXACT PARAMETER NAMES:
 - append_paper_section({ "heading": "...", "body": "..." }) — add/continue one section (use for long papers)
 - read_paper({ "paperId": "..." }) — read full paper text before editing
 - export_document({ "target": "paper", "format": "docx" }) — write a DOCX, PDF or HTML file in Downloads
+- design_list({}) — list editable Ariadne Studio designs
+- design_read({ "documentId": "..." }) — read every layer before editing
+- design_create({ "title": "...", "template": "SaaS dashboard" }) — create a design canvas
+- design_apply({ "documentId": "...", "operations": [{ "op": "add", "node": { "type": "text", "text": "Hello", "x": 80, "y": 80, "width": 420, "height": 60, "fontSize": 40, "color": "#ffffff" } }] }) — add/move/style layers
+- design_from_html({ "html": "<section style=...>...</section>", "title": "..." }) — convert HTML into editable layers
+- docs_list({}) — list editable Word documents
+- docs_read({ "documentId": "..." }) — read blocks and outline
+- docs_create({ "title": "...", "markdown": "# Heading\\n..." }) — create a real editable document
+- docs_edit({ "documentId": "...", "operations": [{ "op": "insert", "index": 2, "block": { "type": "paragraph", "html": "..." } }] }) — edit blocks
+- docs_export({ "documentId": "..." }) — write the document to Downloads as .docx
 - read_personality({}) — read local notes
 - request_user_action({ "reason": "..." }) — hand control to user
 
@@ -812,7 +874,14 @@ WORKSPACE (editable by user and by you)
 - write_paper creates or replaces an editable paper with sections, abstract and citation style. Cite with [[cite:id]] tokens; Ariadne renders them and builds the bibliography.
 - append_paper_section writes one section at a time. Reusing an existing heading appends to that section. Use it for long papers instead of regenerating all sections.
 - If the user asks for a paper, report, essay or literature review, you MUST call write_paper and populate real sections before you finish. Do not paste the whole paper into chat only.
-- If the user asks for a Word/PDF/HTML document or a downloadable file, call export_document and report the file path.
+- If the user asks for a Word/PDF/HTML document or a downloadable file from a research paper, call export_document and report the file path.
+
+STUDIO DESIGN AND DOCUMENTS
+- The user can see Ariadne Studio at //ariadne/design and Documents at //ariadne/docs. Both are editable in place and your edits appear immediately.
+- For design requests ("make a dashboard", "turn this page into a design", "change the hero colour"), work on real layers: design_list, design_read if editing an existing canvas, then design_create/design_apply/design_from_html. Never paste a screenshot instead of layers.
+- Use design_apply with a batch of operations. Place text and shapes on an artboard with x/y/width/height in px. Use frames for cards, text nodes for copy, rect/ellipse for decoration, image nodes for images. Keep a 1440px desktop artboard unless the user wants mobile.
+- For writing tasks ("write a report", "draft a letter", "make a proposal"), use docs_create with full Markdown prose, or docs_read + docs_edit when updating an existing document. Never overwrite the user's document blindly: read it first. Export only when asked, with docs_export.
+- You may work in Studio without any web page. These tools are local and work even when the current tab is a new tab.
 
 LOGINS AND HUMAN CHECKS
 - You must NEVER type a password, one-time code, or account credential, and never submit a login/sign-up/authentication form. This is enforced at runtime.
@@ -833,6 +902,7 @@ RULES
 12. Keep final answers concise but complete. For papers, the workspace document is the deliverable; the chat message is a short summary.
 
 ${researchContext ? `LIVE RESEARCH WORKSPACE\n${researchContext}\n` : ''}
+${studioContext ? `STUDIO DOCUMENTS (editable by the user and by you)\n${studioContext}\n` : ''}
 ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or credentials)\n${personalityContext}\n` : ''}`
     };
     
@@ -1012,7 +1082,13 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
           log.warn('[Agent] Native tools rejected; switching to text protocol:', error);
           continue;
         }
-        return this.handleErrorAndFallback(error, agentRequest, modelId, startTime);
+        try {
+          return await this.handleErrorAndFallback(error, agentRequest, modelId, startTime);
+        } catch (fallbackError) {
+          log.error('[Agent] All providers failed; ending the run gracefully:', fallbackError);
+          onStep({ type: 'observe', content: 'The model request failed. Ending the run with a saved-work notice.' });
+          return finalize(this.describeAgentFailure(fallbackError));
+        }
       }
 
       const choice = response.choices[0];

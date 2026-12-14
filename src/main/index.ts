@@ -107,6 +107,10 @@ import { installApplicationMenu, type ShortcutAction } from './menu'
 import { SEARCH_ENGINES, type SearchEngine } from '../shared/search-engines'
 import { AgentPermissions, normalizeAgentPermissions } from '../shared/agent'
 import { researchStore } from './research/store'
+import { designStore } from './design/store'
+import { docsStore } from './docs/store'
+import { generateDesign, generateDocument } from './studio/generate'
+import { collabHub } from './collab/hub'
 import { personalityVault } from './personality/vault'
 import { writeDocx, writeShareHtml, type DocumentExportInput } from './research/docx'
 import {
@@ -3428,6 +3432,132 @@ function registerIpc(): void {
     return { link, copied: true }
   })
 
+  // Ariadne Studio: design canvas --------------------------------------------
+  handle('design:state', async () => designStore.getState())
+  handle('design:get', async (_event, documentId?: string) => designStore.getDocument(documentId))
+  handle('design:create', async (_event, input?: Record<string, unknown>) =>
+    designStore.createDocument({
+      title: input?.title ? String(input.title) : undefined,
+      width: input?.width ? Number(input.width) : undefined,
+      height: input?.height ? Number(input.height) : undefined,
+      source: input?.source === 'ai' ? 'ai' : 'blank',
+    })
+  )
+  handle('design:create-template', async (_event, prompt: string, title?: string) =>
+    designStore.createFromTemplate(String(prompt || 'A modern product page'), title ? String(title) : undefined)
+  )
+  handle('design:from-html', async (_event, payload: { html?: string; title?: string; width?: number; height?: number; replaceId?: string }) => {
+    const html = String(payload?.html || '').trim()
+    if (!html) throw new Error('HTML is required')
+    return designStore.createFromHtml(html, payload?.title ? String(payload.title) : undefined, {
+      width: Number(payload?.width) || undefined,
+      height: Number(payload?.height) || undefined,
+      replaceId: payload?.replaceId ? String(payload.replaceId) : undefined,
+    })
+  })
+  handle('design:apply', async (_event, documentId: string, operations: unknown[]) =>
+    designStore.applyOperations(String(documentId), Array.isArray(operations) ? (operations as any) : [])
+  )
+  handle('design:replace', async (_event, document: unknown) => designStore.replaceDocument(document))
+  handle('design:set-active', async (_event, documentId: string) => designStore.setActiveDocument(String(documentId)))
+  handle('design:rename', async (_event, documentId: string, title: string) =>
+    designStore.renameDocument(String(documentId), String(title || ''))
+  )
+  handle('design:delete', async (_event, documentId: string) => designStore.deleteDocument(String(documentId)))
+  handle('design:duplicate', async (_event, documentId: string) => designStore.duplicateDocument(String(documentId)))
+  handle('design:generate', async (_event, prompt: string, options?: { title?: string; width?: number; height?: number }) =>
+    generateDesign(String(prompt || ''), options || {})
+  )
+  handle('design:save-image', async (event, payload: { dataUrl?: string; title?: string }) => {
+    const owner = ownerWindow(event)
+    const dataUrl = String(payload?.dataUrl || '')
+    const match = dataUrl.match(/^data:image\/png;base64,([\s\S]+)$/)
+    if (!match) throw new Error('PNG image data is required')
+    const result = await dialog.showSaveDialog(owner.window, {
+      title: 'Export design as PNG',
+      defaultPath: path.join(app.getPath('pictures'), `${String(payload?.title || 'design').replace(/[<>:"/\\|?*]/g, '').slice(0, 80) || 'design'}.png`),
+      filters: [{ name: 'PNG image', extensions: ['png'] }],
+    })
+    if (result.canceled || !result.filePath) return { canceled: true }
+    const filePath = result.filePath.toLowerCase().endsWith('.png') ? result.filePath : `${result.filePath}.png`
+    fs.writeFileSync(filePath, Buffer.from(match[1], 'base64'))
+    clipboard.writeText(filePath)
+    return { canceled: false, path: filePath }
+  })
+
+  // Ariadne Studio: documents -----------------------------------------------
+  handle('docs:state', async () => docsStore.getState())
+  handle('docs:get', async (_event, documentId?: string) => docsStore.getDocument(documentId))
+  handle('docs:create', async (_event, input?: Record<string, unknown>) =>
+    docsStore.createDocument({
+      title: input?.title ? String(input.title) : undefined,
+      markdown: input?.markdown ? String(input.markdown) : undefined,
+      source: 'blank',
+    })
+  )
+  handle('docs:apply', async (_event, documentId: string, operations: unknown[]) =>
+    docsStore.applyOperations(String(documentId), Array.isArray(operations) ? (operations as any) : [])
+  )
+  handle('docs:replace', async (_event, document: unknown) => docsStore.replaceDocument(document))
+  handle('docs:set-active', async (_event, documentId: string) => docsStore.setActiveDocument(String(documentId)))
+  handle('docs:delete', async (_event, documentId: string) => docsStore.deleteDocument(String(documentId)))
+  handle('docs:duplicate', async (_event, documentId: string) => docsStore.duplicateDocument(String(documentId)))
+  handle('docs:import', async (event) => {
+    const owner = ownerWindow(event)
+    const result = await dialog.showOpenDialog(owner.window, {
+      title: 'Open a Word document',
+      properties: ['openFile'],
+      filters: [{ name: 'Word document', extensions: ['docx'] }],
+    })
+    if (result.canceled || result.filePaths.length === 0) return { canceled: true }
+    const document = docsStore.importDocx(result.filePaths[0])
+    return { canceled: false, document }
+  })
+  handle('docs:export', async (event, payload: { documentId?: string; title?: string }) => {
+    const owner = ownerWindow(event)
+    const document = docsStore.getDocument(payload?.documentId)
+    if (!document) throw new Error('Document not found')
+    const filename = `${String(payload?.title || document.title || 'document').replace(/[<>:"/\\|?*]/g, '').slice(0, 100) || 'document'}.docx`
+    const result = await dialog.showSaveDialog(owner.window, {
+      title: 'Export Word document',
+      defaultPath: path.join(app.getPath('documents'), filename),
+      filters: [{ name: 'Word document', extensions: ['docx'] }],
+    })
+    if (result.canceled || !result.filePath) return { canceled: true }
+    const filePath = docsStore.exportTo(document.id, result.filePath)
+    clipboard.writeText(filePath)
+    return { canceled: false, path: filePath }
+  })
+  handle('docs:mirror-path', async (_event, documentId: string) => docsStore.getMirrorPath(String(documentId)))
+  handle('docs:open-folder', async () => docsStore.openFolder())
+  handle('docs:generate', async (_event, prompt: string, options?: { title?: string }) =>
+    generateDocument(String(prompt || ''), options || {})
+  )
+
+  // Live collaboration -------------------------------------------------------
+  handle('collab:host', async (_event, payload: { kind?: string; documentId?: string }) => {
+    const kind = payload?.kind === 'docs' ? 'docs' : 'design'
+    const document =
+      kind === 'design' ? designStore.getDocument(payload?.documentId) : docsStore.getDocument(payload?.documentId)
+    if (!document) throw new Error('Open a document before starting a live session')
+    return collabHub.host({
+      kind,
+      documentId: document.id,
+      title: document.title,
+      payload: document,
+      revision: document.revision,
+    })
+  })
+  handle('collab:invite', async () => collabHub.getInvite())
+  handle('collab:stop', async () => {
+    await collabHub.stop()
+    return { success: true }
+  })
+  handle('collab:cursor', async (_event, payload: { x?: number; y?: number }) => {
+    collabHub.broadcastHostCursor(Number(payload?.x) || 0, Number(payload?.y) || 0)
+    return { success: true }
+  })
+
   // Personality vault --------------------------------------------------------
   handle('personality:list', async () => personalityVault.list())
   handle('personality:read', async (_event, name: string) => personalityVault.read(String(name)))
@@ -3603,6 +3733,56 @@ researchStore.onChange = () => {
     log.warn('[Research] Could not broadcast update:', error)
   }
 }
+
+// Studio documents are live: a guest, an agent tool and the UI all edit the
+// same store. Broadcasts keep every local window in sync; publishLocal pushes
+// host edits over the LAN session.
+designStore.onChange = () => {
+  try {
+    broadcast('design:updated', designStore.getState())
+    const document = designStore.getActiveDocument()
+    if (document && collabHub.isHosting('design', document.id)) {
+      collabHub.publishLocal(document, document.revision)
+    }
+  } catch (error) {
+    log.warn('[Design] Could not broadcast update:', error)
+  }
+}
+
+docsStore.onChange = () => {
+  try {
+    broadcast('docs:updated', docsStore.getState())
+    const document = docsStore.getActiveDocument()
+    if (document && collabHub.isHosting('docs', document.id)) {
+      collabHub.publishLocal(document, document.revision)
+    }
+  } catch (error) {
+    log.warn('[Docs] Could not broadcast update:', error)
+  }
+}
+
+collabHub.onRemoteDocument = (kind, _documentId, payload) => {
+  if (kind === 'design') designStore.replaceDocument(payload, { remote: true })
+  else docsStore.replaceDocument(payload, { remote: true })
+}
+collabHub.onPresence = (participants) => {
+  try {
+    broadcast('collab:presence', participants)
+  } catch {
+    // A window may be closing while a guest disconnects.
+  }
+}
+collabHub.onStopped = () => {
+  try {
+    broadcast('collab:stopped')
+  } catch {
+    // Ignore closed windows.
+  }
+}
+
+app.on('before-quit', () => {
+  void collabHub.stop()
+})
 
 registerSecurityHandlers()
 

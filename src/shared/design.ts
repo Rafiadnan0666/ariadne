@@ -1,0 +1,1420 @@
+/**
+ * Ariadne Studio design model.
+ *
+ * The canvas is intentionally a plain JSON document so it can be edited by the
+ * renderer, written by the agent, persisted in the main process and synced over
+ * a live session without a framework-specific schema.
+ */
+
+export type DesignNodeType =
+  | 'frame'
+  | 'rect'
+  | 'ellipse'
+  | 'text'
+  | 'image'
+  | 'line'
+  | 'group'
+
+export interface DesignShadow {
+  x: number
+  y: number
+  blur: number
+  spread: number
+  color: string
+}
+
+export interface DesignNode {
+  id: string
+  type: DesignNodeType
+  name: string
+  x: number
+  y: number
+  width: number
+  height: number
+  rotation: number
+  opacity: number
+  fill: string
+  stroke: string
+  strokeWidth: number
+  radius: number
+  visible: boolean
+  locked: boolean
+  parentId: string | null
+  /** Text nodes */
+  text?: string
+  fontFamily?: string
+  fontSize?: number
+  fontWeight?: number
+  lineHeight?: number
+  letterSpacing?: number
+  textAlign?: 'left' | 'center' | 'right'
+  color?: string
+  /** Image nodes */
+  src?: string
+  objectFit?: 'cover' | 'contain' | 'fill'
+  shadow?: DesignShadow | null
+  updatedAt: number
+}
+
+export interface DesignPage {
+  id: string
+  name: string
+  background: string
+  nodes: DesignNode[]
+}
+
+export interface DesignDocument {
+  id: string
+  title: string
+  width: number
+  height: number
+  pages: DesignPage[]
+  activePageId: string
+  createdAt: number
+  updatedAt: number
+  revision: number
+  /** Short human hint about where the document came from. */
+  source?: 'blank' | 'template' | 'html' | 'ai' | 'import'
+}
+
+export interface DesignState {
+  documents: DesignDocument[]
+  activeDocumentId: string | null
+}
+
+export type DesignOperation =
+  | { op: 'add'; node: Partial<DesignNode> }
+  | { op: 'update'; id: string; patch: Partial<DesignNode> }
+  | { op: 'delete'; id: string }
+  | { op: 'duplicate'; id: string }
+  | { op: 'reorder'; id: string; index: number }
+  | { op: 'replace-nodes'; nodes: Array<Partial<DesignNode>> }
+  | { op: 'clear' }
+  | { op: 'title'; title: string }
+  | { op: 'background'; background: string }
+  | { op: 'size'; width: number; height: number }
+  | { op: 'add-page'; name?: string; background?: string }
+  | { op: 'delete-page'; pageId: string }
+  | { op: 'set-page'; pageId: string }
+
+const clamp = (value: number, min: number, max: number): number =>
+  Math.min(max, Math.max(min, Number.isFinite(value) ? value : min))
+
+export function designUid(prefix = 'n'): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+export const DEFAULT_DESIGN_WIDTH = 1440
+export const DEFAULT_DESIGN_HEIGHT = 900
+
+export function createDesignNode(input: Partial<DesignNode> = {}): DesignNode {
+  const now = Date.now()
+  const type = (input.type || 'rect') as DesignNodeType
+  const width = clamp(Number(input.width) || (type === 'text' ? 320 : type === 'line' ? 240 : 160), 1, 20000)
+  const height = clamp(Number(input.height) || (type === 'text' ? 48 : type === 'line' ? 2 : 120), 1, 20000)
+  const fallbackFill =
+    type === 'text' || type === 'line' || type === 'group'
+      ? 'transparent'
+      : type === 'frame'
+        ? '#ffffff'
+        : '#7aa2f7'
+  const name =
+    input.name ||
+    (type === 'text'
+      ? (input.text || 'Text').replace(/\s+/g, ' ').slice(0, 40) || 'Text'
+      : `${type[0].toUpperCase()}${type.slice(1)}`)
+  return {
+    id: input.id || designUid(type[0]),
+    type,
+    name,
+    x: Number(input.x) || 0,
+    y: Number(input.y) || 0,
+    width,
+    height,
+    rotation: Number(input.rotation) || 0,
+    opacity: input.opacity === undefined ? 1 : clamp(Number(input.opacity), 0, 1),
+    fill: input.fill === undefined ? fallbackFill : String(input.fill),
+    stroke: input.stroke === undefined ? 'transparent' : String(input.stroke),
+    strokeWidth: Number(input.strokeWidth) || 0,
+    radius: clamp(Number(input.radius) || 0, 0, 10000),
+    visible: input.visible !== false,
+    locked: input.locked === true,
+    parentId: input.parentId || null,
+    text: input.text !== undefined ? String(input.text) : type === 'text' ? 'Text' : undefined,
+    fontFamily:
+      type === 'text'
+        ? input.fontFamily || 'Inter, "Segoe UI Variable", "Segoe UI", sans-serif'
+        : input.fontFamily,
+    fontSize: type === 'text' ? clamp(Number(input.fontSize) || 16, 5, 400) : input.fontSize,
+    fontWeight: type === 'text' ? clamp(Number(input.fontWeight) || 400, 100, 900) : input.fontWeight,
+    lineHeight: type === 'text' ? clamp(Number(input.lineHeight) || 1.45, 0.8, 4) : input.lineHeight,
+    letterSpacing:
+      type === 'text' ? Number.isFinite(Number(input.letterSpacing)) ? Number(input.letterSpacing) : 0 : input.letterSpacing,
+    textAlign: type === 'text' ? input.textAlign || 'left' : input.textAlign,
+    color: type === 'text' ? input.color || '#e6e8eb' : input.color,
+    src: input.src !== undefined ? String(input.src) : undefined,
+    objectFit: input.objectFit || 'cover',
+    shadow: input.shadow === undefined ? null : input.shadow,
+    updatedAt: input.updatedAt || now,
+  }
+}
+
+export function createDesignPage(name = 'Page 1', nodes: Array<Partial<DesignNode>> = []): DesignPage {
+  return {
+    id: designUid('page'),
+    name,
+    background: '#101116',
+    nodes: nodes.map((node) => createDesignNode(node)),
+  }
+}
+
+export function createDesignDocument(
+  title = 'Untitled design',
+  options: {
+    width?: number
+    height?: number
+    nodes?: Array<Partial<DesignNode>>
+    background?: string
+    source?: DesignDocument['source']
+    pages?: DesignPage[]
+  } = {}
+): DesignDocument {
+  const now = Date.now()
+  const page = createDesignPage('Page 1', options.nodes || [])
+  if (options.background) page.background = options.background
+  return {
+    id: designUid('design'),
+    title: String(title || 'Untitled design').slice(0, 160),
+    width: clamp(Number(options.width) || DEFAULT_DESIGN_WIDTH, 240, 6000),
+    height: clamp(Number(options.height) || DEFAULT_DESIGN_HEIGHT, 240, 6000),
+    pages: options.pages && options.pages.length > 0 ? options.pages : [page],
+    activePageId: options.pages?.[0]?.id || page.id,
+    createdAt: now,
+    updatedAt: now,
+    revision: 1,
+    source: options.source || 'blank',
+  }
+}
+
+export function activeDesignPage(document: DesignDocument): DesignPage {
+  return document.pages.find((page) => page.id === document.activePageId) || document.pages[0]
+}
+
+/** Apply a batch of operations atomically and return the new document. */
+export function applyDesignOperations(document: DesignDocument, operations: DesignOperation[]): DesignDocument {
+  const next: DesignDocument = {
+    ...document,
+    pages: document.pages.map((page) => ({ ...page, nodes: page.nodes.map((node) => ({ ...node })) })),
+  }
+  const page = activeDesignPage(next)
+  let pageChanged = false
+  let structureChanged = false
+
+  for (const operation of operations) {
+    if (!operation || typeof operation !== 'object') continue
+    switch (operation.op) {
+      case 'add': {
+        const node = createDesignNode({ ...operation.node, updatedAt: Date.now() })
+        page.nodes.push(node)
+        structureChanged = true
+        break
+      }
+      case 'update': {
+        const index = page.nodes.findIndex((node) => node.id === operation.id)
+        if (index === -1) break
+        const patch = operation.patch || {}
+        const merged = createDesignNode({ ...page.nodes[index], ...patch, id: page.nodes[index].id })
+        // Geometry cannot be pushed outside sane bounds by a rogue agent.
+        merged.x = clamp(merged.x, -20000, 20000)
+        merged.y = clamp(merged.y, -20000, 20000)
+        merged.width = clamp(merged.width, 1, 20000)
+        merged.height = clamp(merged.height, 1, 20000)
+        page.nodes[index] = merged
+        structureChanged = true
+        break
+      }
+      case 'delete': {
+        const before = page.nodes.length
+        page.nodes = page.nodes.filter((node) => node.id !== operation.id && node.parentId !== operation.id)
+        if (page.nodes.length !== before) structureChanged = true
+        break
+      }
+      case 'duplicate': {
+        const source = page.nodes.find((node) => node.id === operation.id)
+        if (!source) break
+        const clone = createDesignNode({
+          ...source,
+          id: designUid(source.type[0]),
+          name: `${source.name} copy`,
+          x: source.x + 24,
+          y: source.y + 24,
+        })
+        page.nodes.push(clone)
+        structureChanged = true
+        break
+      }
+      case 'reorder': {
+        const index = page.nodes.findIndex((node) => node.id === operation.id)
+        if (index === -1) break
+        const [node] = page.nodes.splice(index, 1)
+        page.nodes.splice(clamp(Number(operation.index), 0, page.nodes.length), 0, node)
+        structureChanged = true
+        break
+      }
+      case 'replace-nodes': {
+        page.nodes = (operation.nodes || []).map((node) => createDesignNode(node))
+        structureChanged = true
+        break
+      }
+      case 'clear': {
+        page.nodes = []
+        structureChanged = true
+        break
+      }
+      case 'title': {
+        next.title = String(operation.title || 'Untitled design').slice(0, 160)
+        break
+      }
+      case 'background': {
+        page.background = String(operation.background || page.background)
+        pageChanged = true
+        break
+      }
+      case 'size': {
+        next.width = clamp(Number(operation.width) || next.width, 240, 6000)
+        next.height = clamp(Number(operation.height) || next.height, 240, 6000)
+        break
+      }
+      case 'add-page': {
+        const newPage = createDesignPage(operation.name || `Page ${next.pages.length + 1}`)
+        if (operation.background) newPage.background = String(operation.background)
+        next.pages.push(newPage)
+        next.activePageId = newPage.id
+        structureChanged = true
+        break
+      }
+      case 'delete-page': {
+        if (next.pages.length <= 1) break
+        next.pages = next.pages.filter((entry) => entry.id !== operation.pageId)
+        if (next.activePageId === operation.pageId) next.activePageId = next.pages[0].id
+        structureChanged = true
+        break
+      }
+      case 'set-page': {
+        if (next.pages.some((entry) => entry.id === operation.pageId)) {
+          next.activePageId = operation.pageId
+          pageChanged = true
+        }
+        break
+      }
+      default:
+        break
+    }
+  }
+
+  if (structureChanged || pageChanged || next.title !== document.title) {
+    next.revision = document.revision + 1
+    next.updatedAt = Date.now()
+  }
+  return next
+}
+
+/* ------------------------------------------------------------------ */
+/* Starter + local design engine                                       */
+/* ------------------------------------------------------------------ */
+
+interface Palette {
+  bg: string
+  panel: string
+  panelAlt: string
+  text: string
+  muted: string
+  accent: string
+  accentSoft: string
+  line: string
+}
+
+const PALETTES: Record<string, Palette> = {
+  dark: {
+    bg: '#0b0d12',
+    panel: '#14171f',
+    panelAlt: '#1b1f2a',
+    text: '#f4f6fb',
+    muted: '#9aa3b5',
+    accent: '#7aa2f7',
+    accentSoft: '#1e2a46',
+    line: '#272c38',
+  },
+  light: {
+    bg: '#f7f4ee',
+    panel: '#ffffff',
+    panelAlt: '#efeae0',
+    text: '#1d1c1a',
+    muted: '#6a655c',
+    accent: '#c25b32',
+    accentSoft: '#f6e3d8',
+    line: '#e3ddd2',
+  },
+  ocean: {
+    bg: '#07141c',
+    panel: '#0d2230',
+    panelAlt: '#123043',
+    text: '#eefbff',
+    muted: '#8fb4c4',
+    accent: '#45c4b0',
+    accentSoft: '#103333',
+    line: '#1c3b4a',
+  },
+  violet: {
+    bg: '#0e0b18',
+    panel: '#181327',
+    panelAlt: '#211a35',
+    text: '#f5f1ff',
+    muted: '#a89bc7',
+    accent: '#b18aff',
+    accentSoft: '#2a2044',
+    line: '#2e2545',
+  },
+}
+
+function paletteFor(prompt: string): Palette {
+  const text = prompt.toLowerCase()
+  if (/\b(light|paper|warm|editorial|cream|minimal)\b/.test(text)) return PALETTES.light
+  if (/\b(ocean|sea|nature|green|teal|health|finance|calm)\b/.test(text)) return PALETTES.ocean
+  if (/\b(violet|purple|ai|cosmic|creative|music|game)\b/.test(text)) return PALETTES.violet
+  return PALETTES.dark
+}
+
+type TemplateKind = 'dashboard' | 'pricing' | 'portfolio' | 'mobile' | 'landing'
+
+function templateKind(prompt: string): TemplateKind {
+  const text = prompt.toLowerCase()
+  if (/\b(dashboard|analytics|admin|saas app|metrics)\b/.test(text)) return 'dashboard'
+  if (/\b(pricing|plans|subscription)\b/.test(text)) return 'pricing'
+  if (/\b(portfolio|photographer|designer|agency|studio)\b/.test(text)) return 'portfolio'
+  if (/\b(mobile|app screen|ios|android|phone)\b/.test(text)) return 'mobile'
+  return 'landing'
+}
+
+function node(
+  type: DesignNodeType,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  extra: Partial<DesignNode> = {}
+): Partial<DesignNode> {
+  return { type, x, y, width, height, ...extra }
+}
+
+function textNode(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  text: string,
+  size: number,
+  color: string,
+  extra: Partial<DesignNode> = {}
+): Partial<DesignNode> {
+  return node('text', x, y, width, height, {
+    text,
+    fontSize: size,
+    color,
+    fill: 'transparent',
+    lineHeight: 1.25,
+    ...extra,
+  })
+}
+
+/**
+ * A deterministic local design engine used when no model is configured (and as
+ * a reliable fallback when a model returns unusable output). The output is a
+ * real editable canvas, not a screenshot.
+ */
+export function buildDesignTemplate(
+  prompt = 'A polished product landing page',
+  options: { width?: number; height?: number; kind?: TemplateKind } = {}
+): { nodes: Array<Partial<DesignNode>>; width: number; height: number; text: string; kind: TemplateKind } {
+  const palette = paletteFor(prompt)
+  const kind = options.kind || templateKind(prompt)
+  const width = options.width || (kind === 'mobile' ? 390 : 1440)
+  const height = options.height || (kind === 'mobile' ? 844 : 1024)
+  const nodes: Array<Partial<DesignNode>> = []
+
+  if (kind === 'mobile') {
+    const pad = 24
+    nodes.push(
+      node('rect', 0, 0, width, height, { name: 'Phone background', fill: palette.bg }),
+      node('rect', 18, 16, width - 36, height - 32, {
+        name: 'Screen',
+        fill: palette.panel,
+        radius: 38,
+        stroke: palette.line,
+        strokeWidth: 1,
+      }),
+      textNode(pad, 52, width - pad * 2, 18, '9:41', 12, palette.muted, { textAlign: 'center' }),
+      textNode(pad, 96, width - pad * 2, 42, 'Good morning, Alex', 26, palette.text, { fontWeight: 700 }),
+      textNode(pad, 136, width - pad * 2, 24, 'Here is what changed overnight.', 14, palette.muted),
+      node('rect', pad, 184, width - pad * 2, 186, {
+        name: 'Hero card',
+        fill: palette.accentSoft,
+        radius: 26,
+        stroke: palette.line,
+        strokeWidth: 1,
+      }),
+      textNode(pad + 22, 210, 220, 20, 'Weekly focus', 13, palette.accent, { fontWeight: 600 }),
+      textNode(pad + 22, 238, 250, 70, '84%', 46, palette.text, { fontWeight: 700, lineHeight: 1 }),
+      textNode(pad + 22, 302, 260, 48, 'Deep work is up 12% from last week.', 13, palette.muted),
+      textNode(pad, 394, width - pad * 2, 22, 'Today', 17, palette.text, { fontWeight: 650 }),
+      ...[
+        ['Design review', '10:30', palette.accentSoft],
+        ['Write launch note', '13:00', palette.panelAlt],
+        ['Customer interview', '16:15', palette.panelAlt],
+      ].flatMap(([label, time, fill], index) => [
+        node('rect', pad, 428 + index * 78, width - pad * 2, 64, {
+          name: label,
+          fill,
+          radius: 18,
+          stroke: palette.line,
+          strokeWidth: 1,
+        }),
+        node('ellipse', pad + 16, 444 + index * 78, 30, 30, {
+          name: 'Task dot',
+          fill: index === 0 ? palette.accent : palette.line,
+        }),
+        textNode(pad + 58, 446 + index * 78, width - pad * 2 - 110, 20, label, 14, palette.text, { fontWeight: 600 }),
+        textNode(pad + 58, 466 + index * 78, width - pad * 2 - 110, 16, time, 11, palette.muted),
+      ]),
+      node('rect', pad, height - 92, width - pad * 2, 58, {
+        name: 'Bottom navigation',
+        fill: palette.panelAlt,
+        radius: 22,
+        stroke: palette.line,
+        strokeWidth: 1,
+      }),
+      ...[0, 1, 2, 3].map((index) =>
+        node('ellipse', pad + 36 + index * 76, height - 71, 16, 16, {
+          name: `Nav ${index + 1}`,
+          fill: index === 0 ? palette.accent : palette.muted,
+          opacity: index === 0 ? 1 : 0.35,
+        })
+      )
+    )
+    return { nodes, width, height, text: 'mobile app screen', kind }
+  }
+
+  const pad = 80
+  const navHeight = 84
+  nodes.push(
+    node('rect', 0, 0, width, height, { name: 'Artboard background', fill: palette.bg }),
+    node('rect', 0, 0, width, navHeight, { name: 'Navigation', fill: palette.bg, opacity: 0.9 }),
+    node('ellipse', pad, 26, 26, 26, { name: 'Mark', fill: palette.accent }),
+    textNode(pad + 38, 28, 160, 24, 'Northstar', 16, palette.text, { fontWeight: 700 }),
+    textNode(width - 430, 32, 320, 20, 'Product     Pricing     Company', 13, palette.muted, {
+      textAlign: 'right',
+    }),
+    node('rect', width - 136, 24, 96, 36, { name: 'Nav CTA', fill: palette.panelAlt, radius: 10 }),
+    textNode(width - 136, 33, 96, 18, 'Get started', 12, palette.text, { textAlign: 'center', fontWeight: 600 })
+  )
+
+  if (kind === 'dashboard') {
+    nodes.push(
+      textNode(pad, 130, 640, 48, 'Product analytics', 36, palette.text, { fontWeight: 700 }),
+      textNode(pad, 176, 560, 24, 'A calmer view of how the product is doing.', 15, palette.muted),
+      node('rect', 0, 236, 250, height - 236, { name: 'Sidebar', fill: palette.panel, stroke: palette.line, strokeWidth: 1 }),
+      textNode(34, 270, 180, 20, 'OVERVIEW', 10, palette.muted, { letterSpacing: 1.4, fontWeight: 700 }),
+      ...['Overview', 'Reach', 'Activation', 'Revenue', 'Retention'].flatMap((label, index) => [
+        node('rect', 22, 300 + index * 44, 206, 36, {
+          name: `${label} active`,
+          fill: index === 0 ? palette.accentSoft : 'transparent',
+          radius: 8,
+        }),
+        textNode(38, 309 + index * 44, 170, 18, label, 13, index === 0 ? palette.accent : palette.muted)
+      ]),
+      ...[
+        ['Active users', '24,892', '+18.2%'],
+        ['Conversion', '4.8%', '+0.6%'],
+        ['Monthly revenue', '$86.4k', '+12.1%'],
+      ].flatMap(([label, value, delta], index) => [
+        node('rect', 282 + index * 268, 276, 248, 120, {
+          name: `${label} card`,
+          fill: palette.panel,
+          radius: 16,
+          stroke: palette.line,
+          strokeWidth: 1,
+        }),
+        textNode(302 + index * 268, 294, 190, 18, label, 12, palette.muted),
+        textNode(302 + index * 268, 318, 190, 32, value, 26, palette.text, { fontWeight: 700, lineHeight: 1.1 }),
+        textNode(302 + index * 268, 360, 190, 16, delta, 11, palette.accent, { fontWeight: 600 })
+      ]),
+      node('rect', 282, 420, 696, 330, {
+        name: 'Chart card',
+        fill: palette.panel,
+        radius: 18,
+        stroke: palette.line,
+        strokeWidth: 1,
+      }),
+      textNode(304, 444, 300, 20, 'Weekly active users', 14, palette.text, { fontWeight: 650 }),
+      node('line', 304, 700, 652, 2, { name: 'Chart baseline', stroke: palette.line, strokeWidth: 2, fill: 'transparent' }),
+      ...Array.from({ length: 13 }, (_, index) => {
+        const barHeight = 50 + Math.round(Math.abs(Math.sin(index * 1.7)) * 150)
+        return node('rect', 316 + index * 48, 700 - barHeight, 26, barHeight, {
+          name: `Bar ${index + 1}`,
+          fill: index === 8 ? palette.accent : palette.panelAlt,
+          radius: 6,
+        })
+      }),
+      node('rect', 998, 420, 362, 330, {
+        name: 'Events card',
+        fill: palette.panel,
+        radius: 18,
+        stroke: palette.line,
+        strokeWidth: 1,
+      }),
+      textNode(1022, 444, 300, 20, 'Latest events', 14, palette.text, { fontWeight: 650 }),
+      ...['New workspace created', 'Trial converted', 'Plan upgraded', 'Invite accepted', 'Report exported'].flatMap(
+        (label, index) => [
+          node('ellipse', 1022, 488 + index * 44, 8, 8, { name: 'Event dot', fill: palette.accent }),
+          textNode(1042, 482 + index * 44, 280, 18, label, 12, palette.text),
+          textNode(1042, 500 + index * 44, 280, 14, `${index + 2} min ago`, 10, palette.muted)
+        ]
+      )
+    )
+    return { nodes, width, height, text: 'analytics dashboard', kind }
+  }
+
+  if (kind === 'pricing') {
+    nodes.push(
+      textNode(0, 140, width, 54, 'Simple pricing for serious teams', 42, palette.text, {
+        textAlign: 'center',
+        fontWeight: 700,
+      }),
+      textNode(pad + 120, 202, width - pad * 2 - 240, 40, 'Start free. Upgrade when the work grows. No hidden tiers.', 16, palette.muted, {
+        textAlign: 'center',
+        lineHeight: 1.5,
+      })
+    )
+    const plans = [
+      ['Starter', '$0', 'For one person finding the flow.', 'Start free'],
+      ['Studio', '$24', 'For small teams shipping every week.', 'Choose Studio'],
+      ['Scale', '$64', 'For organizations that need control.', 'Talk to us'],
+    ]
+    plans.forEach(([name, price, blurb, cta], index) => {
+      const x = pad + index * ((width - pad * 2 - 48) / 3 + 24)
+      const w = (width - pad * 2 - 48) / 3
+      const featured = index === 1
+      nodes.push(
+        node('rect', x, 290, w, 474, {
+          name: `${name} plan`,
+          fill: featured ? palette.panelAlt : palette.panel,
+          radius: 22,
+          stroke: featured ? palette.accent : palette.line,
+          strokeWidth: featured ? 2 : 1,
+          shadow: featured ? { x: 0, y: 24, blur: 60, spread: -20, color: 'rgba(0,0,0,0.45)' } : null,
+        }),
+        textNode(x + 32, 326, w - 64, 24, name, 15, featured ? palette.accent : palette.text, { fontWeight: 650 }),
+        textNode(x + 32, 370, w - 64, 70, price, 46, palette.text, { fontWeight: 700, lineHeight: 1 }),
+        textNode(x + 32, 444, w - 64, 16, 'per person / month', 11, palette.muted),
+        textNode(x + 32, 486, w - 64, 40, blurb, 13, palette.muted, { lineHeight: 1.5 }),
+        node('rect', x + 32, 550, w - 64, 1, { name: 'Divider', fill: palette.line }),
+        ...['Unlimited projects', featured ? 'Live collaboration' : '3 collaborators', 'Version history', featured ? 'AI design assistant' : 'Basic exports'].flatMap(
+          (label, row) => [
+            node('ellipse', x + 34, 580 + row * 32, 7, 7, { name: 'Check', fill: palette.accent }),
+            textNode(x + 52, 572 + row * 32, w - 90, 18, label, 12, palette.text)
+          ]
+        ),
+        node('rect', x + 32, 700, w - 64, 42, {
+          name: `${name} CTA`,
+          fill: featured ? palette.accent : palette.panelAlt,
+          radius: 10,
+        }),
+        textNode(x + 32, 713, w - 64, 18, cta, 12, featured ? '#0b0d12' : palette.text, {
+          textAlign: 'center',
+          fontWeight: 650,
+        })
+      )
+    })
+    return { nodes, width, height, text: 'pricing page', kind }
+  }
+
+  if (kind === 'portfolio') {
+    nodes.push(
+      textNode(pad, 168, 760, 82, 'Stories that make a brand feel inevitable.', 60, palette.text, {
+        fontWeight: 700,
+        lineHeight: 1.02,
+      }),
+      textNode(pad, 266, 470, 60, 'Independent studio for identity, digital products and art direction. Selected work 2024—2026.', 16, palette.muted, {
+        lineHeight: 1.55,
+      }),
+      node('rect', width - 420, 168, 340, 420, {
+        name: 'Featured image',
+        fill: palette.panelAlt,
+        radius: 6,
+        stroke: palette.line,
+        strokeWidth: 1,
+      }),
+      ...Array.from({ length: 8 }, (_, index) =>
+        node('line', width - 400, 194 + index * 48, 300, 2, {
+          name: 'Editorial rule',
+          stroke: palette.line,
+          strokeWidth: 1,
+          opacity: 0.5,
+        })
+      ),
+      textNode(width - 396, 480, 220, 22, 'Featured project', 12, palette.accent, { fontWeight: 650 }),
+      textNode(width - 396, 508, 280, 44, 'Aster House', 30, palette.text, { fontWeight: 650 }),
+      node('rect', pad, 640, 388, 306, {
+        name: 'Project 01',
+        fill: palette.panel,
+        radius: 8,
+        stroke: palette.line,
+        strokeWidth: 1,
+      }),
+      node('rect', pad + 24, 664, 340, 216, { name: 'Project image', fill: palette.accentSoft, radius: 4 }),
+      textNode(pad + 24, 890, 320, 22, 'Field Notes — identity and packaging', 13, palette.text, { fontWeight: 600 }),
+      node('rect', pad + 412, 640, 388, 306, {
+        name: 'Project 02',
+        fill: palette.panel,
+        radius: 8,
+        stroke: palette.line,
+        strokeWidth: 1,
+      }),
+      node('rect', pad + 436, 664, 340, 216, { name: 'Project image', fill: palette.panelAlt, radius: 4 }),
+      textNode(pad + 436, 890, 320, 22, 'Mono — product design system', 13, palette.text, { fontWeight: 600 })
+    )
+    return { nodes, width, height, text: 'portfolio page', kind }
+  }
+
+  // Default: editorial product landing page.
+  nodes.push(
+    node('rect', pad, 152, 232, 28, { name: 'Eyebrow badge', fill: palette.accentSoft, radius: 999 }),
+    node('ellipse', pad + 16, 162, 8, 8, { name: 'Badge dot', fill: palette.accent }),
+    textNode(pad + 32, 159, 190, 16, 'NEW  ·  LIVE CANVAS', 9, palette.accent, {
+      fontWeight: 700,
+      letterSpacing: 1.2,
+    }),
+    textNode(pad, 208, 660, 176, 'Design at the speed of thought.', 70, palette.text, {
+      fontWeight: 700,
+      lineHeight: 1.02,
+      letterSpacing: -1.6,
+    }),
+    textNode(pad, 396, 520, 66, 'A shared canvas where the agent and your team build interfaces together. Every layer stays editable.', 17, palette.muted, {
+      lineHeight: 1.55,
+    }),
+    node('rect', pad, 486, 150, 46, { name: 'Primary CTA', fill: palette.accent, radius: 12 }),
+    textNode(pad, 501, 150, 20, 'Start designing', 13, '#0b0d12', { textAlign: 'center', fontWeight: 650 }),
+    node('rect', pad + 166, 486, 132, 46, {
+      name: 'Secondary CTA',
+      fill: 'transparent',
+      radius: 12,
+      stroke: palette.line,
+      strokeWidth: 1,
+    }),
+    textNode(pad + 166, 501, 132, 20, 'See it live', 13, palette.text, { textAlign: 'center', fontWeight: 600 }),
+    textNode(pad, 558, 420, 18, 'No credit card  ·  Local-first  ·  Works offline', 11, palette.muted),
+    node('rect', 780, 146, 580, 420, {
+      name: 'Product preview',
+      fill: palette.panel,
+      radius: 20,
+      stroke: palette.line,
+      strokeWidth: 1,
+      shadow: { x: 0, y: 30, blur: 80, spread: -20, color: 'rgba(0,0,0,0.55)' },
+    }),
+    node('rect', 780, 146, 580, 46, { name: 'Preview toolbar', fill: palette.panelAlt, radius: 20 }),
+    node('rect', 780, 174, 580, 18, { name: 'Toolbar blend', fill: palette.panelAlt, radius: 0 }),
+    ...[0, 1, 2].map((index) =>
+      node('ellipse', 800 + index * 18, 165, 9, 9, {
+        name: 'Window dot',
+        fill: index === 0 ? '#e06c75' : index === 1 ? '#d7a86e' : '#8fbf8f',
+        opacity: 0.8,
+      })
+    ),
+    node('rect', 800, 216, 150, 330, { name: 'Preview sidebar', fill: palette.panelAlt, radius: 10 }),
+    ...['Layers', 'Frames', 'Text', 'Components', 'Tokens'].map((label, index) =>
+      textNode(818, 236 + index * 34, 112, 18, label, 11, index === 0 ? palette.accent : palette.muted)
+    ),
+    node('rect', 968, 216, 372, 330, { name: 'Preview canvas', fill: palette.bg, radius: 10 }),
+    node('rect', 1000, 248, 308, 40, { name: 'Mock nav', fill: palette.panel, radius: 8 }),
+    textNode(1016, 260, 110, 16, 'Northstar', 10, palette.text, { fontWeight: 650 }),
+    textNode(1172, 261, 120, 14, 'Product   Pricing', 8, palette.muted),
+    textNode(1000, 318, 280, 54, 'Make room for the work that matters.', 24, palette.text, {
+      fontWeight: 650,
+      lineHeight: 1.15,
+    }),
+    textNode(1000, 382, 240, 32, 'A calm home for your team and its ideas.', 10, palette.muted, { lineHeight: 1.5 }),
+    node('rect', 1000, 430, 88, 28, { name: 'Mock CTA', fill: palette.accent, radius: 7 }),
+    textNode(1000, 438, 88, 14, 'Get started', 8, '#0b0d12', { textAlign: 'center', fontWeight: 650 }),
+    node('rect', 1102, 318, 238, 200, { name: 'Mock image', fill: palette.accentSoft, radius: 10 }),
+    ...[
+      ['Built for flow', 'A canvas that responds instantly, even with a thousand layers.'],
+      ['AI that edits', 'Describe a screen; get real frames, text and components.'],
+      ['Yours forever', 'Local-first documents. Export to DOCX, HTML or PNG any time.'],
+    ].flatMap(([title, body], index) => {
+      const x = pad + index * ((width - pad * 2 - 48) / 3 + 24)
+      const w = (width - pad * 2 - 48) / 3
+      return [
+        node('rect', x, 646, w, 208, {
+          name: `${title} card`,
+          fill: palette.panel,
+          radius: 16,
+          stroke: palette.line,
+          strokeWidth: 1,
+        }),
+        node('rect', x + 24, 670, 34, 34, { name: 'Icon tile', fill: palette.accentSoft, radius: 9 }),
+        node('ellipse', x + 34, 680, 14, 14, { name: 'Icon', fill: palette.accent }),
+        textNode(x + 24, 724, w - 48, 24, title, 17, palette.text, { fontWeight: 650 }),
+        textNode(x + 24, 756, w - 48, 74, body, 12.5, palette.muted, { lineHeight: 1.55 }),
+      ]
+    }),
+    node('rect', 0, height - 86, width, 86, { name: 'Footer', fill: palette.panel }),
+    textNode(pad, height - 54, 360, 20, 'Northstar Studio', 12, palette.muted),
+    textNode(width - 400, height - 54, 320, 20, 'Made with Ariadne', 12, palette.muted, { textAlign: 'right' })
+  )
+  return { nodes, width, height, text: 'product landing page', kind }
+}
+
+/* ------------------------------------------------------------------ */
+/* HTML -> design                                                      */
+/* ------------------------------------------------------------------ */
+
+interface HtmlElement {
+  tag: string
+  attrs: Record<string, string>
+  children: Array<HtmlElement | { text: string }>
+}
+
+interface CssRule {
+  tag: string
+  classes: string[]
+  id: string
+  declarations: Record<string, string>
+  specificity: number
+}
+
+const VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+])
+
+const NAMED_COLORS: Record<string, string> = {
+  white: '#ffffff',
+  black: '#000000',
+  red: '#e5484d',
+  green: '#30a46c',
+  blue: '#0091ff',
+  gray: '#8b8d98',
+  grey: '#8b8d98',
+  transparent: 'transparent',
+  currentcolor: 'currentColor',
+}
+
+function decodeEntities(value: string): string {
+  return value
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_match, code: string) => String.fromCharCode(parseInt(code, 16)))
+    .replace(/&#(\d+);/g, (_match, code: string) => String.fromCharCode(parseInt(code, 10)))
+}
+
+function parseAttributes(raw: string): Record<string, string> {
+  const attrs: Record<string, string> = {}
+  const pattern = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(raw))) {
+    attrs[match[1].toLowerCase()] = decodeEntities(match[2] ?? match[3] ?? match[4] ?? 'true')
+  }
+  return attrs
+}
+
+function parseHtml(html: string): HtmlElement {
+  // Captured CSS is handled separately; scripts never become canvas content.
+  const styleBlocks: string[] = []
+  let source = String(html || '')
+  source = source.replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (_match, css: string) => {
+    styleBlocks.push(css)
+    return ''
+  })
+  source = source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+  source = source.replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, '')
+  source = source.replace(/<!--[\s\S]*?-->/g, '')
+
+  const root: HtmlElement = { tag: 'root', attrs: { __css: styleBlocks.join('\n') }, children: [] }
+  const stack: HtmlElement[] = [root]
+  const tokenPattern = /<\/?([a-zA-Z][\w:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)\/?>|[^<]+/g
+  let match: RegExpExecArray | null
+  while ((match = tokenPattern.exec(source))) {
+    const token = match[0]
+    if (!token.startsWith('<')) {
+      const text = decodeEntities(token).replace(/\s+/g, ' ')
+      if (text.trim()) stack[stack.length - 1].children.push({ text })
+      continue
+    }
+    const tag = (match[1] || '').toLowerCase()
+    if (!tag) continue
+    if (token.startsWith('</')) {
+      for (let index = stack.length - 1; index > 0; index--) {
+        if (stack[index].tag === tag) {
+          stack.length = index
+          break
+        }
+      }
+      continue
+    }
+    const attrs = parseAttributes(match[2] || '')
+    const element: HtmlElement = { tag, attrs, children: [] }
+    stack[stack.length - 1].children.push(element)
+    if (!VOID_TAGS.has(tag) && !token.endsWith('/>')) stack.push(element)
+  }
+  return root
+}
+
+function splitSelector(selector: string): Array<{ tag: string; classes: string[]; id: string; specificity: number }> {
+  return selector
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      // Use the right-most compound selector. It captures the common
+      // `.card`, `h1` and `#hero` patterns without a full CSS engine.
+      const last = part.split(/\s+/).pop() || part
+      const clean = last.replace(/::?[a-z-]+(\([^)]*\))?/gi, '')
+      const id = (clean.match(/#([\w-]+)/) || [])[1] || ''
+      const classes = Array.from(clean.matchAll(/\.([\w-]+)/g)).map((entry) => entry[1])
+      const tag = (clean.match(/^([a-zA-Z][\w-]*)/) || [])[1]?.toLowerCase() || ''
+      return { tag, classes, id, specificity: (id ? 100 : 0) + classes.length * 10 + (tag ? 1 : 0) }
+    })
+}
+
+function parseCss(css: string): { rules: CssRule[]; variables: Record<string, string> } {
+  const variables: Record<string, string> = {}
+  const rules: CssRule[] = []
+  const withoutComments = String(css || '').replace(/\/\*[\s\S]*?\*\//g, '')
+  const rulePattern = /([^{}]+)\{([^{}]*)\}/g
+  let match: RegExpExecArray | null
+  while ((match = rulePattern.exec(withoutComments))) {
+    const selectorText = match[1].trim()
+    const declarations: Record<string, string> = {}
+    for (const entry of match[2].split(';')) {
+      const colon = entry.indexOf(':')
+      if (colon === -1) continue
+      const key = entry.slice(0, colon).trim().toLowerCase()
+      const value = entry.slice(colon + 1).trim()
+      if (!key || !value) continue
+      declarations[key] = value
+      if (key.startsWith('--')) variables[key] = value
+    }
+    if (selectorText.startsWith(':root') || selectorText === 'html') {
+      Object.assign(variables, declarations)
+      continue
+    }
+    for (const selector of splitSelector(selectorText)) {
+      rules.push({ ...selector, declarations })
+    }
+  }
+  return { rules, variables }
+}
+
+function resolveVariable(value: string, variables: Record<string, string>, depth = 0): string {
+  if (!value.includes('var(') || depth > 4) return value
+  return value.replace(/var\(\s*(--[\w-]+)\s*(?:,\s*([^)]+))?\)/g, (_match, name: string, fallback: string) => {
+    return resolveVariable(variables[name] || fallback || '', variables, depth + 1)
+  })
+}
+
+function styleFor(element: HtmlElement, rules: CssRule[], variables: Record<string, string>): Record<string, string> {
+  const matched = rules
+    .filter((rule) => {
+      if (rule.id && rule.id !== element.attrs.id) return false
+      if (rule.tag && rule.tag !== element.tag) return false
+      if (rule.classes.some((name) => !(element.attrs.class || '').split(/\s+/).includes(name))) return false
+      return Boolean(rule.id || rule.tag || rule.classes.length)
+    })
+    .sort((a, b) => a.specificity - b.specificity)
+  const style: Record<string, string> = {}
+  for (const rule of matched) Object.assign(style, rule.declarations)
+  for (const entry of (element.attrs.style || '').split(';')) {
+    const colon = entry.indexOf(':')
+    if (colon === -1) continue
+    const key = entry.slice(0, colon).trim().toLowerCase()
+    const value = entry.slice(colon + 1).trim()
+    if (key) style[key] = value
+  }
+  for (const key of Object.keys(style)) style[key] = resolveVariable(style[key], variables)
+  return style
+}
+
+function px(value: string | undefined, fallback = 0, reference = 0): number {
+  if (!value) return fallback
+  const trimmed = String(value).trim()
+  if (trimmed.endsWith('%')) {
+    const percent = parseFloat(trimmed)
+    return Number.isFinite(percent) ? (percent / 100) * reference : fallback
+  }
+  if (trimmed.endsWith('rem')) return (parseFloat(trimmed) || 0) * 16
+  if (trimmed.endsWith('em')) return (parseFloat(trimmed) || 0) * 16
+  const number = parseFloat(trimmed)
+  return Number.isFinite(number) ? number : fallback
+}
+
+function paddingFor(style: Record<string, string>, reference: number): { top: number; right: number; bottom: number; left: number } {
+  const shorthand = String(style.padding || '').trim()
+  if (shorthand) {
+    const parts = shorthand.split(/\s+/).map((part) => px(part, 0, reference))
+    if (parts.length === 1) return { top: parts[0], right: parts[0], bottom: parts[0], left: parts[0] }
+    if (parts.length === 2) return { top: parts[0], right: parts[1], bottom: parts[0], left: parts[1] }
+    if (parts.length === 3) return { top: parts[0], right: parts[1], bottom: parts[2], left: parts[1] }
+    return { top: parts[0], right: parts[1], bottom: parts[2], left: parts[3] }
+  }
+  return {
+    top: px(style['padding-top'], 0, reference),
+    right: px(style['padding-right'], 0, reference),
+    bottom: px(style['padding-bottom'], 0, reference),
+    left: px(style['padding-left'], 0, reference),
+  }
+}
+
+function marginFor(style: Record<string, string>, reference: number): { top: number; bottom: number; left: number; right: number } {
+  const shorthand = String(style.margin || '').trim()
+  if (shorthand) {
+    const parts = shorthand.split(/\s+/).map((part) => px(part, 0, reference))
+    if (parts.length === 1) return { top: parts[0], right: parts[0], bottom: parts[0], left: parts[0] }
+    if (parts.length === 2) return { top: parts[0], right: parts[1], bottom: parts[0], left: parts[1] }
+    if (parts.length === 3) return { top: parts[0], right: parts[1], bottom: parts[2], left: parts[1] }
+    return { top: parts[0], right: parts[1], bottom: parts[2], left: parts[3] }
+  }
+  return {
+    top: px(style['margin-top'], 0, reference),
+    right: px(style['margin-right'], 0, reference),
+    bottom: px(style['margin-bottom'], 0, reference),
+    left: px(style['margin-left'], 0, reference),
+  }
+}
+
+function colorValue(raw: string | undefined, fallback = ''): string {
+  if (!raw) return fallback
+  const text = String(raw).trim()
+  const named = NAMED_COLORS[text.toLowerCase()]
+  return named || text
+}
+
+function isVisibleColor(color: string): boolean {
+  const value = color.trim().toLowerCase()
+  return Boolean(value) && value !== 'transparent' && value !== 'none' && value !== 'rgba(0,0,0,0)' && value !== 'rgba(0, 0, 0, 0)'
+}
+
+function luminance(color: string): number {
+  const match = color.match(/^#?([0-9a-f]{3,8})$/i)
+  if (!match) return 0.5
+  let hex = match[1]
+  if (hex.length === 3) hex = hex.split('').map((char) => char + char).join('')
+  const r = parseInt(hex.slice(0, 2), 16) / 255
+  const g = parseInt(hex.slice(2, 4), 16) / 255
+  const b = parseInt(hex.slice(4, 6), 16) / 255
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+function textContent(element: HtmlElement): string {
+  return decodeEntities(
+    element.children
+      .map((child) => ('text' in child ? child.text : child.tag === 'br' ? '\n' : textContent(child)))
+      .join(' ')
+  )
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function fontDefaults(tag: string): { size: number; weight: number } {
+  switch (tag) {
+    case 'h1':
+      return { size: 56, weight: 700 }
+    case 'h2':
+      return { size: 38, weight: 700 }
+    case 'h3':
+      return { size: 28, weight: 650 }
+    case 'h4':
+      return { size: 22, weight: 650 }
+    case 'h5':
+      return { size: 18, weight: 600 }
+    case 'h6':
+      return { size: 15, weight: 600 }
+    case 'button':
+    case 'a':
+      return { size: 14, weight: 600 }
+    case 'small':
+      return { size: 12, weight: 400 }
+    case 'code':
+    case 'pre':
+      return { size: 13, weight: 400 }
+    default:
+      return { size: 16, weight: 400 }
+  }
+}
+
+function estimateHeight(text: string, width: number, fontSize: number, lineHeight: number): number {
+  if (!text) return fontSize * lineHeight
+  const charsPerLine = Math.max(8, Math.floor(width / Math.max(4, fontSize * 0.53)))
+  const explicitLines = text.split('\n')
+  const lines = explicitLines.reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / charsPerLine)), 0)
+  return Math.max(fontSize * lineHeight, lines * fontSize * lineHeight)
+}
+
+/**
+ * Convert HTML/CSS into real, editable design nodes. Layout covers the common
+ * marketing/UI patterns: flow blocks, flex rows/columns, gaps, padding,
+ * backgrounds, borders, type styles and images. It is deliberately tolerant:
+ * unknown markup becomes text or a frame rather than failing the import.
+ */
+export function htmlToDesign(
+  html: string,
+  options: { width?: number; height?: number; title?: string } = {}
+): { document: DesignDocument; nodeCount: number; warnings: string[] } {
+  const width = clamp(Number(options.width) || DEFAULT_DESIGN_WIDTH, 240, 6000)
+  const requestedHeight = clamp(Number(options.height) || 0, 0, 6000)
+  const root = parseHtml(html)
+  const rootStyle = styleFor(root, [], {})
+  const { rules, variables } = parseCss(String(root.attrs.__css || ''))
+  const bodyElement =
+    root.children.find((child): child is HtmlElement => !('text' in child) && child.tag === 'body') || root
+  const bodyStyle = root === bodyElement ? rootStyle : styleFor(bodyElement, rules, variables)
+  const pageBackground = colorValue(bodyStyle.background || bodyStyle['background-color'], '#101116')
+  const defaultColor = colorValue(bodyStyle.color, '#e6e8eb')
+  const defaultFont = bodyStyle['font-family'] || 'Inter, "Segoe UI", sans-serif'
+  const nodes: Array<Partial<DesignNode>> = []
+  const warnings: string[] = []
+  let maxY = 0
+  let aborted = false
+
+  const push = (node: Partial<DesignNode>): string => {
+    if (nodes.length >= 320) {
+      aborted = true
+      return ''
+    }
+    const created = createDesignNode(node)
+    nodes.push(created)
+    maxY = Math.max(maxY, created.y + created.height)
+    return created.id
+  }
+
+  type LayoutResult = { height: number; nodeId: string | null }
+
+  const layoutText = (
+    element: HtmlElement,
+    style: Record<string, string>,
+    x: number,
+    y: number,
+    availableWidth: number,
+    parentId: string | null
+  ): LayoutResult => {
+    const tag = element.tag
+    const defaults = fontDefaults(tag)
+    const fontSize = px(style['font-size'], defaults.size, availableWidth) || defaults.size
+    const weight = Number(style['font-weight']) || defaults.weight
+    const lineHeightValue = style['line-height'] || '1.35'
+    const lineHeight = lineHeightValue.endsWith('px')
+      ? px(lineHeightValue, fontSize * 1.35, fontSize) / fontSize
+      : parseFloat(lineHeightValue) || 1.35
+    const text = textContent(element)
+    if (!text) return { height: 0, nodeId: null }
+    const ownWidth = style.width ? px(style.width, availableWidth, availableWidth) : availableWidth
+    const padding = paddingFor(style, ownWidth)
+    const contentWidth = Math.max(24, ownWidth - padding.left - padding.right)
+    const height = style.height
+      ? px(style.height, fontSize * lineHeight, requestedHeight || width)
+      : estimateHeight(text, contentWidth, fontSize, lineHeight) + padding.top + padding.bottom
+    const background = colorValue(style.background || style['background-color'], 'transparent')
+    const borderWidth = px(style['border-width'] || style.border, 0)
+    const borderColor = colorValue(style['border-color'], 'transparent')
+    const radius = px(style['border-radius'], 0, ownWidth)
+    const alignRaw = String(style['text-align'] || (tag === 'button' ? 'center' : 'left')).toLowerCase()
+    const textAlign = alignRaw === 'center' || alignRaw === 'right' ? (alignRaw as 'center' | 'right') : 'left'
+    const opacity = Number(style.opacity)
+    const color = colorValue(style.color, defaultColor)
+
+    let nodeId: string | null = null
+    if (isVisibleColor(background) || borderWidth > 0) {
+      nodeId = push({
+        type: 'rect',
+        name: `${tag} background`,
+        x: x + padding.left * 0 + marginFor(style, availableWidth).left,
+        y,
+        width: ownWidth,
+        height,
+        fill: background,
+        stroke: borderColor,
+        strokeWidth: borderWidth,
+        radius,
+        opacity: Number.isFinite(opacity) ? opacity : 1,
+        parentId,
+      })
+    }
+    push({
+      type: 'text',
+      name: text.replace(/\s+/g, ' ').slice(0, 42),
+      x: x + marginFor(style, availableWidth).left + padding.left,
+      y: y + padding.top,
+      width: contentWidth,
+      height: Math.max(fontSize * lineHeight, height - padding.top - padding.bottom),
+      text,
+      fontFamily: defaultFont,
+      fontSize,
+      fontWeight: weight,
+      lineHeight,
+      letterSpacing: px(style['letter-spacing'], 0, fontSize),
+      textAlign,
+      color,
+      fill: 'transparent',
+      opacity: Number.isFinite(opacity) ? opacity : 1,
+      parentId: nodeId || parentId,
+    })
+    return { height: height + marginFor(style, availableWidth).top + marginFor(style, availableWidth).bottom, nodeId }
+  }
+
+  const layoutElement = (
+    element: HtmlElement,
+    x: number,
+    y: number,
+    availableWidth: number,
+    parentId: string | null,
+    depth: number
+  ): LayoutResult => {
+    if (aborted || depth > 18) return { height: 0, nodeId: null }
+    const style = styleFor(element, rules, variables)
+    if (String(style.display || '').toLowerCase() === 'none') return { height: 0, nodeId: null }
+    const margin = marginFor(style, availableWidth)
+    const padding = paddingFor(style, availableWidth)
+    const tag = element.tag
+
+    if (tag === 'br' || tag === 'hr') {
+      if (tag === 'hr') {
+        push({
+          type: 'line',
+          name: 'Divider',
+          x,
+          y,
+          width: availableWidth,
+          height: 1,
+          stroke: colorValue(style['border-color'] || style.color, '#272c38'),
+          strokeWidth: 1,
+          fill: 'transparent',
+          parentId,
+        })
+        return { height: 1, nodeId: null }
+      }
+      return { height: 0, nodeId: null }
+    }
+
+    if (tag === 'img') {
+      const imgWidth = px(style.width, availableWidth, availableWidth) || availableWidth
+      const imgHeight = px(style.height, Math.min(420, imgWidth * 0.56), requestedHeight || width)
+      const id = push({
+        type: 'image',
+        name: element.attrs.alt || 'Image',
+        x: x + margin.left,
+        y: y + margin.top,
+        width: imgWidth,
+        height: imgHeight,
+        src: element.attrs.src || '',
+        fill: '#14171f',
+        radius: px(style['border-radius'], 0, imgWidth),
+        parentId,
+      })
+      return { height: imgHeight + margin.top + margin.bottom, nodeId: id || null }
+    }
+
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+      const inputWidth = px(style.width, availableWidth, availableWidth) || availableWidth
+      const inputHeight = tag === 'textarea' ? 120 : 44
+      const id = push({
+        type: 'rect',
+        name: element.attrs.placeholder || `${tag} field`,
+        x: x + margin.left,
+        y: y + margin.top,
+        width: inputWidth,
+        height: inputHeight,
+        fill: colorValue(style.background || style['background-color'], 'rgba(255,255,255,0.05)'),
+        stroke: colorValue(style['border-color'], 'rgba(255,255,255,0.14)'),
+        strokeWidth: Math.max(1, px(style['border-width'], 1)),
+        radius: px(style['border-radius'], 8, inputWidth),
+        parentId,
+      })
+      push({
+        type: 'text',
+        name: 'Field placeholder',
+        x: x + margin.left + 14,
+        y: y + margin.top + (inputHeight - 18) / 2,
+        width: Math.max(20, inputWidth - 28),
+        height: 18,
+        text: element.attrs.placeholder || element.attrs.value || 'Placeholder',
+        fontFamily: defaultFont,
+        fontSize: 13,
+        fontWeight: 400,
+        lineHeight: 1.4,
+        color: '#7d8492',
+        fill: 'transparent',
+        parentId: id || parentId,
+      })
+      return { height: inputHeight + margin.top + margin.bottom, nodeId: id || null }
+    }
+
+    // Inline-only containers are rendered as one text node.
+    const blockChildren = element.children.filter(
+      (child): child is HtmlElement =>
+        !('text' in child) &&
+        !['br', 'span', 'b', 'strong', 'i', 'em', 'u', 'a', 'small', 'code'].includes(child.tag)
+    )
+    const textishTags = new Set([
+      'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'li', 'blockquote', 'figcaption', 'label', 'button',
+      'td', 'th', 'dt', 'dd', 'summary', 'legend', 'pre', 'code', 'a', 'caption',
+    ])
+    if (textishTags.has(tag) || (blockChildren.length === 0 && textContent(element))) {
+      const result = layoutText(element, style, x, y, availableWidth, parentId)
+      return { height: result.height, nodeId: result.nodeId }
+    }
+
+    const display = String(style.display || '').toLowerCase()
+    const flex = display.includes('flex') || display.includes('grid')
+    const direction = String(style['flex-direction'] || 'column').toLowerCase()
+    const row = flex && direction.startsWith('row')
+    const gap = px(style.gap || style['column-gap'], flex ? 16 : 0, availableWidth)
+    const background = colorValue(style.background || style['background-color'], 'transparent')
+    const borderWidth = px(style['border-width'] || style.border, 0)
+    const borderColor = colorValue(style['border-color'], 'transparent')
+    const radius = px(style['border-radius'], 0, availableWidth)
+    const ownWidthRaw = style.width ? px(style.width, availableWidth, availableWidth) : availableWidth
+    const ownWidth = clamp(ownWidthRaw, 1, availableWidth)
+    const contentWidth = Math.max(16, ownWidth - padding.left - padding.right)
+    const containerNodeId = push({
+      type: 'frame',
+      name:
+        element.attrs['aria-label'] ||
+        (element.attrs.class || '').split(/\s+/).filter(Boolean).slice(0, 2).join('.') ||
+        tag,
+      x: x + margin.left,
+      y: y + margin.top,
+      width: ownWidth,
+      height: 10,
+      fill: background,
+      stroke: borderColor,
+      strokeWidth: borderWidth,
+      radius,
+      opacity: Number.isFinite(Number(style.opacity)) ? Number(style.opacity) : 1,
+      parentId,
+    })
+
+    const childNodes = element.children.filter(
+      (child): child is HtmlElement => !('text' in child) && !['br'].includes(child.tag)
+    )
+    let cursorX = x + margin.left + padding.left
+    let cursorY = y + margin.top + padding.top
+    let contentHeight = 0
+    const layoutChild = (child: HtmlElement, childX: number, childY: number, childWidth: number): LayoutResult =>
+      layoutElement(child, childX, childY, childWidth, containerNodeId || parentId, depth + 1)
+
+    if (row) {
+      const visible = childNodes.filter((child) => {
+        const childStyle = styleFor(child, rules, variables)
+        return String(childStyle.display || '').toLowerCase() !== 'none'
+      })
+      const share = Math.max(24, (contentWidth - gap * Math.max(0, visible.length - 1)) / Math.max(1, visible.length))
+      visible.forEach((child) => {
+        const childStyle = styleFor(child, rules, variables)
+        const widthValue = childStyle.width ? px(childStyle.width, share, contentWidth) : share
+        const flexGrow = Number(childStyle['flex-grow'])
+        const childWidth = Number.isFinite(flexGrow) && flexGrow > 0 ? share : clamp(widthValue, 1, contentWidth)
+        const result = layoutChild(child, cursorX, cursorY, childWidth)
+        contentHeight = Math.max(contentHeight, result.height)
+        cursorX += childWidth + gap
+      })
+    } else {
+      for (const child of childNodes) {
+        const result = layoutChild(child, cursorX, cursorY, contentWidth)
+        cursorY += result.height + (flex ? gap : 0)
+      }
+      contentHeight = cursorY - (y + margin.top + padding.top) - (flex ? gap : 0)
+    }
+
+    const declaredHeight = style.height ? px(style.height, 0, requestedHeight || width) : 0
+    const totalHeight = Math.max(
+      1,
+      declaredHeight || contentHeight + padding.top + padding.bottom,
+      padding.top + padding.bottom + 1
+    )
+    if (containerNodeId) {
+      const target = nodes.find((entry) => entry.id === containerNodeId)
+      if (target) target.height = totalHeight
+    }
+    return { height: totalHeight + margin.top + margin.bottom, nodeId: containerNodeId || null }
+  }
+
+  const startY = 0
+  let cursorY = startY
+  const topChildren = bodyElement.children.filter(
+    (child): child is HtmlElement => !('text' in child) && !['style', 'script', 'link', 'meta'].includes(child.tag)
+  )
+  for (const child of topChildren) {
+    const result = layoutElement(child, 0, cursorY, width, null, 0)
+    cursorY += result.height
+  }
+  if (aborted) warnings.push('The page was large; the canvas kept the first 320 layers.')
+  const height = clamp(requestedHeight || Math.max(720, Math.ceil(maxY + 48)), 240, 20000)
+  const document = createDesignDocument(options.title || 'HTML import', {
+    width,
+    height,
+    nodes,
+    background: pageBackground,
+    source: 'html',
+  })
+  // Keep text readable when the source page had no usable colour.
+  if (nodeCountOfType(nodes, 'text') > 0 && !defaultColor) {
+    warnings.push('No text colour was declared; inherited the canvas palette.')
+  }
+  return { document, nodeCount: nodes.length, warnings }
+}
+
+function nodeCountOfType(nodes: Array<Partial<DesignNode>>, type: DesignNodeType): number {
+  return nodes.filter((node) => node.type === type).length
+}
+
+/** A tiny, safe HTML snapshot for AI prompts and previews. */
+export function designOutline(document: DesignDocument, limit = 80): string {
+  const page = activeDesignPage(document)
+  const lines = page.nodes.slice(0, limit).map((node) => {
+    const label = node.type === 'text' ? `"${(node.text || '').slice(0, 40)}"` : node.name
+    return `- ${node.id} · ${node.type} · ${label} @ ${Math.round(node.x)},${Math.round(node.y)} ${Math.round(node.width)}x${Math.round(node.height)}`
+  })
+  return `# ${document.title} (${document.width}x${document.height})\n${lines.join('\n')}${
+    page.nodes.length > limit ? `\n… ${page.nodes.length - limit} more layers` : ''
+  }`
+}
+
+export function sanitizeDesignDocument(input: unknown): DesignDocument | null {
+  if (!input || typeof input !== 'object') return null
+  const raw = input as Partial<DesignDocument>
+  if (!raw.title || !Array.isArray(raw.pages)) return null
+  const pages = raw.pages.slice(0, 24).map((page, index) => ({
+    id: String(page?.id || designUid('page')),
+    name: String(page?.name || `Page ${index + 1}`).slice(0, 80),
+    background: String(page?.background || '#101116'),
+    nodes: Array.isArray(page?.nodes)
+      ? page.nodes.slice(0, 1200).map((node) => createDesignNode(node as Partial<DesignNode>))
+      : [],
+  }))
+  if (pages.length === 0) pages.push(createDesignPage())
+  const activePageId = pages.some((page) => page.id === raw.activePageId) ? String(raw.activePageId) : pages[0].id
+  return {
+    id: String(raw.id || designUid('design')),
+    title: String(raw.title || 'Untitled design').slice(0, 160),
+    width: clamp(Number(raw.width) || DEFAULT_DESIGN_WIDTH, 240, 6000),
+    height: clamp(Number(raw.height) || DEFAULT_DESIGN_HEIGHT, 240, 6000),
+    pages,
+    activePageId,
+    createdAt: Number(raw.createdAt) || Date.now(),
+    updatedAt: Number(raw.updatedAt) || Date.now(),
+    revision: Number(raw.revision) || 1,
+    source: raw.source || 'import',
+  }
+}

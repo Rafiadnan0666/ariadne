@@ -343,6 +343,78 @@ declare global {
         copyLink: (sessionId?: string) => Promise<{ link: string; copied: boolean }>
         onUpdated: (callback: (state: ResearchState) => void) => () => void
       }
+      design: {
+        state: () => Promise<import('../shared/design').DesignState>
+        get: (documentId?: string) => Promise<import('../shared/design').DesignDocument | null>
+        create: (input?: { title?: string; width?: number; height?: number }) => Promise<import('../shared/design').DesignDocument>
+        createTemplate: (prompt: string, title?: string) => Promise<import('../shared/design').DesignDocument>
+        fromHtml: (payload: {
+          html: string
+          title?: string
+          width?: number
+          height?: number
+          replaceId?: string
+        }) => Promise<import('../shared/design').DesignDocument>
+        apply: (
+          documentId: string,
+          operations: import('../shared/design').DesignOperation[]
+        ) => Promise<import('../shared/design').DesignDocument | null>
+        replace: (document: import('../shared/design').DesignDocument) => Promise<import('../shared/design').DesignDocument | null>
+        setActive: (documentId: string) => Promise<import('../shared/design').DesignState>
+        rename: (documentId: string, title: string) => Promise<import('../shared/design').DesignDocument | null>
+        delete: (documentId: string) => Promise<import('../shared/design').DesignState>
+        duplicate: (documentId: string) => Promise<import('../shared/design').DesignDocument | null>
+        generate: (
+          prompt: string,
+          options?: { title?: string; width?: number; height?: number }
+        ) => Promise<{
+          document: import('../shared/design').DesignDocument
+          engine: 'ai' | 'local'
+          note?: string
+        }>
+        saveImage: (payload: { dataUrl: string; title?: string }) => Promise<{ canceled: boolean; path?: string }>
+        onUpdated: (callback: (state: import('../shared/design').DesignState) => void) => () => void
+      }
+      docs: {
+        state: () => Promise<import('../shared/docs').DocsState>
+        get: (documentId?: string) => Promise<import('../shared/docs').DocDocument | null>
+        create: (input?: { title?: string; markdown?: string }) => Promise<import('../shared/docs').DocDocument>
+        apply: (
+          documentId: string,
+          operations: import('../shared/docs').DocOperation[]
+        ) => Promise<import('../shared/docs').DocDocument | null>
+        replace: (document: import('../shared/docs').DocDocument) => Promise<import('../shared/docs').DocDocument | null>
+        setActive: (documentId: string) => Promise<import('../shared/docs').DocsState>
+        delete: (documentId: string) => Promise<import('../shared/docs').DocsState>
+        duplicate: (documentId: string) => Promise<import('../shared/docs').DocDocument | null>
+        import: () => Promise<{
+          canceled: boolean
+          document?: import('../shared/docs').DocDocument
+        }>
+        export: (payload: { documentId?: string; title?: string }) => Promise<{ canceled: boolean; path?: string }>
+        mirrorPath: (documentId: string) => Promise<string | null>
+        openFolder: () => Promise<string>
+        generate: (
+          prompt: string,
+          options?: { title?: string }
+        ) => Promise<{
+          document: import('../shared/docs').DocDocument
+          engine: 'ai' | 'local'
+          note?: string
+        }>
+        onUpdated: (callback: (state: import('../shared/docs').DocsState) => void) => () => void
+      }
+      collab: {
+        host: (payload: {
+          kind: 'design' | 'docs'
+          documentId: string
+        }) => Promise<import('../main/collab/hub').CollabInvite>
+        invite: () => Promise<import('../main/collab/hub').CollabInvite | null>
+        stop: () => Promise<{ success: boolean }>
+        cursor: (payload: { x: number; y: number }) => Promise<{ success: boolean }>
+        onPresence: (callback: (participants: import('../main/collab/hub').CollabParticipant[]) => void) => () => void
+        onStopped: (callback: () => void) => () => void
+      }
       personality: {
         list: () => Promise<PersonalityNoteDTO[]>
         read: (name: string) => Promise<PersonalityNoteDTO | null>

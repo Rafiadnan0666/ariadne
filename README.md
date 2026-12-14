@@ -26,7 +26,7 @@ Ariadne is a desktop browser built with Electron, React and TypeScript. The brow
 
 **Platform:** Windows 11 (primary). No other OS is officially supported.
 
-**What it is:** an Electron web browser with multi-tab/split-view browsing, a local AI chat sidebar, optional browser-agent actions, RAG over pages, a research workspace, and DOCX/PDF/HTML export. AI features require a configured provider. Google support detects browser-signed-in email and associates local Ariadne settings profiles; it is not Google OAuth or account switching. The research workspace is not a general-purpose DOCX editor, and there is no Figma-style design canvas yet.
+**What it is:** an Electron web browser with multi-tab/split-view browsing, a local AI chat sidebar, optional browser-agent actions, RAG over pages, a research workspace, a Figma-style design canvas and a Word-compatible document editor (Ariadne Studio). AI features require a configured provider for model-driven generation; the design and document engines also ship deterministic local fallbacks. Google support detects browser-signed-in email and associates local Ariadne settings profiles; it is not Google OAuth or account switching.
 
 **Build installer:** `npm run build` then `npx electron-builder --win nsis`. Output: `dist-electron/Ariadne Browser Setup 0.5.0.exe`.  
 **Repo:** https://github.com/Rafiadnan0666/ariadne
@@ -75,6 +75,43 @@ Version 0.5.0 fixes rendering on heavy sites and turns agent research into a sin
 - Verification run: **30/30 agent tools** executed through renderer IPC with individual screenshots; **14/14** continuous multi-tab workflow checks passed (open two tabs, switch, type, click, find, highlight, screenshot); **2/2** real approval-panel checks passed (allow and deny); **3/3** live model-driven agent scenarios passed; **8/8** AI sidebar/tab-strip dock checks passed across left, right, top and bottom. Motion and reduced-motion checks passed.
 - Evidence: gitignored `e2e-artifacts/latest/report.json` and `e2e-artifacts/latest/gallery.html` (tool screenshots in `tool-screenshots/`, workflow, approvals, scenarios and positions).
 - Tests: **72/72** unit tests passed; `npm run typecheck` and `npm run build` passed. Model smoke used local Ollama `ariadne-verify:latest`; deterministic search/research checks used the local fixture. Live public search remains nondeterministic.
+
+---
+
+## Ariadne Studio — Design Canvas & Documents
+
+Open Studio from the layers icon in the toolbar (or navigate to `ariadne://design` / `ariadne://docs`). One rail switches between Research, Design and Documents; all three stay mounted, so live sessions, undo history and editors survive page switches.
+
+### Design canvas (`ariadne://design`)
+
+- Figma-style infinite canvas: pan (Space / hand tool / middle-drag), zoom (Ctrl+wheel, toolbar, Ctrl+0 fit), select/move/resize layers, multi-select with Shift, undo/redo, keyboard creation tools (V select, H pan, R rectangle, O ellipse, F frame, T text, L line).
+- Layers panel (visibility, lock, reorder, rename), pages, artboard size/background, inspector for geometry, fill, stroke, radius, opacity, rotation, shadow and text typography.
+- **HTML → design pipeline:** paste or generate self-contained HTML and it converts into real editable layers (frames, text, shapes, images), not a flattened screenshot. The agent has the same `design_from_html` tool.
+- **AI design generation:** describe a screen and the configured model returns HTML that is converted to editable layers. With no model configured (or if the model fails), a deterministic local layout engine builds the canvas from the prompt instead.
+- Export the active page as a 2× PNG.
+
+### Documents (`ariadne://docs`)
+
+- A real, layouted document editor — not an export endpoint. Block model with title/subtitles/headings, paragraphs, bullets, numbered lists, quotes, code, tables, images, page breaks and dividers; rich inline formatting (bold, italic, underline, links, inline code) with a sanitizer that keeps that formatting vocabulary and strips scripts/handlers/unsafe links.
+- Page setup (US Letter / A4, margins), outline panel, word count, autosave, undo/redo, Enter-to-split and Backspace-to-merge block editing.
+- **Real DOCX round-trip:** import existing `.docx` files (headings, genuine Word list numbering, tables, images, links, page breaks) and export `.docx` files that Word, LibreOffice, Pages and Google Docs open with correct styles, lists, tables and footer page numbers. Every edit also updates an automatic `.docx` mirror in the Ariadne documents folder.
+- **AI writing:** describe a document and the configured model drafts finished Markdown prose that becomes editable blocks; a structured local draft is the fallback when no model is available.
+
+### Live collaboration
+
+- **Multi-window:** every Studio window receives design/document updates live from the local stores.
+- **LAN live sessions:** host from the Share button and send the `ariadne://live?...` invite to anyone running Ariadne on the same network (no account, no cloud). Guests receive the current document, then every edit plus presence and cursor positions; the host's relay is token-protected and revision-clocked so clients converge on the newest snapshot. Invite links also route through `ariadne://live` and auto-join the matching workspace.
+
+### Agent tools
+
+The automation agent can work in Studio directly, gated by the **edit workspaces, designs and documents** permission:
+
+`design_list`, `design_read`, `design_create`, `design_apply`, `design_from_html`, `docs_list`, `docs_read`, `docs_create`, `docs_edit`, `docs_export` — the last writes a real `.docx` to Downloads.
+
+### Long-run reliability
+
+- Provider fetches now carry per-request abort controllers. A timeout on one request can no longer abort a newer request, and raw `AbortError: This operation was aborted` failures are normalised into clear `Request timeout` / `CANCELLED` errors before they reach retry logic or the UI.
+- Default provider timeouts are 120s, retries stop immediately when the user presses Stop, and an agent run whose providers all fail now ends with a saved-work assistant message instead of rejecting and crashing the window.
 
 ---
 

@@ -6,6 +6,11 @@ import { pageExtractor } from './context/PageExtractor';
 import { AgentPermissions, permissionDeniedMessage } from '../../shared/agent';
 import { CitationStyle, NewSourceInput, ResearchSource } from '../../shared/research';
 import { researchStore } from '../research/store';
+import { designStore } from '../design/store';
+import { docsStore } from '../docs/store';
+import { designOutline } from '../../shared/design';
+import { docOutline, docWordCount } from '../../shared/docs';
+import { writeDocModel } from '../docs/docx-io';
 import { personalityVault } from '../personality/vault';
 
 export interface AgentTabInfo {
@@ -59,7 +64,7 @@ export interface ToolResult {
 }
 
 /** Tools that change the page, navigate, open tabs or export files require user approval. */
-export const AGENT_APPROVAL_TOOLS = new Set(['navigate', 'search', 'research', 'open_tabs', 'click', 'type', 'select', 'check', 'uncheck', 'submit', 'fileUpload', 'export_document']);
+export const AGENT_APPROVAL_TOOLS = new Set(['navigate', 'search', 'research', 'open_tabs', 'click', 'type', 'select', 'check', 'uncheck', 'submit', 'fileUpload', 'export_document', 'docs_export']);
 
 /** Tools that do not need a live page (research workspace + tab management). */
 const LOCAL_TOOLS = new Set([
@@ -74,6 +79,16 @@ const LOCAL_TOOLS = new Set([
   'append_paper_section',
   'read_paper',
   'export_document',
+  'design_list',
+  'design_read',
+  'design_create',
+  'design_apply',
+  'design_from_html',
+  'docs_list',
+  'docs_read',
+  'docs_create',
+  'docs_edit',
+  'docs_export',
   'read_personality',
   'request_user_action',
   'retrieve',
@@ -380,6 +395,18 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
       return `Add paper section "${String(args.heading ?? 'Section')}"`;
     case 'export_document':
       return `Export ${String(args.target ?? 'paper')} as ${String(args.format ?? 'docx').toUpperCase()}`;
+    case 'design_create':
+      return `Create design "${String(args.title ?? 'Untitled design')}"`;
+    case 'design_apply':
+      return `Edit design ${String(args.documentId ?? 'active')} (${Array.isArray(args.operations) ? args.operations.length : 0} operations)`;
+    case 'design_from_html':
+      return `Turn HTML into a design "${String(args.title ?? 'HTML import')}"`;
+    case 'docs_create':
+      return `Create document "${String(args.title ?? 'Untitled document')}"`;
+    case 'docs_edit':
+      return `Edit document ${String(args.documentId ?? 'active')} (${Array.isArray(args.operations) ? args.operations.length : 0} operations)`;
+    case 'docs_export':
+      return `Export document "${String(args.title ?? args.documentId ?? 'active')}" as DOCX`;
     default:
       return toolName;
   }
@@ -884,6 +911,158 @@ export const AGENT_TOOLS: ToolDefinition[] = [
           target: { type: 'string', enum: ['paper', 'summary'], description: 'What to export', default: 'paper' },
           paperId: { type: 'string', description: 'Paper id when target=paper; defaults to the active paper' },
           format: { type: 'string', enum: ['docx', 'pdf', 'html'], description: 'File format', default: 'docx' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'design_list',
+      description:
+        'List the user\'s editable design documents in Ariadne Studio, with ids, dimensions, revision and layer counts. Safe.',
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'design_read',
+      description:
+        'Read a design document, including every layer and its id, type, geometry, text and style. Call this before editing a user design. Safe.',
+      parameters: {
+        type: 'object',
+        properties: {
+          documentId: { type: 'string', description: 'Design id from design_list; defaults to the active design' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'design_create',
+      description:
+        'Create a new editable design canvas. Use template for a prompt-driven local layout, or omit it for a blank artboard. Returns the new document id. Workspace edit.',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          width: { type: 'number', description: 'Artboard width in px (default 1440)' },
+          height: { type: 'number', description: 'Artboard height in px (default 900)' },
+          template: { type: 'string', description: 'Optional natural-language layout brief, e.g. "SaaS analytics dashboard"' },
+        },
+        required: ['title'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'design_apply',
+      description:
+        'Apply a batch of edits to a design canvas. Coordinates are px from the artboard top-left. Node types: frame, rect, ellipse, text, image, line, group. Common node fields: type, name, x, y, width, height, fill, stroke, strokeWidth, radius, opacity, rotation, parentId; text nodes also text, fontSize, fontWeight, fontFamily, color, textAlign, lineHeight, letterSpacing; images also src, objectFit. Operations: {"op":"add","node":{...}}, {"op":"update","id":"...","patch":{...}}, {"op":"delete","id":"..."}, {"op":"duplicate","id":"..."}, {"op":"reorder","id":"...","index":0}, {"op":"replace-nodes","nodes":[...]}, {"op":"clear"}, {"op":"title","title":"..."}, {"op":"background","background":"#0b0d12"}, {"op":"size","width":1440,"height":900}. Workspace edit.',
+      parameters: {
+        type: 'object',
+        properties: {
+          documentId: { type: 'string', description: 'Design id; defaults to the active design' },
+          operations: {
+            type: 'array',
+            description: 'Ordered design operations (max 80)',
+            items: { type: 'object' },
+          },
+        },
+        required: ['operations'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'design_from_html',
+      description:
+        'Convert a complete HTML page or fragment into real editable design layers (frames, text, shapes, images). Use for "turn this page into a design". Replaces the target design when documentId is supplied; otherwise creates a new design. Workspace edit.',
+      parameters: {
+        type: 'object',
+        properties: {
+          html: { type: 'string', description: 'Self-contained HTML with inline CSS' },
+          title: { type: 'string' },
+          documentId: { type: 'string', description: 'Existing design to replace' },
+          width: { type: 'number', description: 'Artboard width (default 1440)' },
+          height: { type: 'number', description: 'Artboard height (auto when omitted)' },
+        },
+        required: ['html'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'docs_list',
+      description: 'List editable Word documents in Ariadne Documents with ids, word counts and revision. Safe.',
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'docs_read',
+      description:
+        'Read a document with its full block structure and outline. Blocks: title, subtitle, heading1-3, paragraph, bullet, number, quote, code, caption, table, image, page-break, divider. Call before editing so you preserve the user\'s writing. Safe.',
+      parameters: {
+        type: 'object',
+        properties: {
+          documentId: { type: 'string', description: 'Document id; defaults to the active document' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'docs_create',
+      description:
+        'Create a real editable Word document from Markdown. Use headings, lists, tables and finished prose. The user can keep editing it and export it as .docx. Workspace edit.',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          markdown: { type: 'string', description: 'Full document body in Markdown' },
+        },
+        required: ['title', 'markdown'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'docs_edit',
+      description:
+        'Edit an existing Word document as ordered block operations. Operations: {"op":"insert","index":2,"block":{"type":"paragraph","html":"..."}}, {"op":"update","id":"...","patch":{"html":"..."}}, {"op":"delete","id":"..."}, {"op":"move","id":"...","index":1}, {"op":"replace-blocks","blocks":[...]}, {"op":"title","title":"..."}, {"op":"page","page":{"size":"a4","margins":"normal"}}. HTML supports strong, em, u, s, code, a and br. Workspace edit.',
+      parameters: {
+        type: 'object',
+        properties: {
+          documentId: { type: 'string', description: 'Document id; defaults to the active document' },
+          operations: { type: 'array', items: { type: 'object' }, description: 'Ordered edit operations (max 80)' },
+        },
+        required: ['operations'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'docs_export',
+      description:
+        'Write the current editable document to a real .docx file in Downloads. Only use when the user asks for a file. Requires approval.',
+      parameters: {
+        type: 'object',
+        properties: {
+          documentId: { type: 'string', description: 'Document id; defaults to the active document' },
+          title: { type: 'string', description: 'Optional file title' },
         },
         required: [],
       },
@@ -1501,6 +1680,197 @@ export async function executeAgentTool(
         } catch (error) {
           return { success: false, error: describeError(error) };
         }
+      }
+
+      case 'design_list': {
+        const state = designStore.getState();
+        return {
+          success: true,
+          result: {
+            activeDocumentId: state.activeDocumentId,
+            documents: state.documents.map((document) => ({
+              id: document.id,
+              title: document.title,
+              width: document.width,
+              height: document.height,
+              pages: document.pages.length,
+              layers: document.pages.reduce((count, page) => count + page.nodes.length, 0),
+              revision: document.revision,
+              updatedAt: document.updatedAt,
+              source: document.source,
+            })),
+            link: '//ariadne/design',
+          },
+        };
+      }
+
+      case 'design_read': {
+        const document = designStore.getDocument(args.documentId ? String(args.documentId) : undefined);
+        if (!document) return { success: false, error: 'No design document exists yet. Use design_create first.' };
+        return {
+          success: true,
+          result: {
+            document,
+            outline: designOutline(document, 160),
+            link: '//ariadne/design',
+          },
+        };
+      }
+
+      case 'design_create': {
+        const title = String(args.title ?? '').trim() || 'Untitled design';
+        const template = args.template ? String(args.template) : '';
+        const document = template
+          ? designStore.createFromTemplate(template, title)
+          : designStore.createDocument({
+              title,
+              width: Number(args.width) || undefined,
+              height: Number(args.height) || undefined,
+              source: 'ai',
+            });
+        return {
+          success: true,
+          result: {
+            documentId: document.id,
+            document,
+            outline: designOutline(document, 120),
+            note: 'The canvas is open in Ariadne Studio. Add layers with design_apply.',
+            link: '//ariadne/design',
+          },
+        };
+      }
+
+      case 'design_apply': {
+        const document = designStore.getDocument(args.documentId ? String(args.documentId) : undefined);
+        if (!document) return { success: false, error: 'No design document exists. Use design_create first.' };
+        const operations = Array.isArray(args.operations) ? args.operations.slice(0, 80) : [];
+        if (operations.length === 0) return { success: false, error: 'At least one operation is required' };
+        const updated = designStore.applyOperations(document.id, operations as any);
+        if (!updated) return { success: false, error: `Design ${document.id} not found` };
+        return {
+          success: true,
+          result: {
+            documentId: updated.id,
+            revision: updated.revision,
+            layers: updated.pages.reduce((count, page) => count + page.nodes.length, 0),
+            outline: designOutline(updated, 120),
+            link: '//ariadne/design',
+          },
+        };
+      }
+
+      case 'design_from_html': {
+        const html = String(args.html ?? '').trim();
+        if (!html) return { success: false, error: 'HTML is required' };
+        const document = designStore.createFromHtml(html, args.title ? String(args.title) : undefined, {
+          width: Number(args.width) || undefined,
+          height: Number(args.height) || undefined,
+          replaceId: args.documentId ? String(args.documentId) : undefined,
+        });
+        return {
+          success: true,
+          result: {
+            documentId: document.id,
+            layers: document.pages.reduce((count, page) => count + page.nodes.length, 0),
+            outline: designOutline(document, 120),
+            note: 'The converted layers are editable on the canvas.',
+            link: '//ariadne/design',
+          },
+        };
+      }
+
+      case 'docs_list': {
+        const state = docsStore.getState();
+        return {
+          success: true,
+          result: {
+            activeDocumentId: state.activeDocumentId,
+            documents: state.documents.map((document) => ({
+              id: document.id,
+              title: document.title,
+              words: docWordCount(document),
+              blocks: document.blocks.length,
+              revision: document.revision,
+              page: document.page,
+              updatedAt: document.updatedAt,
+             })),
+            link: '//ariadne/docs',
+          },
+        };
+      }
+
+      case 'docs_read': {
+        const document = docsStore.getDocument(args.documentId ? String(args.documentId) : undefined);
+        if (!document) return { success: false, error: 'No document exists yet. Use docs_create first.' };
+        return {
+          success: true,
+          result: {
+            document: {
+              ...document,
+              blocks: document.blocks.map((block) =>
+                block.type === 'image' && block.image
+                  ? { ...block, image: { ...block.image, src: block.image.src.slice(0, 60) + (block.image.src.length > 60 ? '…' : '') } }
+                  : block
+              ),
+            },
+            outline: docOutline(document),
+            words: docWordCount(document),
+            link: '//ariadne/docs',
+          },
+        };
+      }
+
+      case 'docs_create': {
+        const title = String(args.title ?? '').trim() || 'Untitled document';
+        const markdown = String(args.markdown ?? '');
+        if (!markdown.trim()) return { success: false, error: 'Document Markdown is required' };
+        const document = docsStore.createDocument({ title, markdown, source: 'ai' });
+        return {
+          success: true,
+          result: {
+            documentId: document.id,
+            document: { ...document, blocks: document.blocks.map((block) => ({ ...block, html: block.html.slice(0, 400) })) },
+            outline: docOutline(document),
+            words: docWordCount(document),
+            link: '//ariadne/docs',
+          },
+        };
+      }
+
+      case 'docs_edit': {
+        const document = docsStore.getDocument(args.documentId ? String(args.documentId) : undefined);
+        if (!document) return { success: false, error: 'No document exists. Use docs_create first.' };
+        const operations = Array.isArray(args.operations) ? args.operations.slice(0, 80) : [];
+        if (operations.length === 0) return { success: false, error: 'At least one operation is required' };
+        const updated = docsStore.applyOperations(document.id, operations as any);
+        if (!updated) return { success: false, error: `Document ${document.id} not found` };
+        return {
+          success: true,
+          result: {
+            documentId: updated.id,
+            revision: updated.revision,
+            words: docWordCount(updated),
+            outline: docOutline(updated),
+            link: '//ariadne/docs',
+          },
+        };
+      }
+
+      case 'docs_export': {
+        const document = docsStore.getDocument(args.documentId ? String(args.documentId) : undefined);
+        if (!document) return { success: false, error: 'No document exists to export' };
+        const filename = `${String(args.title || document.title || 'document').replace(/[<>:"/\\|?*]/g, '').slice(0, 100) || 'document'}.docx`;
+        const filePath = path.join(app.getPath('downloads'), filename);
+        writeDocModel(filePath, document);
+        return {
+          success: true,
+          result: {
+            path: filePath,
+            title: document.title,
+            words: docWordCount(document),
+            note: `Wrote a real Word document to ${filePath}. Tell the user where it is.`,
+          },
+        };
       }
 
       case 'read_personality': {

@@ -155,7 +155,7 @@ export class NineRouterProvider extends BaseProvider {
   async chatCompletion(request: ChatCompletionRequest): Promise<ChatCompletionResponse> {
     const url = `${this.getBaseUrl()}/chat/completions`;
     const body = this.transformRequest({ ...request, stream: false });
-    const timeout = this.config.timeout ?? 60000;
+    const timeout = this.config.timeout ?? 120000;
 
     const response = await this.fetchWithTimeout(url, {
       method: 'POST',
@@ -175,7 +175,7 @@ export class NineRouterProvider extends BaseProvider {
   async chatCompletionStream(request: ChatCompletionRequest, onChunk: StreamCallback): Promise<void> {
     const url = `${this.getBaseUrl()}/chat/completions`;
     const body = this.transformRequest({ ...request, stream: true });
-    const timeout = this.config.timeout ?? 60000;
+    const timeout = this.config.timeout ?? 120000;
 
     await this.fetchStream(url, {
       method: 'POST',

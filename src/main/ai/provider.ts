@@ -138,21 +138,39 @@ export abstract class BaseProvider implements ProviderAdapter {
     options: RequestInit,
     timeoutMs: number
   ): Promise<Response> {
-    this.abortController = new AbortController();
-    this.abortReason = null;
+    // Keep the controller local. Using `this.abortController` inside the
+    // timeout meant a slower request A could abort a newer request B when A's
+    // timer fired — the exact kind of cross-request abort that crashed long
+    // agent runs.
+    const controller = new AbortController()
+    this.abortController = controller
+    this.abortReason = null
+    let timedOut = false
     const timeoutId = setTimeout(() => {
-      this.abortReason = 'timeout';
-      this.abortController?.abort();
-    }, timeoutMs);
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
 
     try {
       const response = await fetch(url, {
         ...options,
-        signal: this.abortController.signal,
-      });
-      return response;
+        signal: controller.signal,
+      })
+      return response
+    } catch (error) {
+      // Node/Electron surface an expired AbortController as the raw
+      // `AbortError: This operation was aborted`. Translate it before it
+      // reaches retry/fallback logic or the renderer: an unclassified abort
+      // used to escape a long agent run and crash the UI.
+      if (error instanceof Error && error.name === 'AbortError') {
+        if (this.abortReason === 'cancelled') throw new Error('CANCELLED')
+        if (timedOut) throw new Error('Request timeout')
+        throw new Error('Request cancelled')
+      }
+      throw error
     } finally {
-      clearTimeout(timeoutId);
+      clearTimeout(timeoutId)
+      if (this.abortController === controller) this.abortController = null
     }
   }
 
@@ -162,18 +180,20 @@ export abstract class BaseProvider implements ProviderAdapter {
     onChunk: StreamCallback,
     timeoutMs: number
   ): Promise<void> {
-    this.abortController = new AbortController();
-    this.abortReason = null;
+    const controller = new AbortController()
+    this.abortController = controller
+    this.abortReason = null
+    let timedOut = false
     const timeoutId = setTimeout(() => {
-      this.abortReason = 'timeout';
-      this.abortController?.abort();
-    }, timeoutMs);
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
 
     try {
       const response = await fetch(url, {
         ...options,
-        signal: this.abortController.signal,
-      });
+        signal: controller.signal,
+      })
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -209,13 +229,15 @@ export abstract class BaseProvider implements ProviderAdapter {
         }
       }
     } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') {
-        if (this.abortReason === 'cancelled') throw new Error('CANCELLED');
-        throw new Error('Request timeout');
+      if (error instanceof Error && (error.name === 'AbortError' || error.message === 'CANCELLED')) {
+        if (this.abortReason === 'cancelled' || error.message === 'CANCELLED') throw new Error('CANCELLED');
+        if (timedOut) throw new Error('Request timeout');
+        throw new Error('Request cancelled');
       }
       throw this.transformStreamError(error);
     } finally {
       clearTimeout(timeoutId);
+      if (this.abortController === controller) this.abortController = null;
     }
   }
 }

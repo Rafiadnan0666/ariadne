@@ -12,7 +12,7 @@ import { NewTabPage } from './components/NewTabPage'
 import { TranslatePanel } from './components/TranslatePanel'
 import { ExtensionsMenu } from './components/ExtensionsMenu'
 import { ContextPicker } from '../ui/sidebar/context-picker/ContextPicker'
-import { AiWorkspace } from './components/research/AiWorkspace'
+import { StudioWorkspace } from './components/studio/StudioWorkspace'
 import { Icon } from './components/Icon'
 import { Logo } from './components/Logo'
 import { getSearchEngine, resolveNavigationInput, SEARCH_ENGINES } from '../shared/search-engines'
@@ -134,7 +134,7 @@ export default function App() {
   const [historyOpen, setHistoryOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general')
-  const [internalRoute, setInternalRoute] = useState<{ page: InternalPage; sessionId?: string } | null>(null)
+  const [internalRoute, setInternalRoute] = useState<{ page: InternalPage; sessionId?: string; live?: string } | null>(null)
   const [workspaceMounted, setWorkspaceMounted] = useState(false)
 
   const [addressQuery, setAddressQuery] = useState('')
@@ -197,8 +197,8 @@ export default function App() {
     setToast({ text, kind })
   }, [])
 
-  const openInternal = useCallback((page: InternalPage, sessionId?: string) => {
-    setInternalRoute({ page, sessionId })
+  const openInternal = useCallback((page: InternalPage, sessionId?: string, live?: string) => {
+    setInternalRoute({ page, sessionId, live })
     setWorkspaceMounted(true)
     setSettingsOpen(false)
     setHistoryOpen(false)
@@ -214,7 +214,13 @@ export default function App() {
   }, [])
 
   const changeInternalPage = useCallback((page: InternalPage, sessionId?: string) => {
-    setInternalRoute((current) => ({ page, sessionId: sessionId ?? current?.sessionId }))
+    setInternalRoute((current) => ({
+      page,
+      sessionId: sessionId ?? current?.sessionId,
+      // A live invite is consumed by its workspace. Navigating inside the
+      // Studio must not re-trigger auto-join on every render.
+      live: current?.live,
+    }))
     setWorkspaceMounted(true)
   }, [])
 
@@ -347,8 +353,8 @@ export default function App() {
       }),
       window.electronAPI.on('extensions-updated', (list: InstalledExtensionDTO[]) => setExtensions(list)),
       window.electronAPI.on('accounts-updated', (state: AccountsStateDTO) => setAccountsState(state)),
-      window.electronAPI.on('open-internal', (route: { page: InternalPage; sessionId?: string }) => {
-        if (route?.page) openInternal(route.page, route.sessionId)
+      window.electronAPI.on('open-internal', (route: { page: InternalPage; sessionId?: string; live?: string }) => {
+        if (route?.page) openInternal(route.page, route.sessionId, route.live)
       }),
       window.electronAPI.on('ai:detached-closed', () => {
         if (preDetachPosition) setAiPosition(preDetachPosition)
@@ -468,7 +474,7 @@ export default function App() {
       const route = parseInternalRoute(anchor.getAttribute('href') || '')
       if (!route) return
       event.preventDefault()
-      openInternal(route.page, route.sessionId)
+      openInternal(route.page, route.sessionId, route.live)
     }
     document.addEventListener('click', onClick)
     return () => document.removeEventListener('click', onClick)
@@ -648,7 +654,7 @@ export default function App() {
     (tabId: string, raw: string) => {
       const internal = parseInternalRoute(raw)
       if (internal) {
-        openInternal(internal.page, internal.sessionId)
+        openInternal(internal.page, internal.sessionId, internal.live)
         return
       }
       const target = resolveNavigationInput(raw, settings.defaultSearchEngine, searchEngines)
@@ -666,7 +672,7 @@ export default function App() {
     (raw: string) => {
       const internal = parseInternalRoute(raw)
       if (internal) {
-        openInternal(internal.page, internal.sessionId)
+        openInternal(internal.page, internal.sessionId, internal.live)
         return
       }
       const target = resolveNavigationInput(raw, settings.defaultSearchEngine, searchEngines)
@@ -1488,6 +1494,14 @@ export default function App() {
             </button>
             <button
               className="icon-btn"
+              onClick={() => openInternal('design')}
+              title="Open Ariadne Studio — design canvas & documents"
+              aria-label="Open Ariadne Studio"
+            >
+              <Icon name="layers" />
+            </button>
+            <button
+              className="icon-btn"
               onClick={() => openInternal('ai')}
               title="Open full AI workspace (Ctrl+Shift+E)"
               aria-label="Open full AI workspace"
@@ -1802,10 +1816,11 @@ export default function App() {
       )}
 
       {workspaceMounted && (
-        <AiWorkspace
+        <StudioWorkspace
           open={internalRoute !== null}
           page={internalRoute?.page ?? 'ai'}
           sessionId={internalRoute?.sessionId}
+          live={internalRoute?.live}
           activeTab={activeTab}
           tabs={tabs}
           isPrivate={isPrivate}

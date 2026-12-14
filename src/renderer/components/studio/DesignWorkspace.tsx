@@ -1,0 +1,2378 @@
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import type {
+  DesignDocument,
+  DesignNode,
+  DesignNodeType,
+  DesignOperation,
+  DesignState,
+} from '../../../shared/design'
+import { activeDesignPage } from '../../../shared/design'
+import { Icon } from '../Icon'
+import { ShareDialog } from './ShareDialog'
+import { StudioModal } from './StudioModal'
+import { useLiveSession, type LiveCursor } from './useLiveSession'
+
+type Tool = 'select' | 'hand' | 'rect' | 'ellipse' | 'text' | 'line' | 'frame'
+type NoticeKind = 'info' | 'success' | 'error' | 'warning'
+
+interface DesignWorkspaceProps {
+  active: boolean
+  liveInvite?: string
+  onPageChange: (page: 'ai' | 'design' | 'docs') => void
+  onClose: () => void
+  notify: (message: string, kind?: NoticeKind) => void
+}
+
+interface Point {
+  x: number
+  y: number
+}
+
+type Interaction =
+  | { kind: 'pan'; startX: number; startY: number; panX: number; panY: number }
+  | {
+      kind: 'draw'
+      start: Point
+      type: DesignNodeType
+      draft: { x: number; y: number; width: number; height: number }
+    }
+  | {
+      kind: 'move'
+      start: Point
+      origins: Record<string, { x: number; y: number }>
+      history: DesignDocument
+      moved: boolean
+    }
+  | {
+      kind: 'resize'
+      start: Point
+      node: DesignNode
+      dir: string
+      rect: { x: number; y: number; width: number; height: number }
+      history: DesignDocument
+      moved: boolean
+    }
+
+const HANDLES: Array<{ dir: string; x: number; y: number; cursor: string }> = [
+  { dir: 'nw', x: 0, y: 0, cursor: 'nwse-resize' },
+  { dir: 'n', x: 0.5, y: 0, cursor: 'ns-resize' },
+  { dir: 'ne', x: 1, y: 0, cursor: 'nesw-resize' },
+  { dir: 'e', x: 1, y: 0.5, cursor: 'ew-resize' },
+  { dir: 'se', x: 1, y: 1, cursor: 'nwse-resize' },
+  { dir: 's', x: 0.5, y: 1, cursor: 'ns-resize' },
+  { dir: 'sw', x: 0, y: 1, cursor: 'nesw-resize' },
+  { dir: 'w', x: 0, y: 0.5, cursor: 'ew-resize' },
+]
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
+
+const GLYPHS: Record<string, React.ReactNode> = {
+  select: <path d="M5 3l14 8-6 1.5L10 19z" />,
+  hand: (
+    <path d="M8 12V6a1.5 1.5 0 013 0v5M11 11V5a1.5 1.5 0 013 0v6M14 11V7a1.5 1.5 0 013 0v7a6 6 0 01-6 6h-1a6 6 0 01-5-3l-2-4a1.6 1.6 0 012.6-1.8L8 14" />
+  ),
+  rect: <rect x="4" y="6" width="16" height="12" rx="2" />,
+  ellipse: <circle cx="12" cy="12" r="8" />,
+  text: <path d="M5 5h14M12 5v14M8 19h8" />,
+  line: <path d="M4 18L20 6" />,
+  frame: (
+    <>
+      <rect x="4" y="4" width="16" height="16" rx="2" />
+      <path d="M4 9h16M9 4v16" />
+    </>
+  ),
+  image: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <circle cx="8.5" cy="9" r="1.5" />
+      <path d="M21 16l-5-5-6 6" />
+    </>
+  ),
+  code: <path d="M9 6l-6 6 6 6M15 6l6 6-6 6" />,
+  undo: <path d="M9 14L4 9l5-5M4 9h9a7 7 0 010 14h-3" />,
+  redo: <path d="M15 14l5-5-5-5M20 9h-9a7 7 0 000 14h3" />,
+  zoomIn: (
+    <>
+      <circle cx="11" cy="11" r="7" />
+      <path d="M16 16l5 5M11 8v6M8 11h6" />
+    </>
+  ),
+  zoomOut: (
+    <>
+      <circle cx="11" cy="11" r="7" />
+      <path d="M16 16l5 5M8 11h6" />
+    </>
+  ),
+  fit: <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />,
+  sparkle: <path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2z" />,
+  share: (
+    <>
+      <circle cx="6" cy="12" r="2.5" />
+      <circle cx="18" cy="6" r="2.5" />
+      <circle cx="18" cy="18" r="2.5" />
+      <path d="M8.2 10.8l7.6-3.6M8.2 13.2l7.6 3.6" />
+    </>
+  ),
+  copy: (
+    <>
+      <rect x="9" y="9" width="12" height="12" rx="2" />
+      <path d="M5 15H4a1 1 0 01-1-1V4a1 1 0 011-1h10a1 1 0 011 1v1" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6" />
+    </>
+  ),
+  plus: <path d="M12 5v14M5 12h14" />,
+  close: <path d="M6 6l12 12M18 6L6 18" />,
+  imageUrl: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M8 12h8M12 8v8" />
+    </>
+  ),
+}
+
+const Glyph: React.FC<{ name: keyof typeof GLYPHS | string; size?: number }> = ({ name, size = 15 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.7"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    {GLYPHS[name] || GLYPHS.select}
+  </svg>
+)
+
+const EyeGlyph: React.FC<{ off?: boolean }> = ({ off }) => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+    <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z" />
+    <circle cx="12" cy="12" r="2.6" />
+    {off && <path d="M4 4l16 16" />}
+  </svg>
+)
+
+const LockGlyph: React.FC<{ open?: boolean }> = ({ open }) => (
+  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+    <rect x="5" y="11" width="14" height="10" rx="2" />
+    {open ? <path d="M8 11V7a4 4 0 017-2" /> : <path d="M8 11V7a4 4 0 018 0v4" />}
+  </svg>
+)
+
+function nodeStyle(node: DesignNode): React.CSSProperties {
+  const style: React.CSSProperties = {
+    left: node.x,
+    top: node.y,
+    width: node.width,
+    height: node.height,
+    opacity: node.opacity,
+    transform: node.rotation ? `rotate(${node.rotation}deg)` : undefined,
+    background: node.fill,
+    border:
+      node.stroke && node.stroke !== 'transparent' && node.strokeWidth > 0
+        ? `${node.strokeWidth}px solid ${node.stroke}`
+        : undefined,
+    borderRadius: node.type === 'ellipse' ? '50%' : node.radius,
+    boxShadow: node.shadow
+      ? `${node.shadow.x}px ${node.shadow.y}px ${node.shadow.blur}px ${node.shadow.spread}px ${node.shadow.color}`
+      : undefined,
+    display: node.visible ? undefined : 'none',
+  }
+  if (node.type === 'line') {
+    style.background = node.stroke && node.stroke !== 'transparent' ? node.stroke : '#7aa2f7'
+    style.height = Math.max(1, node.strokeWidth || 1)
+    style.border = 'none'
+    style.borderRadius = 0
+  }
+  if (node.type === 'text') {
+    style.color = node.color || '#e6e8eb'
+    style.fontFamily = node.fontFamily
+    style.fontSize = node.fontSize
+    style.fontWeight = node.fontWeight
+    style.lineHeight = node.lineHeight
+    style.letterSpacing = node.letterSpacing
+    style.textAlign = node.textAlign
+    style.background = node.fill === 'transparent' ? 'transparent' : node.fill
+    style.whiteSpace = 'pre-wrap'
+    style.overflow = 'hidden'
+  }
+  return style
+}
+
+function pathRoundRect(
+  context: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number
+): void {
+  const r = Math.max(0, Math.min(radius, width / 2, height / 2))
+  context.beginPath()
+  context.moveTo(x + r, y)
+  context.lineTo(x + width - r, y)
+  context.quadraticCurveTo(x + width, y, x + width, y + r)
+  context.lineTo(x + width, y + height - r)
+  context.quadraticCurveTo(x + width, y + height, x + width - r, y + height)
+  context.lineTo(x + r, y + height)
+  context.quadraticCurveTo(x, y + height, x, y + height - r)
+  context.lineTo(x, y + r)
+  context.quadraticCurveTo(x, y, x + r, y)
+  context.closePath()
+}
+
+function wrapCanvasText(
+  context: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  const lines: string[] = []
+  for (const paragraph of String(text || '').split('\n')) {
+    if (!paragraph) {
+      lines.push('')
+      continue
+    }
+    const tokens = paragraph.split(/(\s+)/)
+    let line = ''
+    for (const token of tokens) {
+      const candidate = line + token
+      if (line.trim() && context.measureText(candidate).width > maxWidth) {
+        lines.push(line.trimEnd())
+        line = token.trimStart()
+      } else {
+        line = candidate
+      }
+    }
+    lines.push(line)
+  }
+  return lines
+}
+
+function loadImageForCanvas(src: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    if (!src) {
+      resolve(null)
+      return
+    }
+    const image = new Image()
+    image.crossOrigin = 'anonymous'
+    let settled = false
+    const finish = (value: HTMLImageElement | null) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    image.onload = () => finish(image)
+    image.onerror = () => finish(null)
+    window.setTimeout(() => finish(null), 5000)
+    image.src = src
+  })
+}
+
+async function renderDesignToPng(design: DesignDocument): Promise<{ dataUrl: string; skipped: number }> {
+  const page = activeDesignPage(design)
+  const scale = 2
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.round(design.width * scale)
+  canvas.height = Math.round(design.height * scale)
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('Could not prepare the export canvas')
+  context.scale(scale, scale)
+
+  context.fillStyle = page.background || '#101116'
+  context.fillRect(0, 0, design.width, design.height)
+
+  const sources = Array.from(
+    new Set(page.nodes.filter((node) => node.type === 'image' && node.src).map((node) => node.src as string))
+  )
+  const loaded = new Map<string, HTMLImageElement | null>()
+  await Promise.all(
+    sources.map(async (src) => {
+      loaded.set(src, await loadImageForCanvas(src))
+    })
+  )
+  let skipped = 0
+
+  for (const node of page.nodes) {
+    if (!node.visible || node.opacity <= 0) continue
+    context.save()
+    context.globalAlpha = node.opacity
+    const centerX = node.x + node.width / 2
+    const centerY = node.y + node.height / 2
+    context.translate(centerX, centerY)
+    if (node.rotation) context.rotate((node.rotation * Math.PI) / 180)
+    context.translate(-centerX, -centerY)
+
+    if (node.shadow) {
+      context.shadowColor = node.shadow.color
+      context.shadowBlur = node.shadow.blur
+      context.shadowOffsetX = node.shadow.x
+      context.shadowOffsetY = node.shadow.y
+    }
+
+    if (node.type === 'rect' || node.type === 'frame' || node.type === 'text') {
+      if (node.fill && node.fill !== 'transparent') {
+        pathRoundRect(context, node.x, node.y, node.width, node.height, node.radius)
+        context.fillStyle = node.fill
+        context.fill()
+      }
+      context.shadowColor = 'transparent'
+      if (node.stroke && node.stroke !== 'transparent' && node.strokeWidth > 0) {
+        pathRoundRect(
+          context,
+          node.x + node.strokeWidth / 2,
+          node.y + node.strokeWidth / 2,
+          Math.max(1, node.width - node.strokeWidth),
+          Math.max(1, node.height - node.strokeWidth),
+          Math.max(0, node.radius - node.strokeWidth / 2)
+        )
+        context.strokeStyle = node.stroke
+        context.lineWidth = node.strokeWidth
+        context.stroke()
+      }
+    }
+
+    if (node.type === 'ellipse') {
+      context.beginPath()
+      context.ellipse(
+        node.x + node.width / 2,
+        node.y + node.height / 2,
+        Math.max(0.5, node.width / 2),
+        Math.max(0.5, node.height / 2),
+        0,
+        0,
+        Math.PI * 2
+      )
+      context.fillStyle = node.fill && node.fill !== 'transparent' ? node.fill : '#7aa2f7'
+      context.fill()
+      context.shadowColor = 'transparent'
+      if (node.stroke && node.stroke !== 'transparent' && node.strokeWidth > 0) {
+        context.strokeStyle = node.stroke
+        context.lineWidth = node.strokeWidth
+        context.stroke()
+      }
+    }
+
+    if (node.type === 'line') {
+      context.fillStyle = node.stroke && node.stroke !== 'transparent' ? node.stroke : '#7aa2f7'
+      context.fillRect(node.x, node.y, node.width, Math.max(1, node.strokeWidth))
+    }
+
+    if (node.type === 'image') {
+      const image = node.src ? loaded.get(node.src) : null
+      if (image) {
+        context.save()
+        pathRoundRect(context, node.x, node.y, node.width, node.height, node.radius)
+        context.clip()
+        const ratio =
+          node.objectFit === 'fill'
+            ? null
+            : node.objectFit === 'contain'
+              ? Math.min(node.width / image.width, node.height / image.height)
+              : Math.max(node.width / image.width, node.height / image.height)
+        if (ratio === null) {
+          context.drawImage(image, node.x, node.y, node.width, node.height)
+        } else {
+          const width = image.width * ratio
+          const height = image.height * ratio
+          context.drawImage(
+            image,
+            node.x + (node.width - width) / 2,
+            node.y + (node.height - height) / 2,
+            width,
+            height
+          )
+        }
+        context.restore()
+      } else if (node.src) {
+        skipped++
+      }
+    }
+
+    if (node.type === 'text' && node.text) {
+      context.shadowColor = 'transparent'
+      context.fillStyle = node.color || '#e6e8eb'
+      const fontSize = node.fontSize || 16
+      const weight = node.fontWeight || 400
+      const family = node.fontFamily || 'Inter, "Segoe UI", sans-serif'
+      context.font = `${weight} ${fontSize}px ${family}`
+      const letterSpacing = node.letterSpacing || 0
+      if (letterSpacing) {
+        const spaced = context as CanvasRenderingContext2D & { letterSpacing?: string }
+        spaced.letterSpacing = `${letterSpacing}px`
+      }
+      context.textBaseline = 'alphabetic'
+      context.textAlign = 'left'
+      context.save()
+      pathRoundRect(context, node.x, node.y, node.width, node.height, node.radius)
+      context.clip()
+      const lines = wrapCanvasText(context, node.text, Math.max(8, node.width - 2))
+      const lineHeight = fontSize * (node.lineHeight || 1.4)
+      const align = node.textAlign || 'left'
+      lines.forEach((line, index) => {
+        const top = node.y + index * lineHeight
+        if (top > node.y + node.height) return
+        let x = node.x
+        if (align === 'center') x = node.x + node.width / 2
+        if (align === 'right') x = node.x + node.width
+        context.textAlign = align === 'center' ? 'center' : align === 'right' ? 'right' : 'left'
+        context.fillText(line, x, top + fontSize * 0.82 + (lineHeight - fontSize) / 2)
+      })
+      context.restore()
+    }
+
+    context.restore()
+  }
+
+  return { dataUrl: canvas.toDataURL('image/png'), skipped }
+}
+
+const ColorField: React.FC<{
+  label: string
+  value: string
+  onChange: (value: string) => void
+  onCommit: () => void
+}> = ({ label, value, onChange, onCommit }) => {
+  const safeColor = /^#[0-9a-f]{6}$/i.test(value) ? value : '#ffffff'
+  return (
+    <label className="studio-field compact">
+      <span>{label}</span>
+      <div className="studio-color-row">
+        <input
+          type="color"
+          value={safeColor}
+          onChange={(event) => onChange(event.target.value)}
+          onBlur={onCommit}
+          aria-label={`${label} colour`}
+        />
+        <input
+          value={value || ''}
+          onChange={(event) => onChange(event.target.value)}
+          onBlur={onCommit}
+          spellCheck={false}
+        />
+        <button className="studio-mini-btn" onClick={() => onChange('transparent')} title="Transparent" type="button">
+          ∅
+        </button>
+      </div>
+    </label>
+  )
+}
+
+const NumberField: React.FC<{
+  label: string
+  value: number
+  step?: number
+  min?: number
+  max?: number
+  onChange: (value: number) => void
+  onCommit: () => void
+}> = ({ label, value, step = 1, min, max, onChange, onCommit }) => (
+  <label className="studio-field compact">
+    <span>{label}</span>
+    <input
+      type="number"
+      value={Number.isFinite(value) ? Math.round(value * 100) / 100 : 0}
+      step={step}
+      min={min}
+      max={max}
+      onChange={(event) => onChange(Number(event.target.value))}
+      onBlur={onCommit}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') onCommit()
+      }}
+    />
+  </label>
+)
+
+export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
+  active,
+  liveInvite,
+  onPageChange,
+  onClose,
+  notify,
+}) => {
+  const [state, setState] = useState<DesignState | null>(null)
+  const [doc, setDoc] = useState<DesignDocument | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [selected, setSelected] = useState<string[]>([])
+  const [tool, setTool] = useState<Tool>('select')
+  const [zoom, setZoom] = useState(0.65)
+  const [pan, setPan] = useState<Point>({ x: 0, y: 0 })
+  const [draft, setDraft] = useState<{ x: number; y: number; width: number; height: number } | null>(null)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editingText, setEditingText] = useState('')
+  const [history, setHistory] = useState<DesignDocument[]>([])
+  const [future, setFuture] = useState<DesignDocument[]>([])
+  const [inspectorTab, setInspectorTab] = useState<'design' | 'ai'>('design')
+  const [titleDraft, setTitleDraft] = useState('')
+  const [prompt, setPrompt] = useState('')
+  const [aiPreset, setAiPreset] = useState<'desktop' | 'mobile' | 'square'>('desktop')
+  const [busy, setBusy] = useState<string | null>(null)
+  const [htmlOpen, setHtmlOpen] = useState(false)
+  const [htmlText, setHtmlText] = useState('')
+  const [htmlTitle, setHtmlTitle] = useState('HTML import')
+  const [htmlReplace, setHtmlReplace] = useState(false)
+  const [shareOpen, setShareOpen] = useState(false)
+  const [showLeft, setShowLeft] = useState(true)
+  const [showRight, setShowRight] = useState(true)
+
+  const viewportRef = useRef<HTMLDivElement | null>(null)
+  const artboardRef = useRef<HTMLDivElement | null>(null)
+  const titleRef = useRef<HTMLInputElement | null>(null)
+  const interactionRef = useRef<Interaction | null>(null)
+  const spaceDownRef = useRef(false)
+  const autoJoinRef = useRef('')
+  const docRef = useRef<DesignDocument | null>(null)
+  const selectedRef = useRef<string[]>([])
+  const toolRef = useRef<Tool>('select')
+  const zoomRef = useRef(zoom)
+  const panRef = useRef(pan)
+  const editingIdRef = useRef<string | null>(null)
+  const editingTextRef = useRef('')
+  const historyRef = useRef<DesignDocument[]>([])
+  const futureRef = useRef<DesignDocument[]>([])
+  const inspectorQueueRef = useRef<{ id: string; patch: Partial<DesignNode> } | null>(null)
+  const inspectorHistoryRef = useRef<DesignDocument | null>(null)
+  const inspectorTimerRef = useRef<number | null>(null)
+  const lastCursorSentRef = useRef(0)
+
+  docRef.current = doc
+  selectedRef.current = selected
+  toolRef.current = tool
+  zoomRef.current = zoom
+  panRef.current = pan
+  editingIdRef.current = editingId
+  editingTextRef.current = editingText
+  historyRef.current = history
+  futureRef.current = future
+
+  const applyState = useCallback((next: DesignState) => {
+    setState(next)
+    const id = next.activeDocumentId
+    const target = next.documents.find((entry) => entry.id === id) || next.documents[0] || null
+    setDoc(target)
+  }, [])
+
+  const onNotice = useCallback(
+    (message: string, kind: NoticeKind = 'info') => notify(message, kind),
+    [notify]
+  )
+
+  const applyRemote = useCallback(async (payload: unknown) => {
+    const next = await window.electronAPI.design.replace(payload as DesignDocument)
+    if (next) setDoc(next)
+  }, [])
+
+  const live = useLiveSession({
+    kind: 'design',
+    documentId: doc?.id || null,
+    document: doc ? { id: doc.id, revision: doc.revision } : null,
+    applyRemote,
+    onNotice,
+  })
+
+  const page = doc ? activeDesignPage(doc) : null
+  const selectedNodes = useMemo(
+    () => (page ? page.nodes.filter((node) => selected.includes(node.id)) : []),
+    [page, selected]
+  )
+  const selectedNode = selectedNodes.length === 1 ? selectedNodes[0] : null
+  const layerCount = page?.nodes.length || 0
+
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      try {
+        const next = await window.electronAPI.design.state()
+        if (!cancelled) applyState(next)
+      } catch (error) {
+        if (!cancelled) notify(error instanceof Error ? error.message : String(error), 'error')
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    })()
+    const unsubscribe = window.electronAPI.design.onUpdated((next) => applyState(next))
+    return () => {
+      cancelled = true
+      unsubscribe()
+    }
+  }, [applyState, notify])
+
+  useEffect(() => {
+    setTitleDraft(doc?.title || '')
+  }, [doc?.id, doc?.title])
+
+  useEffect(() => {
+    setHistory([])
+    setFuture([])
+    setSelected([])
+    setEditingId(null)
+  }, [doc?.id])
+
+  useEffect(() => {
+    setSelected([])
+    setEditingId(null)
+  }, [doc?.activePageId])
+
+  const fitToScreen = useCallback(() => {
+    const viewport = viewportRef.current
+    const current = docRef.current
+    if (!viewport || !current) return
+    const rect = viewport.getBoundingClientRect()
+    if (rect.width < 40 || rect.height < 40) return
+    const nextZoom = clamp(
+      Math.min((rect.width - 96) / current.width, (rect.height - 96) / current.height),
+      0.08,
+      2
+    )
+    setZoom(nextZoom)
+    setPan({
+      x: (rect.width - current.width * nextZoom) / 2,
+      y: (rect.height - current.height * nextZoom) / 2,
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!active || !doc) return
+    const timer = window.setTimeout(fitToScreen, 90)
+    return () => window.clearTimeout(timer)
+  }, [active, doc?.id, fitToScreen])
+
+  useEffect(() => {
+    const element = viewportRef.current
+    if (!element) return
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault()
+      const rect = element.getBoundingClientRect()
+      if (event.ctrlKey || event.metaKey) {
+        const current = zoomRef.current
+        const next = clamp(current * Math.exp(-event.deltaY * 0.0015), 0.08, 4)
+        const mouseX = event.clientX - rect.left
+        const mouseY = event.clientY - rect.top
+        const worldX = (mouseX - panRef.current.x) / current
+        const worldY = (mouseY - panRef.current.y) / current
+        setPan({ x: mouseX - worldX * next, y: mouseY - worldY * next })
+        setZoom(next)
+      } else {
+        setPan((current) => ({ x: current.x - event.deltaX, y: current.y - event.deltaY }))
+      }
+    }
+    element.addEventListener('wheel', onWheel, { passive: false })
+    return () => element.removeEventListener('wheel', onWheel)
+  }, [])
+
+  const artboardPoint = useCallback((clientX: number, clientY: number): Point | null => {
+    const element = artboardRef.current
+    if (!element) return null
+    const rect = element.getBoundingClientRect()
+    const currentZoom = zoomRef.current || 1
+    return { x: (clientX - rect.left) / currentZoom, y: (clientY - rect.top) / currentZoom }
+  }, [])
+
+  const previewNodes = useCallback(
+    (updates: Array<{ id: string; patch: Partial<DesignNode> }>) => {
+      setDoc((current) => {
+        if (!current) return current
+        const patchById = new Map(updates.map((entry) => [entry.id, entry.patch]))
+        return {
+          ...current,
+          pages: current.pages.map((entry) =>
+            entry.id !== current.activePageId
+              ? entry
+              : {
+                  ...entry,
+                  nodes: entry.nodes.map((node) => {
+                    const patch = patchById.get(node.id)
+                    return patch ? { ...node, ...patch } : node
+                  }),
+                }
+          ),
+        }
+      })
+    },
+    []
+  )
+
+  const applyOps = useCallback(
+    async (operations: DesignOperation[], previous?: DesignDocument): Promise<DesignDocument | null> => {
+      const current = docRef.current
+      if (!current || operations.length === 0) return null
+      const snapshot = previous || current
+      try {
+        const next = await window.electronAPI.design.apply(current.id, operations)
+        if (next) {
+          setDoc(next)
+          setHistory((entries) => [...entries.slice(-59), snapshot])
+          setFuture([])
+        }
+        return next
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      }
+    },
+    [notify]
+  )
+
+  const flushInspector = useCallback(() => {
+    if (inspectorTimerRef.current) {
+      window.clearTimeout(inspectorTimerRef.current)
+      inspectorTimerRef.current = null
+    }
+    const queued = inspectorQueueRef.current
+    const snapshot = inspectorHistoryRef.current
+    inspectorQueueRef.current = null
+    inspectorHistoryRef.current = null
+    if (queued) void applyOps([{ op: 'update', id: queued.id, patch: queued.patch }], snapshot || undefined)
+  }, [applyOps])
+
+  const queueInspector = useCallback(
+    (id: string, patch: Partial<DesignNode>) => {
+      if (!inspectorHistoryRef.current) inspectorHistoryRef.current = docRef.current
+      const existing = inspectorQueueRef.current
+      inspectorQueueRef.current =
+        existing && existing.id === id ? { id, patch: { ...existing.patch, ...patch } } : { id, patch }
+      previewNodes([{ id, patch }])
+      if (inspectorTimerRef.current) window.clearTimeout(inspectorTimerRef.current)
+      inspectorTimerRef.current = window.setTimeout(() => {
+        inspectorTimerRef.current = null
+        flushInspector()
+      }, 340)
+    },
+    [previewNodes, flushInspector]
+  )
+
+  const updateSelected = useCallback(
+    (patch: Partial<DesignNode>) => {
+      const node = selectedNodes[0]
+      if (!node) return
+      queueInspector(node.id, patch)
+    },
+    [selectedNodes, queueInspector]
+  )
+
+  const undo = useCallback(() => {
+    const previous = historyRef.current[historyRef.current.length - 1]
+    const current = docRef.current
+    if (!previous || !current) return
+    flushInspector()
+    setHistory((entries) => entries.slice(0, -1))
+    setFuture((entries) => [current, ...entries].slice(0, 60))
+    setDoc(previous)
+    setSelected([])
+    void window.electronAPI.design
+      .replace(previous)
+      .then((next) => {
+        if (next) setDoc(next)
+      })
+      .catch((error) => notify(error instanceof Error ? error.message : String(error), 'error'))
+  }, [flushInspector, notify])
+
+  const redo = useCallback(() => {
+    const next = futureRef.current[0]
+    const current = docRef.current
+    if (!next || !current) return
+    flushInspector()
+    setFuture((entries) => entries.slice(1))
+    setHistory((entries) => [...entries.slice(-59), current])
+    setDoc(next)
+    setSelected([])
+    void window.electronAPI.design
+      .replace(next)
+      .then((restored) => {
+        if (restored) setDoc(restored)
+      })
+      .catch((error) => notify(error instanceof Error ? error.message : String(error), 'error'))
+  }, [flushInspector, notify])
+
+  const deleteSelected = useCallback(() => {
+    const ids = selectedRef.current
+    if (ids.length === 0) return
+    flushInspector()
+    void applyOps(ids.map((id) => ({ op: 'delete', id }) as DesignOperation))
+    setSelected([])
+    setEditingId(null)
+  }, [applyOps, flushInspector])
+
+  const duplicateSelected = useCallback(() => {
+    const ids = selectedRef.current
+    if (ids.length === 0) return
+    void applyOps(ids.map((id) => ({ op: 'duplicate', id }) as DesignOperation))
+  }, [applyOps])
+
+  const nudgeSelected = useCallback(
+    (dx: number, dy: number) => {
+      const ids = selectedRef.current
+      if (ids.length === 0) return
+      const current = docRef.current
+      if (!current) return
+      const activePage = activeDesignPage(current)
+      const updates = ids
+        .map((id) => activePage.nodes.find((node) => node.id === id))
+        .filter((node): node is DesignNode => Boolean(node) && !node?.locked)
+        .map((node) => ({ id: node.id, patch: { x: node.x + dx, y: node.y + dy } }))
+      if (updates.length === 0) return
+      previewNodes(updates)
+      void applyOps(
+        updates.map((entry) => ({ op: 'update', id: entry.id, patch: entry.patch }) as DesignOperation),
+        current
+      )
+    },
+    [applyOps, previewNodes]
+  )
+
+  const selectDocument = useCallback(
+    async (id: string) => {
+      flushInspector()
+      const found = state?.documents.find((entry) => entry.id === id)
+      if (found) setDoc(found)
+      setSelected([])
+      setEditingId(null)
+      try {
+        await window.electronAPI.design.setActive(id)
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+      }
+    },
+    [state, flushInspector, notify]
+  )
+
+  const createDocument = useCallback(async () => {
+    try {
+      setBusy('create')
+      const created = await window.electronAPI.design.create({
+        title: 'Untitled design',
+        width: doc?.width,
+        height: doc?.height,
+      })
+      if (created) {
+        setDoc(created)
+        setSelected([])
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }, [doc?.width, doc?.height, notify])
+
+  const duplicateDocument = useCallback(
+    async (id: string) => {
+      try {
+        const copy = await window.electronAPI.design.duplicate(id)
+        if (copy) notify(`Duplicated "${copy.title}"`, 'success')
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+      }
+    },
+    [notify]
+  )
+
+  const deleteDocument = useCallback(
+    async (id: string, title: string) => {
+      if (!window.confirm(`Delete the design "${title}"? This cannot be undone.`)) return
+      try {
+        await window.electronAPI.design.delete(id)
+        notify('Design deleted', 'info')
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+      }
+    },
+    [notify]
+  )
+
+  const renameDocument = useCallback(async () => {
+    const current = docRef.current
+    if (!current) return
+    const title = titleDraft.trim()
+    if (!title || title === current.title) return
+    try {
+      const next = await window.electronAPI.design.rename(current.id, title)
+      if (next) setDoc(next)
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    }
+  }, [titleDraft, notify])
+
+  const addPage = useCallback(async () => {
+    if (!docRef.current) return
+    await applyOps([{ op: 'add-page', name: `Page ${(docRef.current.pages.length || 0) + 1}` }])
+  }, [applyOps])
+
+  const deletePage = useCallback(
+    async (pageId: string) => {
+      if (!docRef.current || docRef.current.pages.length <= 1) return
+      await applyOps([{ op: 'delete-page', pageId }])
+    },
+    [applyOps]
+  )
+
+  const switchPage = useCallback(
+    async (pageId: string) => {
+      if (!docRef.current || docRef.current.activePageId === pageId) return
+      flushInspector()
+      await applyOps([{ op: 'set-page', pageId }])
+    },
+    [applyOps, flushInspector]
+  )
+
+  const toggleNode = useCallback(
+    (node: DesignNode, patch: Partial<DesignNode>) => {
+      void applyOps([{ op: 'update', id: node.id, patch }])
+    },
+    [applyOps]
+  )
+
+  const startEditing = useCallback((node: DesignNode) => {
+    setSelected([node.id])
+    setEditingText(node.text || '')
+    setEditingId(node.id)
+    setInspectorTab('design')
+  }, [])
+
+  const commitText = useCallback(() => {
+    const id = editingIdRef.current
+    if (!id) return
+    const value = editingTextRef.current
+    const current = docRef.current
+    const node = current ? activeDesignPage(current).nodes.find((entry) => entry.id === id) : null
+    setEditingId(null)
+    editingIdRef.current = null
+    if (!current || !node || (node.text || '') === value) return
+    void applyOps([{ op: 'update', id, patch: { text: value } }])
+  }, [applyOps])
+
+  const cancelText = useCallback(() => {
+    setEditingId(null)
+    editingIdRef.current = null
+  }, [])
+
+  const addImage = useCallback(async () => {
+    const src = window.prompt('Image URL (https://… or a data URL)')
+    if (!src) return
+    const current = docRef.current
+    if (!current) return
+    const next = await applyOps([
+      {
+        op: 'add',
+        node: {
+          type: 'image',
+          name: 'Image',
+          x: Math.round(current.width * 0.15),
+          y: Math.round(current.height * 0.2),
+          width: Math.round(current.width * 0.4),
+          height: Math.round(current.width * 0.25),
+          src,
+          fill: '#14171f',
+        },
+      },
+    ])
+    if (next) {
+      const last = activeDesignPage(next).nodes[activeDesignPage(next).nodes.length - 1]
+      if (last) setSelected([last.id])
+    }
+  }, [applyOps])
+
+  const generateDesign = useCallback(async () => {
+    const cleanPrompt = prompt.trim()
+    if (!cleanPrompt) {
+      notify('Describe the screen you want Ariadne to design.', 'warning')
+      return
+    }
+    setBusy('ai')
+    try {
+      const result = await window.electronAPI.design.generate(cleanPrompt, {
+        title: cleanPrompt.slice(0, 70),
+        width: aiPreset === 'mobile' ? 390 : aiPreset === 'square' ? 1080 : 1440,
+        height: aiPreset === 'mobile' ? 844 : aiPreset === 'square' ? 1080 : 1024,
+      })
+      if (result.document) setDoc(result.document)
+      notify(
+        result.engine === 'ai'
+          ? 'Ariadne designed a new editable canvas.'
+          : result.note || 'A local layout was created.',
+        result.engine === 'ai' ? 'success' : 'info'
+      )
+      setSelected([])
+      setInspectorTab('design')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }, [prompt, aiPreset, notify])
+
+  const importHtml = useCallback(async () => {
+    if (!htmlText.trim()) return
+    setBusy('html')
+    try {
+      const imported = await window.electronAPI.design.fromHtml({
+        html: htmlText,
+        title: htmlTitle.trim() || 'HTML import',
+        width: doc?.width,
+        replaceId: htmlReplace ? doc?.id : undefined,
+      })
+      if (imported) {
+        setDoc(imported)
+        setSelected([])
+        setHtmlOpen(false)
+        setHtmlText('')
+        notify(`Imported ${activeDesignPage(imported).nodes.length} editable layers.`, 'success')
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }, [htmlText, htmlTitle, htmlReplace, doc?.id, doc?.width, notify])
+
+  const exportPng = useCallback(async () => {
+    const current = docRef.current
+    if (!current) return
+    setBusy('png')
+    try {
+      const result = await renderDesignToPng(current)
+      const saved = await window.electronAPI.design.saveImage({ dataUrl: result.dataUrl, title: current.title })
+      if (!saved.canceled) {
+        notify(
+          result.skipped > 0
+            ? `PNG saved. ${result.skipped} remote image${result.skipped === 1 ? '' : 's'} could not be embedded without CORS.`
+            : 'PNG exported.',
+          result.skipped > 0 ? 'warning' : 'success'
+        )
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }, [notify])
+
+  // Auto-join an invite routed through ariadne://live.
+  useEffect(() => {
+    if (!active || !liveInvite || autoJoinRef.current === liveInvite) return
+    autoJoinRef.current = liveInvite
+    const inviteLink = `ariadne://live?${liveInvite}`
+    void live.join(inviteLink)
+  }, [active, liveInvite, live])
+
+  const startPan = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      interactionRef.current = {
+        kind: 'pan',
+        startX: event.clientX,
+        startY: event.clientY,
+        panX: panRef.current.x,
+        panY: panRef.current.y,
+      }
+    },
+    []
+  )
+
+  const onViewportPointerDown = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const activeTool = toolRef.current
+      if (event.button === 1 || (event.button === 0 && (spaceDownRef.current || activeTool === 'hand'))) {
+        event.preventDefault()
+        startPan(event)
+        return
+      }
+      if (event.button !== 0) return
+      const target = event.target as HTMLElement
+      if (target.closest('[data-handle]')) return
+      const current = docRef.current
+      if (!current) return
+      if (activeTool === 'select') {
+        if (!target.closest('[data-node-id]')) setSelected([])
+        return
+      }
+      const point = artboardPoint(event.clientX, event.clientY)
+      if (!point) return
+      if (point.x < 0 || point.y < 0 || point.x > current.width || point.y > current.height) return
+      const type = activeTool as DesignNodeType
+      const nextDraft = { x: point.x, y: point.y, width: 0, height: 0 }
+      interactionRef.current = { kind: 'draw', start: point, type, draft: nextDraft }
+      setDraft(nextDraft)
+      setSelected([])
+      setEditingId(null)
+    },
+    [artboardPoint, startPan]
+  )
+
+  const onNodePointerDown = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>, node: DesignNode) => {
+      if (event.button !== 0) return
+      if (spaceDownRef.current || toolRef.current === 'hand' || toolRef.current !== 'select') return
+      event.stopPropagation()
+      const current = docRef.current
+      if (!current) return
+      const currentPage = activeDesignPage(current)
+      if (node.x <= 0 && node.y <= 0 && node.width >= current.width && node.height >= current.height) {
+        setSelected([])
+        return
+      }
+      let nextSelection = selectedRef.current
+      if (event.shiftKey) {
+        nextSelection = nextSelection.includes(node.id)
+          ? nextSelection.filter((id) => id !== node.id)
+          : [...nextSelection, node.id]
+      } else if (!nextSelection.includes(node.id)) {
+        nextSelection = [node.id]
+      }
+      setSelected(nextSelection)
+      setInspectorTab('design')
+      if (node.locked) return
+      const origins: Record<string, { x: number; y: number }> = {}
+      for (const id of nextSelection) {
+        const found = currentPage.nodes.find((entry) => entry.id === id)
+        if (found && !found.locked) origins[id] = { x: found.x, y: found.y }
+      }
+      if (Object.keys(origins).length === 0) return
+      const point = artboardPoint(event.clientX, event.clientY)
+      if (!point) return
+      interactionRef.current = { kind: 'move', start: point, origins, history: current, moved: false }
+    },
+    [artboardPoint]
+  )
+
+  const startResize = useCallback(
+    (event: React.PointerEvent<HTMLSpanElement>, node: DesignNode, dir: string) => {
+      event.preventDefault()
+      event.stopPropagation()
+      const point = artboardPoint(event.clientX, event.clientY)
+      const current = docRef.current
+      if (!point || !current) return
+      interactionRef.current = {
+        kind: 'resize',
+        start: point,
+        node: { ...node },
+        dir,
+        rect: { x: node.x, y: node.y, width: node.width, height: node.height },
+        history: current,
+        moved: false,
+      }
+    },
+    [artboardPoint]
+  )
+
+  useEffect(() => {
+    const onPointerMove = (event: PointerEvent) => {
+      const interaction = interactionRef.current
+      if (!interaction) return
+      if (interaction.kind === 'pan') {
+        setPan({
+          x: interaction.panX + (event.clientX - interaction.startX),
+          y: interaction.panY + (event.clientY - interaction.startY),
+        })
+        return
+      }
+      const point = artboardPoint(event.clientX, event.clientY)
+      if (!point) return
+      if (interaction.kind === 'draw') {
+        const x = Math.min(interaction.start.x, point.x)
+        const y = Math.min(interaction.start.y, point.y)
+        const width = Math.abs(point.x - interaction.start.x)
+        const height = Math.abs(point.y - interaction.start.y)
+        interaction.draft = { x, y, width, height }
+        setDraft(interaction.draft)
+        return
+      }
+      if (interaction.kind === 'move') {
+        const dx = point.x - interaction.start.x
+        const dy = point.y - interaction.start.y
+        if (Math.abs(dx) + Math.abs(dy) > 0.5) interaction.moved = true
+        const updates = Object.entries(interaction.origins).map(([id, origin]) => ({
+          id,
+          patch: { x: origin.x + dx, y: origin.y + dy },
+        }))
+        previewNodes(updates)
+        return
+      }
+      if (interaction.kind === 'resize') {
+        const dx = point.x - interaction.start.x
+        const dy = point.y - interaction.start.y
+        const origin = interaction.node
+        let x = origin.x
+        let y = origin.y
+        let width = origin.width
+        let height = origin.height
+        if (interaction.dir.includes('e')) width = Math.max(8, origin.width + dx)
+        if (interaction.dir.includes('s')) height = Math.max(8, origin.height + dy)
+        if (interaction.dir.includes('w')) {
+          width = Math.max(8, origin.width - dx)
+          x = origin.x + origin.width - width
+        }
+        if (interaction.dir.includes('n')) {
+          height = Math.max(8, origin.height - dy)
+          y = origin.y + origin.height - height
+        }
+        if (event.shiftKey && interaction.dir.length === 2 && origin.width > 0 && origin.height > 0) {
+          const ratio = origin.width / origin.height
+          if (Math.abs(width - origin.width) > Math.abs(height - origin.height)) height = width / ratio
+          else width = height * ratio
+          if (interaction.dir.includes('w')) x = origin.x + origin.width - width
+          if (interaction.dir.includes('n')) y = origin.y + origin.height - height
+        }
+        interaction.rect = { x, y, width, height }
+        interaction.moved = true
+        previewNodes([{ id: origin.id, patch: { x, y, width, height } }])
+      }
+    }
+
+    const onPointerUp = () => {
+      const interaction = interactionRef.current
+      interactionRef.current = null
+      setDraft(null)
+      if (!interaction) return
+      if (interaction.kind === 'draw') {
+        const current = docRef.current
+        if (!current) return
+        const drawn = interaction.draft
+        const isClick = drawn.width < 6 && drawn.height < 6
+        const defaults: Record<string, { width: number; height: number }> = {
+          rect: { width: 240, height: 160 },
+          frame: { width: 320, height: 220 },
+          ellipse: { width: 160, height: 160 },
+          text: { width: 320, height: 60 },
+          line: { width: 240, height: 2 },
+        }
+        const fallback = defaults[interaction.type] || { width: 200, height: 120 }
+        let width = isClick ? fallback.width : drawn.width
+        let height = isClick ? fallback.height : drawn.height
+        if (interaction.type === 'line') {
+          width = Math.max(40, width)
+          height = 2
+        }
+        if (interaction.type === 'text') {
+          width = Math.max(80, width)
+          height = Math.max(32, height)
+        }
+        const x = isClick ? interaction.start.x : drawn.x
+        const y = isClick ? interaction.start.y : drawn.y
+        const node: Partial<DesignNode> = {
+          type: interaction.type,
+          x,
+          y,
+          width,
+          height,
+          name: interaction.type === 'text' ? 'Text' : undefined,
+        }
+        if (interaction.type === 'text') {
+          node.text = 'Double-click to edit'
+          node.fontSize = 24
+          node.fontWeight = 600
+          node.color = '#e6e8eb'
+          node.fill = 'transparent'
+          node.lineHeight = 1.35
+        }
+        if (interaction.type === 'line') {
+          node.stroke = '#7aa2f7'
+          node.strokeWidth = 2
+          node.fill = 'transparent'
+        }
+        if (interaction.type === 'frame') {
+          node.fill = '#ffffff'
+          node.radius = 16
+        }
+        void applyOps([{ op: 'add', node }]).then((next) => {
+          if (!next) return
+          setTool('select')
+          const nodes = activeDesignPage(next).nodes
+          const last = nodes[nodes.length - 1]
+          if (last) {
+            setSelected([last.id])
+            if (last.type === 'text') {
+              setEditingText(last.text || '')
+              setEditingId(last.id)
+            }
+          }
+        })
+        return
+      }
+      if (interaction.kind === 'move' && interaction.moved) {
+        const current = docRef.current
+        if (!current) return
+        const currentPage = activeDesignPage(current)
+        const operations: DesignOperation[] = []
+        for (const [id, origin] of Object.entries(interaction.origins)) {
+          const node = currentPage.nodes.find((entry) => entry.id === id)
+          if (node && (node.x !== origin.x || node.y !== origin.y)) {
+            operations.push({ op: 'update', id, patch: { x: node.x, y: node.y } })
+          }
+        }
+        if (operations.length > 0) void applyOps(operations, interaction.history)
+        return
+      }
+      if (interaction.kind === 'resize' && interaction.moved) {
+        const rect = interaction.rect
+        void applyOps(
+          [
+            {
+              op: 'update',
+              id: interaction.node.id,
+              patch: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+            },
+          ],
+          interaction.history
+        )
+      }
+    }
+
+    window.addEventListener('pointermove', onPointerMove)
+    window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerUp)
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerUp)
+    }
+  }, [applyOps, artboardPoint, previewNodes])
+
+  useEffect(() => {
+    if (!active) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null
+      const typing =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      if (event.code === 'Space' && !typing) {
+        spaceDownRef.current = true
+        event.preventDefault()
+      }
+      if (typing) return
+      const meta = event.ctrlKey || event.metaKey
+      if (meta && event.key.toLowerCase() === 'z') {
+        event.preventDefault()
+        if (event.shiftKey) redo()
+        else undo()
+        return
+      }
+      if (meta && event.key.toLowerCase() === 'y') {
+        event.preventDefault()
+        redo()
+        return
+      }
+      if (meta && event.key.toLowerCase() === 'd') {
+        event.preventDefault()
+        duplicateSelected()
+        return
+      }
+      if (meta && event.key === '0') {
+        event.preventDefault()
+        fitToScreen()
+        return
+      }
+      if (event.key === 'Delete' || event.key === 'Backspace') {
+        event.preventDefault()
+        deleteSelected()
+        return
+      }
+      if (event.key === 'Escape') {
+        if (editingIdRef.current) cancelText()
+        else setSelected([])
+        return
+      }
+      if (event.key.startsWith('Arrow')) {
+        const step = event.shiftKey ? 10 : 1
+        if (event.key === 'ArrowLeft') nudgeSelected(-step, 0)
+        if (event.key === 'ArrowRight') nudgeSelected(step, 0)
+        if (event.key === 'ArrowUp') nudgeSelected(0, -step)
+        if (event.key === 'ArrowDown') nudgeSelected(0, step)
+        event.preventDefault()
+        return
+      }
+      const key = event.key.toLowerCase()
+      if (key === 'v') setTool('select')
+      if (key === 'h') setTool('hand')
+      if (key === 'r') setTool('rect')
+      if (key === 'o') setTool('ellipse')
+      if (key === 't') setTool('text')
+      if (key === 'l') setTool('line')
+      if (key === 'f') setTool('frame')
+    }
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === 'Space') spaceDownRef.current = false
+    }
+    const onBlur = () => {
+      spaceDownRef.current = false
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [
+    active,
+    redo,
+    undo,
+    duplicateSelected,
+    fitToScreen,
+    deleteSelected,
+    cancelText,
+    nudgeSelected,
+  ])
+
+  const onCanvasPointerMove = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      if (!live.session || interactionRef.current) return
+      const now = Date.now()
+      if (now - lastCursorSentRef.current < 70) return
+      const point = artboardPoint(event.clientX, event.clientY)
+      if (!point) return
+      lastCursorSentRef.current = now
+      live.sendCursor(point.x, point.y)
+    },
+    [live, artboardPoint]
+  )
+
+  const cursorList = useMemo(() => {
+    const map = new Map<string, LiveCursor>()
+    for (const cursor of Object.values(live.cursors)) map.set(cursor.clientId, cursor)
+    for (const participant of live.participants) {
+      if (participant.cursor && !map.has(participant.clientId)) {
+        map.set(participant.clientId, {
+          clientId: participant.clientId,
+          name: participant.name,
+          color: participant.color,
+          x: participant.cursor.x,
+          y: participant.cursor.y,
+        })
+      }
+    }
+    return Array.from(map.values())
+  }, [live.cursors, live.participants])
+
+  const editingNode = editingId && page ? page.nodes.find((node) => node.id === editingId) : null
+
+  const zoomBy = (factor: number) => {
+    const viewport = viewportRef.current
+    const current = zoomRef.current
+    const next = clamp(current * factor, 0.08, 4)
+    if (viewport) {
+      const rect = viewport.getBoundingClientRect()
+      const mouseX = rect.width / 2
+      const mouseY = rect.height / 2
+      const worldX = (mouseX - panRef.current.x) / current
+      const worldY = (mouseY - panRef.current.y) / current
+      setPan({ x: mouseX - worldX * next, y: mouseY - worldY * next })
+    }
+    setZoom(next)
+  }
+
+  const toolButtons: Array<{ id: Tool; label: string; hint: string }> = [
+    { id: 'select', label: 'Select', hint: 'V' },
+    { id: 'hand', label: 'Pan', hint: 'H · or hold Space' },
+    { id: 'rect', label: 'Rectangle', hint: 'R' },
+    { id: 'ellipse', label: 'Ellipse', hint: 'O' },
+    { id: 'frame', label: 'Frame', hint: 'F' },
+    { id: 'text', label: 'Text', hint: 'T' },
+    { id: 'line', label: 'Line', hint: 'L' },
+  ]
+
+  return (
+    <div className={`design-workspace ${active ? 'is-active' : ''}`}>
+      <div className="studio-toolbar">
+        <div className="studio-toolbar-group">
+          {toolButtons.map((entry) => (
+            <button
+              key={entry.id}
+              className={`studio-tool ${tool === entry.id ? 'active' : ''}`}
+              onClick={() => setTool(entry.id)}
+              title={`${entry.label} (${entry.hint})`}
+              aria-label={entry.label}
+              aria-pressed={tool === entry.id}
+            >
+              <Glyph name={entry.id} />
+            </button>
+          ))}
+          <span className="studio-toolbar-divider" />
+          <button className="studio-tool" onClick={undo} disabled={history.length === 0} title="Undo (Ctrl+Z)">
+            <Glyph name="undo" />
+          </button>
+          <button className="studio-tool" onClick={redo} disabled={future.length === 0} title="Redo (Ctrl+Shift+Z)">
+            <Glyph name="redo" />
+          </button>
+        </div>
+
+        <div className="studio-title-wrap">
+          <input
+            ref={titleRef}
+            className="studio-title-input"
+            value={titleDraft}
+            onChange={(event) => setTitleDraft(event.target.value)}
+            onBlur={() => void renameDocument()}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+            placeholder="Untitled design"
+            spellCheck={false}
+            aria-label="Design title"
+          />
+          <span className="studio-title-meta">
+            {doc ? `${doc.width} × ${doc.height}` : 'No design'} {page ? `· ${page.name}` : ''}
+          </span>
+        </div>
+
+        <div className="studio-toolbar-group">
+          <button className="studio-tool" onClick={() => zoomBy(0.9)} title="Zoom out">
+            <Glyph name="zoomOut" />
+          </button>
+          <button className="studio-zoom-label" onClick={fitToScreen} title="Fit to screen (Ctrl+0)">
+            {Math.round(zoom * 100)}%
+          </button>
+          <button className="studio-tool" onClick={() => zoomBy(1.1)} title="Zoom in">
+            <Glyph name="zoomIn" />
+          </button>
+          <button className="studio-tool" onClick={fitToScreen} title="Fit to screen (Ctrl+0)">
+            <Glyph name="fit" />
+          </button>
+          <span className="studio-toolbar-divider" />
+          <button className="studio-tool" onClick={() => void addImage()} title="Add image from URL">
+            <Glyph name="image" />
+          </button>
+          <button
+            className="studio-tool"
+            onClick={() => setHtmlOpen(true)}
+            title="Convert HTML into editable layers"
+          >
+            <Glyph name="code" />
+          </button>
+          <button
+            className={`studio-tool ${live.session ? 'live' : ''}`}
+            onClick={() => setShareOpen(true)}
+            title="Share or join a live session"
+          >
+            <Glyph name="share" />
+          </button>
+          <button
+            className="studio-tool"
+            onClick={() => void exportPng()}
+            title="Export PNG"
+            disabled={busy === 'png' || !doc}
+          >
+            <Icon name="download" size={15} />
+          </button>
+          <button
+            className={`studio-tool ${showLeft ? 'active' : ''}`}
+            onClick={() => setShowLeft((value) => !value)}
+            title="Toggle left panel"
+            aria-pressed={showLeft}
+          >
+            <Icon name="panel" size={15} />
+          </button>
+          <button
+            className={`studio-tool ${showRight ? 'active' : ''}`}
+            onClick={() => setShowRight((value) => !value)}
+            title="Toggle inspector"
+            aria-pressed={showRight}
+          >
+            <Icon name="layout" size={15} />
+          </button>
+        </div>
+      </div>
+
+      <div className="studio-layout">
+        {showLeft && (
+          <aside className="studio-sidebar design-sidebar">
+            <div className="studio-panel-section">
+              <div className="studio-panel-head">
+                <span>Designs</span>
+                <button className="icon-btn" onClick={() => void createDocument()} title="New design" disabled={busy === 'create'}>
+                  <Icon name="plus" size={13} />
+                </button>
+              </div>
+              <div className="studio-doc-list">
+                {(state?.documents || []).map((entry) => (
+                  <div
+                    key={entry.id}
+                    className={`studio-doc-row ${entry.id === doc?.id ? 'active' : ''}`}
+                    onClick={() => void selectDocument(entry.id)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') void selectDocument(entry.id)
+                    }}
+                  >
+                    <span
+                      className="studio-doc-thumb"
+                      style={{
+                        background: entry.pages[0]?.background || '#15171d',
+                      }}
+                    >
+                      <span className="studio-doc-thumb-bar" />
+                      <span className="studio-doc-thumb-block" />
+                    </span>
+                    <span className="studio-doc-copy">
+                      <strong>{entry.title}</strong>
+                      <small>
+                        {entry.width}×{entry.height} · {entry.pages.reduce((sum, item) => sum + item.nodes.length, 0)} layers
+                      </small>
+                    </span>
+                    <span className="studio-row-actions">
+                      <button
+                        className="studio-mini-btn"
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          void duplicateDocument(entry.id)
+                        }}
+                        title="Duplicate design"
+                      >
+                        <Glyph name="copy" size={12} />
+                      </button>
+                      <button
+                        className="studio-mini-btn danger"
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          void deleteDocument(entry.id, entry.title)
+                        }}
+                        title="Delete design"
+                      >
+                        <Glyph name="trash" size={12} />
+                      </button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {doc && (
+              <div className="studio-panel-section">
+                <div className="studio-panel-head">
+                  <span>Pages</span>
+                  <button className="icon-btn" onClick={() => void addPage()} title="Add page">
+                    <Icon name="plus" size={13} />
+                  </button>
+                </div>
+                <div className="studio-page-list">
+                  {doc.pages.map((entry, index) => (
+                    <button
+                      key={entry.id}
+                      className={`studio-page-row ${entry.id === doc.activePageId ? 'active' : ''}`}
+                      onClick={() => void switchPage(entry.id)}
+                    >
+                      <span className="studio-page-num">{index + 1}</span>
+                      <span className="studio-page-name">{entry.name}</span>
+                      {doc.pages.length > 1 && (
+                        <span
+                          className="studio-mini-btn"
+                          role="button"
+                          tabIndex={-1}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            void deletePage(entry.id)
+                          }}
+                          title="Delete page"
+                        >
+                          <Glyph name="close" size={11} />
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="studio-panel-section studio-layers-section">
+              <div className="studio-panel-head">
+                <span>Layers</span>
+                <small>{layerCount}</small>
+              </div>
+              <div className="studio-layer-list">
+                {page &&
+                  [...page.nodes].reverse().map((node) => (
+                    <div
+                      key={node.id}
+                      className={`studio-layer-row ${selected.includes(node.id) ? 'active' : ''} ${
+                        node.visible ? '' : 'is-hidden'
+                      }`}
+                      onClick={(event) => {
+                        if (event.shiftKey) {
+                          setSelected((current) =>
+                            current.includes(node.id)
+                              ? current.filter((id) => id !== node.id)
+                              : [...current, node.id]
+                          )
+                        } else {
+                          setSelected([node.id])
+                        }
+                        setInspectorTab('design')
+                      }}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') setSelected([node.id])
+                      }}
+                    >
+                      <span className="studio-layer-type">
+                        <Glyph name={node.type} size={12} />
+                      </span>
+                      <span className="studio-layer-name" title={node.name}>
+                        {node.name}
+                      </span>
+                      <button
+                        className="studio-mini-btn"
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          toggleNode(node, { visible: !node.visible })
+                        }}
+                        title={node.visible ? 'Hide layer' : 'Show layer'}
+                      >
+                        <EyeGlyph off={!node.visible} />
+                      </button>
+                      <button
+                        className="studio-mini-btn"
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          toggleNode(node, { locked: !node.locked })
+                        }}
+                        title={node.locked ? 'Unlock layer' : 'Lock layer'}
+                      >
+                        <LockGlyph open={!node.locked} />
+                      </button>
+                    </div>
+                  ))}
+                {page && page.nodes.length === 0 && (
+                  <p className="studio-empty-note">Pick a shape and drag on the artboard to add the first layer.</p>
+                )}
+              </div>
+            </div>
+          </aside>
+        )}
+
+        <div className="design-canvas-wrap">
+          <div
+            className={`design-canvas ${tool === 'hand' || spaceDownRef.current ? 'is-panning' : ''}`}
+            ref={viewportRef}
+            onPointerDown={onViewportPointerDown}
+            onPointerMove={onCanvasPointerMove}
+            style={{ touchAction: 'none' }}
+          >
+            {doc && page ? (
+              <div
+                className="design-world"
+                style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+              >
+                <div
+                  ref={artboardRef}
+                  className="design-artboard"
+                  style={{
+                    width: doc.width,
+                    height: doc.height,
+                    background: page.background,
+                  }}
+                >
+                  {page.nodes.map((node) => (
+                    <div
+                      key={node.id}
+                      data-node-id={node.id}
+                      className={`design-node design-node-${node.type} ${node.locked ? 'is-locked' : ''}`}
+                      style={nodeStyle(node)}
+                      onPointerDown={(event) => onNodePointerDown(event, node)}
+                      onDoubleClick={(event) => {
+                        if (node.type !== 'text') return
+                        event.stopPropagation()
+                        startEditing(node)
+                      }}
+                    >
+                      {node.type === 'image' ? (
+                        node.src ? (
+                          <img
+                            src={node.src}
+                            alt={node.name}
+                            draggable={false}
+                            style={{
+                              width: '100%',
+                              height: '100%',
+                              objectFit: node.objectFit || 'cover',
+                              display: 'block',
+                              borderRadius: 'inherit',
+                              pointerEvents: 'none',
+                              userSelect: 'none',
+                            }}
+                          />
+                        ) : (
+                          <span className="design-image-placeholder">
+                            <Icon name="layout" size={18} /> Image
+                          </span>
+                        )
+                      ) : (
+                        node.text
+                      )}
+                    </div>
+                  ))}
+
+                  {selectedNodes.map((node) => (
+                    <div
+                      key={`selection-${node.id}`}
+                      className="design-selection"
+                      style={{
+                        left: node.x,
+                        top: node.y,
+                        width: node.width,
+                        height: node.height,
+                        transform: node.rotation ? `rotate(${node.rotation}deg)` : undefined,
+                        borderWidth: Math.max(0.6, 1.2 / zoom),
+                      }}
+                    >
+                      {selectedNodes.length === 1 &&
+                        !node.locked &&
+                        HANDLES.map((handle) => (
+                          <span
+                            key={handle.dir}
+                            data-handle={handle.dir}
+                            className="design-handle"
+                            style={{
+                              left: `${handle.x * 100}%`,
+                              top: `${handle.y * 100}%`,
+                              width: Math.max(5, 9 / zoom),
+                              height: Math.max(5, 9 / zoom),
+                              cursor: handle.cursor,
+                            }}
+                            onPointerDown={(event) => startResize(event, node, handle.dir)}
+                          />
+                        ))}
+                    </div>
+                  ))}
+
+                  {draft && (
+                    <div
+                      className="design-draft"
+                      style={{
+                        left: draft.x,
+                        top: draft.y,
+                        width: draft.width,
+                        height: draft.height,
+                        borderWidth: Math.max(0.5, 1 / zoom),
+                      }}
+                    />
+                  )}
+
+                  {editingNode && (
+                    <textarea
+                      className="design-text-editor"
+                      style={{
+                        left: editingNode.x,
+                        top: editingNode.y,
+                        width: Math.max(60, editingNode.width),
+                        height: Math.max(32, editingNode.height),
+                        fontFamily: editingNode.fontFamily,
+                        fontSize: editingNode.fontSize,
+                        fontWeight: editingNode.fontWeight,
+                        lineHeight: editingNode.lineHeight,
+                        letterSpacing: editingNode.letterSpacing,
+                        color: editingNode.color,
+                        textAlign: editingNode.textAlign,
+                        transform: editingNode.rotation ? `rotate(${editingNode.rotation}deg)` : undefined,
+                      }}
+                      value={editingText}
+                      onChange={(event) => {
+                        setEditingText(event.target.value)
+                        editingTextRef.current = event.target.value
+                      }}
+                      onBlur={() => commitText()}
+                      onKeyDown={(event) => {
+                        if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                          event.preventDefault()
+                          commitText()
+                        }
+                        if (event.key === 'Escape') {
+                          event.preventDefault()
+                          cancelText()
+                        }
+                        event.stopPropagation()
+                      }}
+                      autoFocus
+                      spellCheck={false}
+                    />
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="studio-canvas-empty">
+                <span className="studio-canvas-empty-mark">
+                  <Glyph name="frame" size={28} />
+                </span>
+                <strong>{loading ? 'Opening Studio…' : 'No design open'}</strong>
+                <p>Create a blank artboard or describe a screen to Ariadne in the AI panel.</p>
+                <button className="primary-btn small" onClick={() => void createDocument()}>
+                  <Icon name="plus" size={13} /> New design
+                </button>
+              </div>
+            )}
+
+            <div className="design-cursors">
+              {cursorList.map((cursor) => (
+                <div
+                  key={cursor.clientId}
+                  className="design-cursor"
+                  style={{
+                    left: pan.x + cursor.x * zoom,
+                    top: pan.y + cursor.y * zoom,
+                    color: cursor.color,
+                  }}
+                >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M4 2l16 9-7 1.5L9 21z" />
+                  </svg>
+                  <span style={{ background: cursor.color }}>{cursor.name}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="design-status">
+            <span>{doc ? `${layerCount} layers` : 'No design'}</span>
+            {selected.length > 0 && (
+              <span>
+                {selected.length} selected · X {Math.round(selectedNodes[0]?.x || 0)} Y {Math.round(selectedNodes[0]?.y || 0)}
+              </span>
+            )}
+            <span className="studio-status-spacer" />
+            {live.session && (
+              <button className="studio-live-chip" onClick={() => setShareOpen(true)}>
+                <span className="studio-live-pulse" />
+                {live.hosting ? 'Hosting' : 'Live'} · {live.participants.length}
+              </button>
+            )}
+            {busy && <span className="studio-status-busy">{busy === 'ai' ? 'Designing…' : busy === 'png' ? 'Exporting…' : 'Working…'}</span>}
+            <span>{Math.round(zoom * 100)}%</span>
+          </div>
+        </div>
+
+        {showRight && (
+          <aside className="studio-inspector">
+            <div className="studio-tabs">
+              <button className={inspectorTab === 'design' ? 'active' : ''} onClick={() => setInspectorTab('design')}>
+                Properties
+              </button>
+              <button className={inspectorTab === 'ai' ? 'active' : ''} onClick={() => setInspectorTab('ai')}>
+                <Glyph name="sparkle" size={12} /> AI
+              </button>
+            </div>
+
+            {inspectorTab === 'design' ? (
+              <div className="studio-inspector-body">
+                {selectedNode ? (
+                  <>
+                    <div className="studio-inspector-title">
+                      <span className="studio-layer-type">
+                        <Glyph name={selectedNode.type} size={13} />
+                      </span>
+                      <input
+                        value={selectedNode.name}
+                        onChange={(event) => updateSelected({ name: event.target.value })}
+                        onBlur={flushInspector}
+                        aria-label="Layer name"
+                      />
+                      <button
+                        className="studio-mini-btn"
+                        onClick={() => toggleNode(selectedNode, { locked: !selectedNode.locked })}
+                        title={selectedNode.locked ? 'Unlock' : 'Lock'}
+                      >
+                        <LockGlyph open={!selectedNode.locked} />
+                      </button>
+                      <button
+                        className="studio-mini-btn"
+                        onClick={() => toggleNode(selectedNode, { visible: !selectedNode.visible })}
+                        title={selectedNode.visible ? 'Hide' : 'Show'}
+                      >
+                        <EyeGlyph off={!selectedNode.visible} />
+                      </button>
+                    </div>
+
+                    <div className="studio-field-grid">
+                      <NumberField
+                        label="X"
+                        value={selectedNode.x}
+                        onChange={(value) => updateSelected({ x: value })}
+                        onCommit={flushInspector}
+                      />
+                      <NumberField
+                        label="Y"
+                        value={selectedNode.y}
+                        onChange={(value) => updateSelected({ y: value })}
+                        onCommit={flushInspector}
+                      />
+                      <NumberField
+                        label="W"
+                        value={selectedNode.width}
+                        min={1}
+                        onChange={(value) => updateSelected({ width: Math.max(1, value) })}
+                        onCommit={flushInspector}
+                      />
+                      <NumberField
+                        label="H"
+                        value={selectedNode.height}
+                        min={1}
+                        onChange={(value) => updateSelected({ height: Math.max(1, value) })}
+                        onCommit={flushInspector}
+                      />
+                      <NumberField
+                        label="Rotate"
+                        value={selectedNode.rotation}
+                        onChange={(value) => updateSelected({ rotation: value })}
+                        onCommit={flushInspector}
+                      />
+                      <NumberField
+                        label="Radius"
+                        value={selectedNode.radius}
+                        min={0}
+                        onChange={(value) => updateSelected({ radius: value })}
+                        onCommit={flushInspector}
+                      />
+                    </div>
+
+                    <ColorField
+                      label="Fill"
+                      value={selectedNode.fill}
+                      onChange={(value) => updateSelected({ fill: value })}
+                      onCommit={flushInspector}
+                    />
+                    <ColorField
+                      label="Stroke"
+                      value={selectedNode.stroke}
+                      onChange={(value) => updateSelected({ stroke: value })}
+                      onCommit={flushInspector}
+                    />
+                    <div className="studio-field-grid">
+                      <NumberField
+                        label="Stroke W"
+                        value={selectedNode.strokeWidth}
+                        min={0}
+                        onChange={(value) => updateSelected({ strokeWidth: value })}
+                        onCommit={flushInspector}
+                      />
+                      <NumberField
+                        label="Opacity"
+                        value={Math.round(selectedNode.opacity * 100)}
+                        min={0}
+                        max={100}
+                        onChange={(value) => updateSelected({ opacity: clamp(value / 100, 0, 1) })}
+                        onCommit={flushInspector}
+                      />
+                    </div>
+
+                    {selectedNode.type === 'text' && (
+                      <>
+                        <label className="studio-field">
+                          <span>Text</span>
+                          <textarea
+                            rows={4}
+                            value={selectedNode.text || ''}
+                            onChange={(event) => updateSelected({ text: event.target.value })}
+                            onBlur={flushInspector}
+                          />
+                        </label>
+                        <div className="studio-field-grid">
+                          <NumberField
+                            label="Size"
+                            value={selectedNode.fontSize || 16}
+                            min={5}
+                            onChange={(value) => updateSelected({ fontSize: value })}
+                            onCommit={flushInspector}
+                          />
+                          <NumberField
+                            label="Line"
+                            value={selectedNode.lineHeight || 1.4}
+                            step={0.05}
+                            onChange={(value) => updateSelected({ lineHeight: value })}
+                            onCommit={flushInspector}
+                          />
+                          <NumberField
+                            label="Weight"
+                            value={selectedNode.fontWeight || 400}
+                            step={50}
+                            min={100}
+                            max={900}
+                            onChange={(value) => updateSelected({ fontWeight: value })}
+                            onCommit={flushInspector}
+                          />
+                          <NumberField
+                            label="Tracking"
+                            value={selectedNode.letterSpacing || 0}
+                            step={0.2}
+                            onChange={(value) => updateSelected({ letterSpacing: value })}
+                            onCommit={flushInspector}
+                          />
+                        </div>
+                        <div className="studio-segmented">
+                          {(['left', 'center', 'right'] as const).map((value) => (
+                            <button
+                              key={value}
+                              className={selectedNode.textAlign === value ? 'active' : ''}
+                              onClick={() => updateSelected({ textAlign: value })}
+                            >
+                              {value === 'left' ? 'Left' : value === 'center' ? 'Center' : 'Right'}
+                            </button>
+                          ))}
+                        </div>
+                        <ColorField
+                          label="Text colour"
+                          value={selectedNode.color || '#e6e8eb'}
+                          onChange={(value) => updateSelected({ color: value })}
+                          onCommit={flushInspector}
+                        />
+                      </>
+                    )}
+
+                    {selectedNode.type === 'image' && (
+                      <>
+                        <label className="studio-field">
+                          <span>Image URL</span>
+                          <input
+                            value={selectedNode.src || ''}
+                            onChange={(event) => updateSelected({ src: event.target.value })}
+                            onBlur={flushInspector}
+                            spellCheck={false}
+                          />
+                        </label>
+                        <div className="studio-segmented">
+                          {(['cover', 'contain', 'fill'] as const).map((value) => (
+                            <button
+                              key={value}
+                              className={selectedNode.objectFit === value ? 'active' : ''}
+                              onClick={() => updateSelected({ objectFit: value })}
+                            >
+                              {value}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
+
+                    <label className="studio-check-row">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(selectedNode.shadow)}
+                        onChange={(event) =>
+                          updateSelected({
+                            shadow: event.target.checked
+                              ? { x: 0, y: 18, blur: 48, spread: -12, color: 'rgba(0,0,0,0.45)' }
+                              : null,
+                          })
+                        }
+                      />
+                      <span>Soft drop shadow</span>
+                    </label>
+
+                    <div className="studio-inspector-actions">
+                      <button
+                        className="secondary-btn small"
+                        onClick={() => {
+                          void applyOps([{ op: 'duplicate', id: selectedNode.id }])
+                        }}
+                      >
+                        <Glyph name="copy" size={12} /> Duplicate
+                      </button>
+                      <button className="secondary-btn small danger" onClick={deleteSelected}>
+                        <Glyph name="trash" size={12} /> Delete
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="studio-panel-head">
+                      <span>Artboard</span>
+                      <small>{page?.name}</small>
+                    </div>
+                    <div className="studio-field-grid">
+                      <NumberField
+                        label="Width"
+                        value={doc?.width || 1440}
+                        min={240}
+                        max={6000}
+                        onChange={(value) => {
+                          if (!doc) return
+                          previewNodes([])
+                          setDoc({ ...doc, width: value })
+                        }}
+                        onCommit={() => {
+                          if (!doc) return
+                          const width = clamp(docRef.current?.width || doc.width, 240, 6000)
+                          const height = clamp(docRef.current?.height || doc.height, 240, 6000)
+                          void applyOps([{ op: 'size', width, height }])
+                        }}
+                      />
+                      <NumberField
+                        label="Height"
+                        value={doc?.height || 1024}
+                        min={240}
+                        max={6000}
+                        onChange={(value) => {
+                          if (!doc) return
+                          setDoc({ ...doc, height: value })
+                        }}
+                        onCommit={() => {
+                          if (!doc) return
+                          const width = clamp(docRef.current?.width || doc.width, 240, 6000)
+                          const height = clamp(docRef.current?.height || doc.height, 240, 6000)
+                          void applyOps([{ op: 'size', width, height }])
+                        }}
+                      />
+                    </div>
+                    {page && (
+                      <ColorField
+                        label="Background"
+                        value={page.background}
+                        onChange={(value) => {
+                          if (!docRef.current) return
+                          setDoc((current) => {
+                            if (!current) return current
+                            return {
+                              ...current,
+                              pages: current.pages.map((entry) =>
+                                entry.id === current.activePageId ? { ...entry, background: value } : entry
+                              ),
+                            }
+                          })
+                        }}
+                        onCommit={() => {
+                          const background = page.background
+                          void applyOps([{ op: 'background', background }])
+                        }}
+                      />
+                    )}
+                    <div className="studio-empty-note">
+                      Select a layer to edit its geometry and style. Hold <kbd>Space</kbd> to pan, <kbd>Ctrl</kbd> +
+                      wheel to zoom. The agent edits the same layers you see here.
+                    </div>
+                    <div className="studio-inspector-actions">
+                      <button className="secondary-btn small" onClick={() => void addPage()}>
+                        <Icon name="plus" size={12} /> Add page
+                      </button>
+                      <button className="secondary-btn small" onClick={fitToScreen}>
+                        <Glyph name="fit" size={12} /> Fit view
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div className="studio-inspector-body">
+                <div className="studio-ai-head">
+                  <span className="studio-ai-orb">
+                    <Glyph name="sparkle" size={16} />
+                  </span>
+                  <div>
+                    <strong>Describe a screen</strong>
+                    <span>Ariadne builds real, editable layers.</span>
+                  </div>
+                </div>
+                <div className="studio-segmented">
+                  <button className={aiPreset === 'desktop' ? 'active' : ''} onClick={() => setAiPreset('desktop')}>
+                    Desktop
+                  </button>
+                  <button className={aiPreset === 'mobile' ? 'active' : ''} onClick={() => setAiPreset('mobile')}>
+                    Mobile
+                  </button>
+                  <button className={aiPreset === 'square' ? 'active' : ''} onClick={() => setAiPreset('square')}>
+                    Square
+                  </button>
+                </div>
+                <label className="studio-field">
+                  <span>Prompt</span>
+                  <textarea
+                    rows={5}
+                    value={prompt}
+                    onChange={(event) => setPrompt(event.target.value)}
+                    placeholder="A calm analytics dashboard for a climate startup, dark mode, one accent colour…"
+                  />
+                </label>
+                <button className="primary-btn small studio-wide-btn" onClick={() => void generateDesign()} disabled={busy === 'ai'}>
+                  <Glyph name="sparkle" size={13} /> {busy === 'ai' ? 'Designing…' : 'Generate canvas'}
+                </button>
+                <p className="studio-hint">
+                  The model returns HTML and Ariadne converts it into frames, text and shapes. With no provider
+                  configured, the local layout engine takes over.
+                </p>
+
+                <div className="studio-inspector-divider" />
+                <div className="studio-panel-head">
+                  <span>Bring your own design</span>
+                </div>
+                <button className="secondary-btn small studio-wide-btn" onClick={() => setHtmlOpen(true)}>
+                  <Glyph name="code" size={13} /> Import HTML as layers
+                </button>
+                <p className="studio-hint">Paste a landing page or component. CSS is mapped to fills, type and layout.</p>
+
+                <div className="studio-inspector-divider" />
+                <button className="secondary-btn small studio-wide-btn" onClick={() => onPageChange('ai')}>
+                  <Icon name="sparkle" size={13} /> Ask the agent in Research
+                </button>
+                <p className="studio-hint">
+                  Agent tools such as <code>design_create</code> and <code>design_apply</code> change this canvas live.
+                </p>
+              </div>
+            )}
+          </aside>
+        )}
+      </div>
+
+      {htmlOpen && (
+        <StudioModal
+          title="Import HTML"
+          subtitle="Ariadne converts markup and CSS into real layers."
+          onClose={() => setHtmlOpen(false)}
+          wide
+          footer={
+            <>
+              <button className="text-btn" onClick={() => setHtmlOpen(false)}>
+                Cancel
+              </button>
+              <button
+                className="primary-btn small"
+                onClick={() => void importHtml()}
+                disabled={!htmlText.trim() || busy === 'html'}
+              >
+                {busy === 'html' ? 'Converting…' : 'Convert to layers'}
+              </button>
+            </>
+          }
+        >
+          <label className="studio-field">
+            <span>Name</span>
+            <input value={htmlTitle} onChange={(event) => setHtmlTitle(event.target.value)} />
+          </label>
+          <label className="studio-field">
+            <span>HTML</span>
+            <textarea
+              className="studio-code-area"
+              rows={14}
+              value={htmlText}
+              onChange={(event) => setHtmlText(event.target.value)}
+              placeholder={'<section style="padding:80px;background:#0b0d12">…</section>'}
+              spellCheck={false}
+            />
+          </label>
+          <label className="studio-check-row">
+            <input type="checkbox" checked={htmlReplace} onChange={(event) => setHtmlReplace(event.target.checked)} />
+            <span>Replace the current design instead of creating a new one</span>
+          </label>
+        </StudioModal>
+      )}
+
+      {shareOpen && (
+        <ShareDialog controller={live} kind="design" onClose={() => setShareOpen(false)} notify={notify} />
+      )}
+    </div>
+  )
+}
