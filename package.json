@@ -1,6 +1,6 @@
 {
   "name": "ariadne-browser",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "AI-native desktop browser with cross-tab intelligence and autonomous agent runtime",
   "author": "Ariadne Team",
   "main": "dist/main/index.js",
@@ -8,6 +8,7 @@
   "scripts": {
     "dev": "npm run build:electron && electron .",
     "build": "npm run build:electron && npm run build:renderer",
+    "dist:win": "npm run build && electron-builder --win nsis",
     "start": "electron .",
     "build:electron": "tsc --project tsconfig.main.json && tsc --project tsconfig.preload.json && node scripts/copy-assets.js",
     "build:renderer": "vite build",

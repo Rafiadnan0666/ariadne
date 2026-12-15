@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="#whats-new-in-051"><strong>What's New in 0.5.1</strong></a> ·
   <a href="#whats-new-in-050"><strong>What's New in 0.5.0</strong></a> ·
   <a href="#whats-new-in-041"><strong>What's New in 0.4.1</strong></a> ·
   <a href="#whats-new-in-040"><strong>What's New in 0.4.0</strong></a> ·
@@ -28,8 +29,36 @@ Ariadne is a desktop browser built with Electron, React and TypeScript. The brow
 
 **What it is:** an Electron web browser with multi-tab/split-view browsing, a local AI chat sidebar, optional browser-agent actions, RAG over pages, a research workspace, a Figma-style design canvas and a Word-compatible document editor (Ariadne Studio). AI features require a configured provider for model-driven generation; the design and document engines also ship deterministic local fallbacks. Google support detects browser-signed-in email and associates local Ariadne settings profiles; it is not Google OAuth or account switching.
 
-**Build installer:** `npm run build` then `npx electron-builder --win nsis`. Output: `dist-electron/Ariadne Browser Setup 0.5.0.exe`.  
+**Build installer:** `npm run dist:win` (builds the app, then packages NSIS). Output: `dist-electron/Ariadne Browser Setup 0.5.1.exe`.  
 **Repo:** https://github.com/Rafiadnan0666/ariadne
+
+---
+
+## What's New in 0.5.1
+
+Version 0.5.1 makes Studio AI edit what you selected instead of spawning a new page/document per prompt, finishes the DOCX and image workflows, and removes the startup log spam and delay from unreachable providers.
+
+### Block-Anchored AI Editing (Copilot-Style)
+
+- **Docs:** Select any block — paragraph, heading, list item, table or image — and an anchored improve bar appears right at the block. Type an instruction ("shorter", "make this a heading", "recolour the table") and the change applies to that block in place. Entry points: the block improve bar, inspector, context menu, slash menu, and table/image tools.
+- **Design:** The AI tab is **This page | New page | New design** (default: *This page*) with a target chip and quick-action chips. "Revise this page" applies validated JSON operations to the current page and selection — layout, colour, style and copy changes land on the existing page, not a fresh canvas.
+- The old behaviour — a brand-new design/document on every prompt — now only happens when you explicitly pick **New page**, **New design** or **New document**.
+
+### Image Break Down Into Layers
+
+- Select an image layer → **Break down into layers** (inspector or context menu). A vision model separates the image into editable pieces: a full-bleed background rect (carrying the dominant colour) plus text and shape layers at their original positions, scales and typography. Everything stays editable in the layers panel afterwards.
+
+### DOCX Completeness
+
+- **Table blocks are AI-improvable** like every other block (the block → Markdown → AI → blocks round trip covers tables with pipe-escaped cells, headings, lists, images and dividers).
+- **Open and edit an existing `.docx`, then save straight back over the original file** from the toolbar (shown when the document has an original path). Re-importing the same file no longer creates duplicates.
+- Typing is debounced (320 ms) before it hits the store, structural edits flush cleanly, and pending patches flush on unmount/quit — no more lag or lost keystrokes while editing large documents.
+
+### Startup & Provider Responsiveness
+
+- Capability detection is deduplicated in-flight, cached for 5 minutes on success, and **backs off for 30 minutes after a failure** (persisted per provider). Unreachable endpoints now log one quiet line instead of repeating `[Registry] Capability detection failed … ECONNREFUSED` on every run.
+- Provider initialization and health checks run in parallel, the window no longer waits for AI init, and local Ollama/LM Studio auto-detection is parallel too — first paint is no longer gated on dead endpoints.
+- Builds/tests for this release: `npm run typecheck`, ESLint (0 errors on touched files), **97/97 unit tests**, `npm run build`, and the NSIS installer all pass.
 
 ---
 
@@ -74,7 +103,7 @@ Version 0.5.0 fixes rendering on heavy sites and turns agent research into a sin
 - Screenshot capture retries empty or unavailable compositor surfaces, then falls back to Chromium DevTools capture for background tabs.
 - Verification run: **30/30 agent tools** executed through renderer IPC with individual screenshots; **14/14** continuous multi-tab workflow checks passed (open two tabs, switch, type, click, find, highlight, screenshot); **2/2** real approval-panel checks passed (allow and deny); **3/3** live model-driven agent scenarios passed; **8/8** AI sidebar/tab-strip dock checks passed across left, right, top and bottom. Motion and reduced-motion checks passed.
 - Evidence: gitignored `e2e-artifacts/latest/report.json` and `e2e-artifacts/latest/gallery.html` (tool screenshots in `tool-screenshots/`, workflow, approvals, scenarios and positions).
-- Tests: **72/72** unit tests passed; `npm run typecheck` and `npm run build` passed. Model smoke used local Ollama `ariadne-verify:latest`; deterministic search/research checks used the local fixture. Live public search remains nondeterministic.
+- Tests (0.5.0 run): **72/72** unit tests passed; `npm run typecheck` and `npm run build` passed. Model smoke used local Ollama `ariadne-verify:latest`; deterministic search/research checks used the local fixture. Live public search remains nondeterministic. (Current suite: **97/97** — see 0.5.1.)
 
 ---
 
@@ -88,6 +117,8 @@ Open Studio from the layers icon in the toolbar (or navigate to `ariadne://desig
 - Layers panel (visibility, lock, reorder, rename), pages, artboard size/background, inspector for geometry, fill, stroke, radius, opacity, rotation, shadow and text typography.
 - **HTML → design pipeline:** paste or generate self-contained HTML and it converts into real editable layers (frames, text, shapes, images), not a flattened screenshot. The agent has the same `design_from_html` tool.
 - **AI design generation:** describe a screen and the configured model returns HTML that is converted to editable layers. With no model configured (or if the model fails), a deterministic local layout engine builds the canvas from the prompt instead.
+- **Revise in place:** the AI tab's **This page | New page | New design** segmented control (default *This page*) decides scope. *This page* sends the current page (or selected layer) to the model and applies validated operations — restyle, recolour, relayout, rewrite text — to the same page. Quick-action chips cover common asks like "fix alignment" and "darken palette".
+- **Image break down:** *Break down into layers* on an image layer runs a vision model that reconstructs the artwork as a background fill plus separate editable text/shape layers (requires a vision-capable model).
 - Export the active page as a 2× PNG.
 
 ### Documents (`ariadne://docs`)
@@ -96,6 +127,8 @@ Open Studio from the layers icon in the toolbar (or navigate to `ariadne://desig
 - Page setup (US Letter / A4, margins), outline panel, word count, autosave, undo/redo, Enter-to-split and Backspace-to-merge block editing.
 - **Real DOCX round-trip:** import existing `.docx` files (headings, genuine Word list numbering, tables, images, links, page breaks) and export `.docx` files that Word, LibreOffice, Pages and Google Docs open with correct styles, lists, tables and footer page numbers. Every edit also updates an automatic `.docx` mirror in the Ariadne documents folder.
 - **AI writing:** describe a document and the configured model drafts finished Markdown prose that becomes editable blocks; a structured local draft is the fallback when no model is available.
+- **Block-anchored AI improve:** select a block (including tables and image captions) and use the anchored improve bar, inspector, context menu or slash menu to rewrite/restyle just that block in place. The AI panel offers **This block | This document | New document** — editing in place is the default.
+- **Save over original:** documents imported from a `.docx` show a save-over-original action that writes edits back to the source file; importing the same file again reuses the existing document instead of duplicating it.
 
 ### Live collaboration
 
@@ -434,10 +467,9 @@ For development: `npm run dev` rebuilds Electron side and launches.
 
 ### Package Windows Installer
 ```bash
-npm run build
-npx electron-builder --win --x64
+npm run dist:win
 ```
-Output: `dist-electron/Ariadne Browser Setup 0.5.0.exe` (or current version)  
+Output: `dist-electron/Ariadne Browser Setup 0.5.1.exe` (or current version)  
 Code signing not configured — Windows shows unknown publisher warning.
 
 ### AI Setup
@@ -573,7 +605,7 @@ Unit tests and selected Electron flows are verified. Do not treat the full tool 
 
 ### Unit Tests
 ```bash
-npm test                 # 72 tests: context pipeline, retrieval, tool-call recovery, agent loop, provider adapters
+npm test                 # 97 tests: context pipeline, retrieval, tool-call recovery, agent loop, provider adapters, Studio block conversion, image break-down
 ```
 
 ### Electron E2E Agent Harness
@@ -587,7 +619,7 @@ Latest local run (`richardyoung/frognano-4b-2609:Q6_K`):
 - **Approvals:** every approval-gated tool emitted the expected approval event; export used HTML and completed.
 - **External dependency:** `search` and `research` queried live Wikipedia; their data/results are not deterministic.
 - **Report:** `C:\Users\BRAVO\AppData\Local\Temp\opencode\ariadne-tools-e2e3\report.json`.
-- **Checks:** `npm run typecheck`, `npm test` (72/72), and `npm run build` passed.
+- **Checks:** `npm run typecheck`, `npm test` (97/97 in current suite; 72/72 at 0.5.0), and `npm run build` passed.
 
 This deterministic pass covers every registered tool through renderer IPC; it is not a substitute for deterministic external search data or broader cross-platform UI testing.
 
