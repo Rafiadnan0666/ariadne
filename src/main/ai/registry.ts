@@ -29,6 +29,12 @@ import {
   AgentToolContext,
 } from './agent-tools';
 import {
+  SWARM_SUBAGENT_TOOLS,
+  buildSubagentMessages,
+  normalizeSwarmTasks,
+  runSwarmTasks,
+} from './swarm';
+import {
   DEFAULT_AGENT_PERMISSIONS,
   FORM_APPROVAL_TOOLS,
   RESEARCH_APPROVAL_TOOLS,
@@ -39,7 +45,7 @@ import { researchStore } from '../research/store';
 import { designStore } from '../design/store';
 import { docsStore } from '../docs/store';
 import { personalityVault } from '../personality/vault';
-import { log } from '../safe-logger';
+import { log, describeError } from '../safe-logger';
 import {
   looksLikeUnparsedToolCall,
   mergeToolCalls,
@@ -96,6 +102,17 @@ If native tool calls are not available, make tool calls as one JSON object per l
 {"tool":"open_tabs","args":{"urls":["https://example.com"],"background":true}}
 After the tools run, results appear in the conversation. Continue with the next call or write the final answer. Never wrap calls in Markdown fences. Never invent tool names or parameters.`;
 
+/** Providers whose endpoint simply isn't there: log once, quietly, and back off. */
+const UNREACHABLE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'ECONNABORTED', 'EAI_AGAIN']);
+
+function errorCode(error: unknown): string | undefined {
+  const err = error as
+    | { code?: unknown; cause?: { code?: unknown; errors?: Array<{ code?: unknown }> } }
+    | null;
+  const nested = err?.cause?.errors?.[0]?.code ?? err?.cause?.code ?? err?.code;
+  return typeof nested === 'string' ? nested : undefined;
+}
+
 export class ProviderRegistry {
   private providers = new Map<string, ProviderAdapter>();
   private configs = new Map<string, ProviderConfig>();
@@ -109,19 +126,30 @@ export class ProviderRegistry {
   private usageHistory: ProviderUsage[] = [];
   private healthCache = new Map<string, ProviderHealth>();
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private capabilityProbe: Promise<void> | null = null;
   private activeRequestContext: ActiveRequestContext | null = null;
   private keyRotationIndex = new Map<string, number>(); // providerId -> current key index
 
+  /** Memoized so the constructor's background init and whenReady's init can't race and double-start every provider. */
   async initialize(): Promise<void> {
     if (this.initialized) return;
-    await this.loadConfigs();
-    await this.loadUsage();
-    for (const config of this.configs.values()) {
-      if (config.enabled) {
-        await this.startProvider(config);
-      }
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        await this.loadConfigs();
+        await this.loadUsage();
+        // Start providers concurrently: worst case is the slowest health check, not the sum.
+        await Promise.all(
+          [...this.configs.values()]
+            .filter((config) => config.enabled)
+            .map((config) => this.startProvider(config))
+        );
+        this.initialized = true;
+      })().finally(() => {
+        this.initPromise = null;
+      });
     }
-    this.initialized = true;
+    return this.initPromise;
   }
 
   private getRegistryPath(): string {
@@ -395,8 +423,8 @@ export class ProviderRegistry {
       const health = await provider.healthCheck();
       this.healthCache.set(config.id, health);
     } catch (error) {
-      log.error(`Failed to start provider ${config.id}:`, error);
-      this.healthCache.set(config.id, { healthy: false, error: String(error), lastChecked: Date.now() });
+      log.error(`Failed to start provider ${config.id}: ${describeError(error)}`);
+      this.healthCache.set(config.id, { healthy: false, error: describeError(error), lastChecked: Date.now() });
     }
   }
 
@@ -672,7 +700,7 @@ export class ProviderRegistry {
   async executeToolCall(
     toolCall: ToolCall,
     context: AgentToolContext
-  ): Promise<{ success: boolean; result?: unknown; error?: string; denied?: boolean }> {
+  ): Promise<{ success: boolean; result?: unknown; error?: string; denied?: boolean; requiresApproval?: boolean; preview?: string }> {
     const name = toolCall.function.name;
     let args: Record<string, unknown>;
     try {
@@ -684,6 +712,10 @@ export class ProviderRegistry {
     const permissions = context.permissions ?? DEFAULT_AGENT_PERMISSIONS;
     if (!permissions.enabled && name !== 'request_user_action') {
       return { success: false, denied: true, error: 'The agent is disabled in Settings → Agent.' };
+    }
+
+    if (context.allowedTools && !context.allowedTools.includes(name)) {
+      return { success: false, denied: true, error: `Tool ${name} is not available to this sub-agent.` };
     }
 
     const requiredFlag = TOOL_PERMISSION[name];
@@ -709,11 +741,130 @@ export class ProviderRegistry {
     }
 
     try {
+      if (name === 'swarm') {
+        return await this.executeSwarmTool(args, context);
+      }
       const result = await executeAgentTool(name, args, context);
-      return { success: result.success, result: result.result, error: result.error, denied: result.denied };
+      return { ...result };
     } catch (error) {
       return { success: false, error: String(error) };
     }
+  }
+
+  /**
+   * Run a swarm of focused sub-agents in parallel. Each sub-agent has its own
+   * short conversation, a restricted tool set and a small step budget; only
+   * its condensed result is returned to the parent, which keeps token usage
+   * down while independent research/writing subtasks finish faster.
+   */
+  private async executeSwarmTool(
+    args: Record<string, unknown>,
+    context: AgentToolContext
+  ): Promise<{ success: boolean; result?: unknown; error?: string; denied?: boolean }> {
+    if ((context.swarmDepth || 0) > 0) {
+      return { success: false, denied: true, error: 'Swarm cannot be started from inside a sub-agent.' };
+    }
+    const tasks = normalizeSwarmTasks(args.tasks);
+    if (tasks.length === 0) {
+      return { success: false, error: 'swarm requires at least one task with a title or prompt.' };
+    }
+    const modelId = context.activeModelId;
+    if (!modelId) {
+      return { success: false, error: 'swarm needs an active agent model. Run it from an agent session.' };
+    }
+    const modelInfo = await this.getModelById(modelId);
+    if (!modelInfo) {
+      return { success: false, error: `Model ${modelId} not found or provider not enabled` };
+    }
+
+    const allowedTools = SWARM_SUBAGENT_TOOLS.filter(
+      (name) => !context.allowedTools || context.allowedTools.includes(name)
+    );
+    let sessionContext = '';
+    try {
+      sessionContext = researchStore.getContext(context.sessionId, 1200);
+    } catch {
+      // A missing workspace should not stop the swarm.
+    }
+
+    const concurrency = args.maxConcurrency;
+    const tokenBudget = args.tokenBudget;
+    const maxStepsPerTask = args.maxStepsPerTask;
+    const run = await runSwarmTasks(
+      tasks,
+      async (task, _index, limits) => {
+        const subContext: AgentToolContext = {
+          ...context,
+          allowedTools,
+          swarmDepth: (context.swarmDepth || 0) + 1,
+          onSwarm: undefined,
+          activeModelId: modelId,
+        };
+        const response = await this.runAgentLoop(
+          {
+            model: modelId,
+            messages: buildSubagentMessages(task, sessionContext),
+            temperature: 0.4,
+          },
+          subContext,
+          () => undefined,
+          () => undefined,
+          limits.maxSteps
+        );
+        const rawContent = response.choices[0]?.message?.content;
+        const text =
+          typeof rawContent === 'string'
+            ? rawContent
+            : Array.isArray(rawContent)
+              ? rawContent
+                  .map((part) => (part.type === 'text' ? part.text : ''))
+                  .filter(Boolean)
+                  .join('\n')
+              : '';
+        return { text, usage: response.usage };
+      },
+      {
+        concurrency: typeof concurrency === 'number' ? concurrency : undefined,
+        tokenBudget: typeof tokenBudget === 'number' ? tokenBudget : undefined,
+        maxStepsPerTask: typeof maxStepsPerTask === 'number' ? maxStepsPerTask : undefined,
+        onEvent: (event) => {
+          try {
+            context.onSwarm?.(event);
+          } catch {
+            // Swarm progress updates are best-effort.
+          }
+        },
+      }
+    );
+
+    const result = {
+      count: tasks.length,
+      succeeded: run.succeeded,
+      failed: run.failed,
+      skipped: run.skipped,
+      budgetExceeded: run.budgetExceeded,
+      durationMs: run.durationMs,
+      usage: run.totalUsage,
+      tasks: run.results.map((entry) => ({
+        index: entry.index + 1,
+        title: entry.title,
+        success: entry.success,
+        summary: entry.summary,
+        error: entry.error,
+        usage: entry.usage,
+      })),
+      merged: run.merged,
+      note:
+        'Sub-agents ran in parallel in isolated contexts. Use the merged findings to finish the user request. Reuse results you already have instead of spawning another swarm for the same work.',
+    };
+    if (run.succeeded === 0) {
+      return {
+        success: false,
+        error: run.results[0]?.error || 'All swarm subtasks failed.',
+        result,
+      };
+    }
+    return { success: true, result };
   }
 
   /** Run agent loop: plan → execute → observe → repeat */
@@ -737,9 +888,16 @@ export class ProviderRegistry {
 
     const startTime = Date.now();
     let accumulatedUsage: TokenUsage | undefined;
-    let messages = [...request.messages];
+    const messages = [...request.messages];
     let steps = 0;
     const stepBudget = Math.max(1, Math.min(60, context.permissions?.maxSteps || maxSteps));
+    const isSubagent = (context.swarmDepth || 0) > 0;
+    // Swarm sub-agents only receive the tools allowed for parallel work.
+    const availableTools = context.allowedTools
+      ? AGENT_TOOLS.filter((tool) => context.allowedTools!.includes(tool.function.name))
+      : AGENT_TOOLS;
+    // executeToolCall reads the active model for model-backed pseudo-tools (swarm).
+    context.activeModelId = modelId;
 
     // Add the agent policy plus live workspace/personality context. The user
     // controls capabilities and approvals in Settings; the prompt explains the
@@ -810,6 +968,7 @@ AVAILABLE TOOLS — USE EXACT PARAMETER NAMES:
 - navigate({ "url": "https://..." }) — go to URL or search query in CURRENT tab only
 - search({ "query": "search terms" }) — search web, returns links + snippets directly
 - research({ "query": "topic", "maxSources": 4 }) — SEARCH + OPEN MULTIPLE TABS + READ EVERY PAGE in one call. Use this first for research, comparisons, papers and fact-checking
+- swarm({ "tasks": [{ "title": "short label", "prompt": "self-contained subtask" }, ...], "maxConcurrency": 3 }) — run independent subtasks in parallel with focused sub-agents that share research/workspace tools. Only its condensed results return to you, saving tokens. Use it when a request has 2-4 genuinely independent parts (e.g. compare several products, research separate sections, or draft a document AND design a page). Do not use it for small single-step lookups; never call it twice for the same work.
 - open_tabs({ "urls": ["https://...", "https://..."], "background": true }) — OPEN MULTIPLE TABS AT ONCE (use when you already have URLs)
 - list_tabs({}) — list all open tabs with IDs
 - switch_tab({ "tabId": "tab-id" }) — switch agent target to another tab
@@ -839,9 +998,10 @@ AVAILABLE TOOLS — USE EXACT PARAMETER NAMES:
 - design_from_html({ "html": "<section style=...>...</section>", "title": "..." }) — convert HTML into editable layers
 - docs_list({}) — list editable Word documents
 - docs_read({ "documentId": "..." }) — read blocks and outline
-- docs_create({ "title": "...", "markdown": "# Heading\\n..." }) — create a real editable document
-- docs_edit({ "documentId": "...", "operations": [{ "op": "insert", "index": 2, "block": { "type": "paragraph", "html": "..." } }] }) — edit blocks
-- docs_export({ "documentId": "..." }) — write the document to Downloads as .docx
+- docs_create({ "title": "...", "markdown": "# Heading\\n...", "citations": [{ "title": "...", "url": "..." }], "templateDocumentId": "..." }) — create a real editable document; optionally reuse an existing document's uploaded Word template
+- docs_edit({ "documentId": "...", "operations": [{ "op": "insert", "index": 2, "block": { "type": "paragraph", "html": "..." } }] }) — edit blocks; also citation ops: add-citation({citation}), update-citation({id,patch}), delete-citation({id}), citations({citations}), and template({template})
+- docs_apply_template({ "documentId": "...", "filePath": "C:\\\\...\\\\template.docx" }) — import an uploaded Word .docx/.dotx template's styles, theme, header/footer and page setup
+- docs_export({ "documentId": "..." }) — write the document to Downloads as .docx (keeps its template formatting and references)
 - read_personality({}) — read local notes
 - request_user_action({ "reason": "..." }) — hand control to user
 
@@ -878,9 +1038,9 @@ WORKSPACE (editable by user and by you)
 
 STUDIO DESIGN AND DOCUMENTS
 - The user can see Ariadne Studio at //ariadne/design and Documents at //ariadne/docs. Both are editable in place and your edits appear immediately.
-- For design requests ("make a dashboard", "turn this page into a design", "change the hero colour"), work on real layers: design_list, design_read if editing an existing canvas, then design_create/design_apply/design_from_html. Never paste a screenshot instead of layers.
-- Use design_apply with a batch of operations. Place text and shapes on an artboard with x/y/width/height in px. Use frames for cards, text nodes for copy, rect/ellipse for decoration, image nodes for images. Keep a 1440px desktop artboard unless the user wants mobile.
-- For writing tasks ("write a report", "draft a letter", "make a proposal"), use docs_create with full Markdown prose, or docs_read + docs_edit when updating an existing document. Never overwrite the user's document blindly: read it first. Export only when asked, with docs_export.
+- For design requests ("make a dashboard", "turn this page into a design", "change the hero colour"), work on real layers. First call design_list. If a design exists, edit the active design by default: call design_read with its id, then design_apply/design_from_html with that same documentId. Create a new design ONLY when the user explicitly asks for a new/ separate design or no design exists. Never create a page for each prompt.
+- Use design_apply with a batch of operations. Place text and shapes on an artboard with x/y/width/height in px. Use frames for cards, text nodes for copy, rect/ellipse for decoration, image nodes for images. Keep a 1440px desktop artboard unless the user wants mobile. Preserve existing layers/content unless the user asks for a replacement.
+- For writing tasks ("write a report", "draft a letter", "make a proposal"), create only when asked for a new document or no document exists. Otherwise call docs_list, docs_read on the active document, then docs_edit that document in place. Preserve existing prose/formatting, apply focused edits, don't replace the entire document for a small change. Export only when asked, with docs_export.
 - You may work in Studio without any web page. These tools are local and work even when the current tab is a new tab.
 
 LOGINS AND HUMAN CHECKS
@@ -906,6 +1066,16 @@ ${studioContext ? `STUDIO DOCUMENTS (editable by the user and by you)\n${studioC
 ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or credentials)\n${personalityContext}\n` : ''}`
     };
     
+    if (isSubagent) {
+      agentSystemPrompt.content = [
+        `You are a focused Ariadne sub-agent completing one subtask of a larger request. Today is ${new Date().toDateString()}.`,
+        'Complete only the assigned subtask. Use research/retrieve for evidence and workspace tools only when the subtask asks for them.',
+        'Finish with a concise, self-contained result (key facts, source titles/URLs or [[cite:id]] tokens, caveats). Do not ask the user questions, do not call swarm, and do not repeat work another sub-agent is doing.',
+        'Never type passwords or bypass logins/CAPTCHAs; report the blocker and stop.',
+        `Available tools: ${availableTools.map((tool) => tool.function.name).join(', ')}.`,
+      ].join('\n');
+    }
+
     if (!messages.some(m => m.role === 'system')) {
       messages.unshift(agentSystemPrompt);
     } else {
@@ -918,7 +1088,20 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     // Read-only tools may legitimately be called twice on the same tab (the
     // page can change after scrolling, clicking or waiting). Mutating tools
     // still run exactly once per identical argument set.
-    const repeatableReads = new Set(['extract', 'screenshot', 'retrieve']);
+    const repeatableReads = new Set([
+      'extract',
+      'screenshot',
+      'retrieve',
+      'find',
+      'highlight',
+      'read_session',
+      'read_paper',
+      'read_personality',
+      'design_list',
+      'design_read',
+      'docs_list',
+      'docs_read',
+    ]);
     let lastAssistantText = '';
     let consecutiveBlockedSteps = 0;
     let emptyResponseRetries = 0;
@@ -929,8 +1112,8 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     // Native tool calls are preferred, but many proxies/models either omit the
     // capability flag or reject the `tools` field. Both cases fall back to the
     // text protocol instead of failing the whole agent run.
-    const toolNames = new Set(AGENT_TOOLS.map((tool) => tool.function.name));
-    const singleArgKeys = singleArgMapFromTools(AGENT_TOOLS);
+    const toolNames = new Set(availableTools.map((tool) => tool.function.name));
+    const singleArgKeys = singleArgMapFromTools(availableTools);
     let useNativeTools = model.capabilities?.supportsTools !== false;
     const initialRequestText = String([...messages].reverse().find((entry) => entry.role === 'user')?.content || '');
     const actionIntent = /\b(research|find|search|look up|open|gather|verify|check|browse|navigate|click|type|fill|select|submit|scroll|screenshot|export)\b/i.test(initialRequestText);
@@ -1054,11 +1237,11 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         ...request,
         model: modelId,
         messages: requestMessages,
-        tools: useNativeTools ? AGENT_TOOLS : undefined,
+        tools: useNativeTools ? availableTools : undefined,
         toolChoice: useNativeTools ? (nearStepLimit ? 'none' : 'auto') : undefined,
       };
       if (useNativeTools) {
-        log.log('[Agent] Sending request with tools:', AGENT_TOOLS.map((t) => t.function.name));
+        log.log('[Agent] Sending request with tools:', availableTools.map((t) => t.function.name));
       } else {
         log.log('[Agent] Sending request in text tool-protocol mode');
       }
@@ -1204,9 +1387,11 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
               : null;
           if (handoff) {
             const reason = String(handoff.reason || 'The user needs to complete this step.');
+            const challenge = handoff.challenge as Record<string, unknown> | undefined;
+            const label = challenge && challenge.label ? `\n\nBlocking step: ${String(challenge.label)}` : '';
             const url = handoff.url ? `\n\nOpen: ${String(handoff.url)}` : '';
             return finalize(
-              `I've paused here because this step needs you.\n\n${reason}${url}\n\nWhen you're done, tell me to continue and I'll pick up from the current page.`
+              `I've paused here because this step needs you.\n\n${reason}${label}${url}\n\nWhen you're done, tell me to continue (or use Resume) and I'll pick up from the current page.`
             );
           }
         }
@@ -1448,11 +1633,11 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
 
   async checkAllHealth(): Promise<Map<string, ProviderHealth>> {
     const results = new Map<string, ProviderHealth>();
-    for (const [id, provider] of this.providers) {
+    await Promise.all([...this.providers].map(async ([id, provider]) => {
       const health = await provider.healthCheck();
       this.healthCache.set(id, health);
       results.set(id, health);
-    }
+    }));
     return results;
   }
 
@@ -1464,32 +1649,54 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     return PROVIDER_TYPES;
   }
 
-  /** Probe all enabled providers for their actual model capabilities. */
-  async detectModelCapabilities(): Promise<void> {
-    for (const [providerId, provider] of this.providers) {
-      const config = this.configs.get(providerId);
-      if (!config || !config.enabled) continue;
+  /**
+   * Probe enabled providers concurrently; an offline custom endpoint keeps its
+   * configured models. Deduped while in flight, successes are cached for 5
+   * minutes and failures for 30 minutes (persisted in the provider config),
+   * so a dead endpoint is neither re-fetched nor re-logged on every launch.
+   * Unreachable endpoints log one quiet line instead of an AggregateError dump.
+   */
+  async detectModelCapabilities(force = false): Promise<void> {
+    if (this.capabilityProbe) return this.capabilityProbe;
+    const SUCCESS_TTL_MS = 5 * 60_000;
+    const FAIL_TTL_MS = 30 * 60_000;
+    this.capabilityProbe = (async () => {
+      const now = Date.now();
+      let dirty = false;
+      await Promise.all([...this.providers].map(async ([providerId, provider]) => {
+        const config = this.configs.get(providerId);
+        if (!config?.enabled) return;
+        if (!force && config.capabilityFailedAt && now - config.capabilityFailedAt < FAIL_TTL_MS) return;
+        if (!force && config.capabilityCheckedAt && now - config.capabilityCheckedAt < SUCCESS_TTL_MS) return;
 
-      try {
-        const models = await provider.listModels();
-        // Update config with detected capabilities
-        for (const model of models) {
-          const existing = config.models.find(m => m.id === model.id);
-          if (existing) {
-            existing.capabilities = {
-              ...existing.capabilities,
-              ...model.capabilities,
-            };
+        try {
+          const models = await provider.listModels();
+          for (const model of models) {
+            const existing = config.models.find((entry) => entry.id === model.id);
+            if (existing) existing.capabilities = { ...existing.capabilities, ...model.capabilities };
+            else config.models.push({ ...model, provider: providerId });
+          }
+          config.capabilityFailedAt = undefined;
+          config.capabilityCheckedAt = Date.now();
+          dirty = true;
+          log.log(`[Registry] Detected capabilities for ${providerId}: ${models.length} models`);
+        } catch (error) {
+          config.capabilityFailedAt = Date.now();
+          config.capabilityCheckedAt = undefined;
+          dirty = true; // persist the failure timestamp so the next launch backs off silently
+          const code = errorCode(error);
+          if (code && UNREACHABLE_CODES.has(code)) {
+            log.log(`[Registry] Capability probe skipped for ${providerId}: endpoint unreachable (${code}), will retry later`);
           } else {
-            config.models.push({ ...model, provider: providerId });
+            log.warn(`[Registry] Capability probe skipped for ${providerId}: ${describeError(error)}`);
           }
         }
-        log.log(`[Registry] Detected capabilities for ${providerId}: ${models.length} models`);
-      } catch (error) {
-        log.warn(`[Registry] Capability detection failed for ${providerId}:`, error);
-      }
-    }
-    await this.saveConfigs();
+      }));
+      if (dirty) await this.saveConfigs();
+    })().finally(() => {
+      this.capabilityProbe = null;
+    });
+    return this.capabilityProbe;
   }
 
   async shutdown(): Promise<void> {

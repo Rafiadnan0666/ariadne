@@ -7,12 +7,21 @@ import React, {
 } from 'react'
 import type {
   DesignDocument,
+  DesignGuide,
   DesignNode,
   DesignNodeType,
   DesignOperation,
+  DesignRect,
   DesignState,
 } from '../../../shared/design'
-import { activeDesignPage } from '../../../shared/design'
+import {
+  activeDesignPage,
+  designBounds,
+  designDescendantIds,
+  designRootAncestor,
+  resizeDesignRect,
+  snapDesignRect,
+} from '../../../shared/design'
 import { Icon } from '../Icon'
 import { ShareDialog } from './ShareDialog'
 import { StudioModal } from './StudioModal'
@@ -46,6 +55,7 @@ type Interaction =
       kind: 'move'
       start: Point
       origins: Record<string, { x: number; y: number }>
+      bounds: DesignRect
       history: DesignDocument
       moved: boolean
     }
@@ -54,9 +64,26 @@ type Interaction =
       start: Point
       node: DesignNode
       dir: string
-      rect: { x: number; y: number; width: number; height: number }
+      rect: DesignRect
       history: DesignDocument
       moved: boolean
+      members: Array<{ id: string; rect: DesignRect }>
+    }
+  | {
+      kind: 'rotate'
+      node: DesignNode
+      center: Point
+      startAngle: number
+      history: DesignDocument
+      moved: boolean
+    }
+  | {
+      kind: 'marquee'
+      start: Point
+      current: Point
+      additive: boolean
+      moved: boolean
+      base: string[]
     }
 
 const HANDLES: Array<{ dir: string; x: number; y: number; cursor: string }> = [
@@ -85,6 +112,12 @@ const GLYPHS: Record<string, React.ReactNode> = {
     <>
       <rect x="4" y="4" width="16" height="16" rx="2" />
       <path d="M4 9h16M9 4v16" />
+    </>
+  ),
+  group: (
+    <>
+      <rect x="4" y="4" width="10" height="10" rx="2" />
+      <rect x="10" y="10" width="10" height="10" rx="2" />
     </>
   ),
   image: (
@@ -463,7 +496,16 @@ const ColorField: React.FC<{
           onBlur={onCommit}
           spellCheck={false}
         />
-        <button className="studio-mini-btn" onClick={() => onChange('transparent')} title="Transparent" type="button">
+        <button
+          className="studio-mini-btn"
+          onClick={() => {
+            onChange('transparent')
+            onCommit()
+          }}
+          title="Transparent"
+          type="button"
+          aria-label={`${label} transparent`}
+        >
           ∅
         </button>
       </div>
@@ -479,23 +521,44 @@ const NumberField: React.FC<{
   max?: number
   onChange: (value: number) => void
   onCommit: () => void
-}> = ({ label, value, step = 1, min, max, onChange, onCommit }) => (
-  <label className="studio-field compact">
-    <span>{label}</span>
-    <input
-      type="number"
-      value={Number.isFinite(value) ? Math.round(value * 100) / 100 : 0}
-      step={step}
-      min={min}
-      max={max}
-      onChange={(event) => onChange(Number(event.target.value))}
-      onBlur={onCommit}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter') onCommit()
-      }}
-    />
-  </label>
-)
+}> = ({ label, value, step = 1, min, max, onChange, onCommit }) => {
+  // Local text state so clearing the field to retype doesn't collapse the
+  // value to 0 mid-edit (Number('') === 0 used to jump X/Y/width to ~0).
+  const format = (n: number) => String(Number.isFinite(n) ? Math.round(n * 100) / 100 : 0)
+  const [text, setText] = useState(() => format(value))
+  const focusedRef = useRef(false)
+  useEffect(() => {
+    if (!focusedRef.current) setText(format(value))
+  }, [value])
+  return (
+    <label className="studio-field compact">
+      <span>{label}</span>
+      <input
+        type="number"
+        value={text}
+        step={step}
+        min={min}
+        max={max}
+        onFocus={() => {
+          focusedRef.current = true
+        }}
+        onChange={(event) => {
+          setText(event.target.value)
+          const next = Number(event.target.value)
+          if (Number.isFinite(next) && event.target.value.trim() !== '') onChange(next)
+        }}
+        onBlur={() => {
+          focusedRef.current = false
+          if (text.trim() === '') setText(format(value))
+          onCommit()
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') onCommit()
+        }}
+      />
+    </label>
+  )
+}
 
 export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   active,
@@ -512,6 +575,10 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   const [zoom, setZoom] = useState(0.65)
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 })
   const [draft, setDraft] = useState<{ x: number; y: number; width: number; height: number } | null>(null)
+  const [marquee, setMarquee] = useState<{ x: number; y: number; width: number; height: number } | null>(null)
+  const [guides, setGuides] = useState<DesignGuide[]>([])
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; nodeId: string | null } | null>(null)
+  const [layerDrop, setLayerDrop] = useState<{ id: string; position: 'above' | 'below' } | null>(null)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingText, setEditingText] = useState('')
   const [history, setHistory] = useState<DesignDocument[]>([])
@@ -520,6 +587,10 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   const [titleDraft, setTitleDraft] = useState('')
   const [prompt, setPrompt] = useState('')
   const [aiPreset, setAiPreset] = useState<'desktop' | 'mobile' | 'square'>('desktop')
+  // 'edit' revises the selected layers (or this page) in place — the default,
+  // so a prompt never mints a new design file. 'page' adds a page to this
+  // design; 'new' creates a separate design document.
+  const [aiMode, setAiMode] = useState<'edit' | 'page' | 'new'>('edit')
   const [busy, setBusy] = useState<string | null>(null)
   const [htmlOpen, setHtmlOpen] = useState(false)
   const [htmlText, setHtmlText] = useState('')
@@ -534,6 +605,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   const titleRef = useRef<HTMLInputElement | null>(null)
   const interactionRef = useRef<Interaction | null>(null)
   const spaceDownRef = useRef(false)
+  const [spaceDown, setSpaceDown] = useState(false)
   const autoJoinRef = useRef('')
   const docRef = useRef<DesignDocument | null>(null)
   const selectedRef = useRef<string[]>([])
@@ -544,10 +616,15 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   const editingTextRef = useRef('')
   const historyRef = useRef<DesignDocument[]>([])
   const futureRef = useRef<DesignDocument[]>([])
-  const inspectorQueueRef = useRef<{ id: string; patch: Partial<DesignNode> } | null>(null)
+  const inspectorQueueRef = useRef<Map<string, Partial<DesignNode>>>(new Map())
   const inspectorHistoryRef = useRef<DesignDocument | null>(null)
   const inspectorTimerRef = useRef<number | null>(null)
   const lastCursorSentRef = useRef(0)
+  const clipboardRef = useRef<DesignNode[]>([])
+  const pasteCountRef = useRef(0)
+  const imageInputRef = useRef<HTMLInputElement | null>(null)
+  const layerDragRef = useRef<string | null>(null)
+  const dragDepthRef = useRef(0)
 
   docRef.current = doc
   selectedRef.current = selected
@@ -727,91 +804,178 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     [notify]
   )
 
-  const flushInspector = useCallback(() => {
+  const flushInspector = useCallback((): Promise<DesignDocument | null> => {
     if (inspectorTimerRef.current) {
       window.clearTimeout(inspectorTimerRef.current)
       inspectorTimerRef.current = null
     }
-    const queued = inspectorQueueRef.current
+    const queued = Array.from(inspectorQueueRef.current.entries())
     const snapshot = inspectorHistoryRef.current
-    inspectorQueueRef.current = null
+    inspectorQueueRef.current = new Map()
     inspectorHistoryRef.current = null
-    if (queued) void applyOps([{ op: 'update', id: queued.id, patch: queued.patch }], snapshot || undefined)
+    if (queued.length === 0) return Promise.resolve(null)
+    return applyOps(
+      queued.map(([id, patch]) => ({ op: 'update' as const, id, patch })),
+      snapshot || undefined
+    )
   }, [applyOps])
 
   const queueInspector = useCallback(
     (id: string, patch: Partial<DesignNode>) => {
       if (!inspectorHistoryRef.current) inspectorHistoryRef.current = docRef.current
-      const existing = inspectorQueueRef.current
-      inspectorQueueRef.current =
-        existing && existing.id === id ? { id, patch: { ...existing.patch, ...patch } } : { id, patch }
+      // Keyed by node id: editing B within the debounce window no longer
+      // silently drops a pending edit to A.
+      inspectorQueueRef.current.set(id, { ...inspectorQueueRef.current.get(id), ...patch })
       previewNodes([{ id, patch }])
       if (inspectorTimerRef.current) window.clearTimeout(inspectorTimerRef.current)
       inspectorTimerRef.current = window.setTimeout(() => {
         inspectorTimerRef.current = null
-        flushInspector()
+        void flushInspector()
       }, 340)
     },
     [previewNodes, flushInspector]
   )
 
+  // Commit pending inspector edits the moment selection moves away, so the
+  // previous node's preview can't snap back when the next doc arrives.
+  useEffect(() => {
+    if (inspectorQueueRef.current.size > 0) void flushInspector()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected])
+
   const updateSelected = useCallback(
     (patch: Partial<DesignNode>) => {
       const node = selectedNodes[0]
-      if (!node) return
+      if (!node || node.locked) return
       queueInspector(node.id, patch)
     },
     [selectedNodes, queueInspector]
   )
 
-  const undo = useCallback(() => {
+  const undo = useCallback(async () => {
+    // Await the pending inspector commit first — otherwise its late response
+    // lands after the restore and silently overwrites the undo.
+    await flushInspector()
     const previous = historyRef.current[historyRef.current.length - 1]
     const current = docRef.current
     if (!previous || !current) return
-    flushInspector()
     setHistory((entries) => entries.slice(0, -1))
     setFuture((entries) => [current, ...entries].slice(0, 60))
     setDoc(previous)
     setSelected([])
-    void window.electronAPI.design
-      .replace(previous)
-      .then((next) => {
-        if (next) setDoc(next)
-      })
-      .catch((error) => notify(error instanceof Error ? error.message : String(error), 'error'))
+    try {
+      const next = await window.electronAPI.design.replace(previous)
+      if (next) setDoc(next)
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    }
   }, [flushInspector, notify])
 
-  const redo = useCallback(() => {
+  const redo = useCallback(async () => {
+    await flushInspector()
     const next = futureRef.current[0]
     const current = docRef.current
     if (!next || !current) return
-    flushInspector()
     setFuture((entries) => entries.slice(1))
     setHistory((entries) => [...entries.slice(-59), current])
     setDoc(next)
     setSelected([])
-    void window.electronAPI.design
-      .replace(next)
-      .then((restored) => {
-        if (restored) setDoc(restored)
-      })
-      .catch((error) => notify(error instanceof Error ? error.message : String(error), 'error'))
+    try {
+      const restored = await window.electronAPI.design.replace(next)
+      if (restored) setDoc(restored)
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    }
   }, [flushInspector, notify])
+
+  const selectedRootIds = useCallback((nodes: DesignNode[], ids: string[]): string[] => {
+    const set = new Set(ids)
+    return ids.filter((id) => {
+      if (!nodes.some((node) => node.id === id)) return false
+      let parentId = nodes.find((node) => node.id === id)?.parentId || null
+      const guard = new Set<string>()
+      while (parentId && !guard.has(parentId)) {
+        guard.add(parentId)
+        if (set.has(parentId)) return false
+        parentId = nodes.find((node) => node.id === parentId)?.parentId || null
+      }
+      return true
+    })
+  }, [])
+
+  const collectSubtreeIds = useCallback((nodes: DesignNode[], ids: string[]): string[] => {
+    const result = new Set<string>()
+    for (const id of ids) {
+      for (const member of designDescendantIds(nodes, id)) result.add(member)
+    }
+    return Array.from(result)
+  }, [])
 
   const deleteSelected = useCallback(() => {
     const ids = selectedRef.current
     if (ids.length === 0) return
     flushInspector()
-    void applyOps(ids.map((id) => ({ op: 'delete', id }) as DesignOperation))
+    const current = docRef.current
+    const roots = current ? selectedRootIds(activeDesignPage(current).nodes, ids) : ids
     setSelected([])
     setEditingId(null)
-  }, [applyOps, flushInspector])
+    setContextMenu(null)
+    void applyOps(roots.map((id) => ({ op: 'delete', id }) as DesignOperation))
+  }, [applyOps, flushInspector, selectedRootIds])
 
   const duplicateSelected = useCallback(() => {
     const ids = selectedRef.current
-    if (ids.length === 0) return
-    void applyOps(ids.map((id) => ({ op: 'duplicate', id }) as DesignOperation))
-  }, [applyOps])
+    const current = docRef.current
+    if (ids.length === 0 || !current) return
+    flushInspector()
+    const pageNodes = activeDesignPage(current).nodes
+    const before = new Set(pageNodes.map((node) => node.id))
+    const roots = selectedRootIds(pageNodes, ids)
+    void applyOps(roots.map((id) => ({ op: 'duplicate', id }) as DesignOperation), current).then((next) => {
+      if (!next) return
+      const nextNodes = activeDesignPage(next).nodes
+      const fresh = nextNodes.filter((node) => !before.has(node.id))
+      const freshIds = new Set(fresh.map((node) => node.id))
+      setSelected(fresh.filter((node) => !node.parentId || !freshIds.has(node.parentId)).map((node) => node.id))
+    })
+  }, [applyOps, flushInspector, selectedRootIds])
+
+  const copySelected = useCallback(() => {
+    const current = docRef.current
+    const ids = selectedRef.current
+    if (!current || ids.length === 0) return
+    const nodes = activeDesignPage(current).nodes
+    const roots = selectedRootIds(nodes, ids)
+    const subtree = new Set(collectSubtreeIds(nodes, roots))
+    clipboardRef.current = nodes.filter((node) => subtree.has(node.id)).map((node) => ({ ...node }))
+    pasteCountRef.current = 0
+  }, [collectSubtreeIds, selectedRootIds])
+
+  const pasteClipboard = useCallback(() => {
+    const clip = clipboardRef.current
+    const current = docRef.current
+    if (!current || clip.length === 0) return
+    flushInspector()
+    const offset = 24 * (pasteCountRef.current + 1)
+    pasteCountRef.current += 1
+    const idMap = new Map<string, string>()
+    for (const node of clip) idMap.set(node.id, `n-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`)
+    const clones = clip.map((node) => ({
+      ...node,
+      id: idMap.get(node.id)!,
+      parentId: node.parentId && idMap.has(node.parentId) ? idMap.get(node.parentId)! : null,
+      x: node.x + offset,
+      y: node.y + offset,
+      name: node.name,
+    }))
+    const roots = clones.filter((clone) => !clone.parentId).map((clone) => clone.id)
+    void applyOps(clones.map((clone) => ({ op: 'add', node: clone }) as DesignOperation), current).then((next) => {
+      if (next) {
+        setSelected(roots)
+        setInspectorTab('design')
+      }
+    })
+  }, [applyOps, flushInspector])
 
   const nudgeSelected = useCallback(
     (dx: number, dy: number) => {
@@ -820,7 +984,8 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       const current = docRef.current
       if (!current) return
       const activePage = activeDesignPage(current)
-      const updates = ids
+      const allIds = collectSubtreeIds(activePage.nodes, selectedRootIds(activePage.nodes, ids))
+      const updates = allIds
         .map((id) => activePage.nodes.find((node) => node.id === id))
         .filter((node): node is DesignNode => Boolean(node) && !node?.locked)
         .map((node) => ({ id: node.id, patch: { x: node.x + dx, y: node.y + dy } }))
@@ -831,7 +996,206 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         current
       )
     },
-    [applyOps, previewNodes]
+    [applyOps, collectSubtreeIds, previewNodes, selectedRootIds]
+  )
+
+  const applySelectionOffsets = useCallback(
+    (offsets: Record<string, { dx: number; dy: number }>) => {
+      const current = docRef.current
+      if (!current) return
+      const nodes = activeDesignPage(current).nodes
+      const updates = new Map<string, { x: number; y: number }>()
+      for (const [rootId, delta] of Object.entries(offsets)) {
+        if (!delta || (delta.dx === 0 && delta.dy === 0)) continue
+        for (const id of designDescendantIds(nodes, rootId)) {
+          const node = nodes.find((entry) => entry.id === id)
+          if (!node || node.locked) continue
+          updates.set(id, { x: node.x + delta.dx, y: node.y + delta.dy })
+        }
+      }
+      if (updates.size === 0) return
+      flushInspector()
+      void applyOps(
+        Array.from(updates.entries()).map(
+          ([id, position]) => ({ op: 'update', id, patch: position }) as DesignOperation
+        ),
+        current
+      )
+    },
+    [applyOps, flushInspector]
+  )
+
+  const alignSelected = useCallback(
+    (mode: 'left' | 'center-h' | 'right' | 'top' | 'middle-v' | 'bottom') => {
+      const current = docRef.current
+      const ids = selectedRef.current
+      if (!current || ids.length === 0) return
+      const nodes = activeDesignPage(current).nodes
+      const roots = selectedRootIds(nodes, ids)
+        .map((id) => nodes.find((node) => node.id === id))
+        .filter((node): node is DesignNode => Boolean(node) && !node?.locked)
+      if (roots.length === 0) return
+      const bounds = designBounds(roots)
+      const offsets: Record<string, { dx: number; dy: number }> = {}
+      for (const node of roots) {
+        let dx = 0
+        let dy = 0
+        if (mode === 'left') dx = bounds.x - node.x
+        if (mode === 'center-h') dx = bounds.x + bounds.width / 2 - (node.x + node.width / 2)
+        if (mode === 'right') dx = bounds.x + bounds.width - (node.x + node.width)
+        if (mode === 'top') dy = bounds.y - node.y
+        if (mode === 'middle-v') dy = bounds.y + bounds.height / 2 - (node.y + node.height / 2)
+        if (mode === 'bottom') dy = bounds.y + bounds.height - (node.y + node.height)
+        offsets[node.id] = { dx: Math.round(dx * 100) / 100, dy: Math.round(dy * 100) / 100 }
+      }
+      applySelectionOffsets(offsets)
+    },
+    [applySelectionOffsets, selectedRootIds]
+  )
+
+  const distributeSelected = useCallback(
+    (axis: 'h' | 'v') => {
+      const current = docRef.current
+      const ids = selectedRef.current
+      if (!current || ids.length < 3) return
+      const nodes = activeDesignPage(current).nodes
+      const roots = selectedRootIds(nodes, ids)
+        .map((id) => nodes.find((node) => node.id === id))
+        .filter((node): node is DesignNode => Boolean(node) && !node?.locked)
+      if (roots.length < 3) return
+      const sorted = [...roots].sort((a, b) => (axis === 'h' ? a.x - b.x : a.y - b.y))
+      const start = axis === 'h' ? sorted[0].x : sorted[0].y
+      const endEdge =
+        axis === 'h'
+          ? sorted[sorted.length - 1].x + sorted[sorted.length - 1].width
+          : sorted[sorted.length - 1].y + sorted[sorted.length - 1].height
+      const totalSize = sorted.reduce((sum, node) => sum + (axis === 'h' ? node.width : node.height), 0)
+      const gap = Math.max(0, (endEdge - start - totalSize) / (sorted.length - 1))
+      let cursor = start
+      const offsets: Record<string, { dx: number; dy: number }> = {}
+      for (const node of sorted) {
+        const size = axis === 'h' ? node.width : node.height
+        if (axis === 'h') offsets[node.id] = { dx: cursor - node.x, dy: 0 }
+        else offsets[node.id] = { dx: 0, dy: cursor - node.y }
+        cursor += size + gap
+      }
+      applySelectionOffsets(offsets)
+    },
+    [applySelectionOffsets, selectedRootIds]
+  )
+
+  const groupSelected = useCallback(() => {
+    const current = docRef.current
+    const ids = selectedRef.current
+    if (!current || ids.length < 2) return
+    const nodes = activeDesignPage(current).nodes
+    const before = new Set(nodes.map((node) => node.id))
+    const roots = selectedRootIds(nodes, ids)
+    if (roots.length < 2) return
+    flushInspector()
+    void applyOps([{ op: 'group', ids: roots }], current).then((next) => {
+      if (!next) return
+      const created = activeDesignPage(next).nodes.find((node) => !before.has(node.id) && node.type === 'group')
+      if (created) setSelected([created.id])
+    })
+  }, [applyOps, flushInspector, selectedRootIds])
+
+  const ungroupSelected = useCallback(() => {
+    const current = docRef.current
+    const ids = selectedRef.current
+    if (!current || ids.length === 0) return
+    const nodes = activeDesignPage(current).nodes
+    const groups = nodes.filter((node) => ids.includes(node.id) && node.type === 'group')
+    if (groups.length === 0) return
+    flushInspector()
+    const childIds = nodes.filter((node) => groups.some((group) => group.id === node.parentId)).map((node) => node.id)
+    void applyOps(groups.map((group) => ({ op: 'ungroup', id: group.id }) as DesignOperation), current).then((next) => {
+      if (next) setSelected(childIds)
+    })
+  }, [applyOps, flushInspector])
+
+  const reorderSelection = useCallback(
+    (direction: 'front' | 'back' | 'forward' | 'backward') => {
+      const current = docRef.current
+      const ids = selectedRef.current
+      if (!current || ids.length === 0) return
+      const nodes = activeDesignPage(current).nodes
+      const roots = selectedRootIds(nodes, ids)
+      if (roots.length === 0) return
+      const byId = new Map(nodes.map((node) => [node.id, node]))
+      const rootUnits = nodes.filter((node) => !node.parentId || !byId.has(node.parentId))
+      const unitMap = new Map<string, DesignNode[]>()
+      for (const root of rootUnits) {
+        const subtree = new Set(designDescendantIds(nodes, root.id))
+        unitMap.set(
+          root.id,
+          nodes.filter((node) => subtree.has(node.id))
+        )
+      }
+      const rootIdSet = new Set(roots.map((id) => designRootAncestor(nodes, id)))
+      const units = rootUnits.map((root) => ({ rootId: root.id, nodes: unitMap.get(root.id) || [root] }))
+      const selected = units.map((unit) => rootIdSet.has(unit.rootId))
+      const order = units.map((_, index) => index)
+      if (direction === 'front') {
+        const keep = order.filter((index) => !selected[index])
+        const move = order.filter((index) => selected[index])
+        order.splice(0, order.length, ...keep, ...move)
+      } else if (direction === 'back') {
+        const keep = order.filter((index) => !selected[index])
+        const move = order.filter((index) => selected[index])
+        order.splice(0, order.length, ...move, ...keep)
+      } else if (direction === 'forward') {
+        for (let i = order.length - 2; i >= 0; i--) {
+          if (selected[order[i]] && !selected[order[i + 1]]) {
+            const temp = order[i]
+            order[i] = order[i + 1]
+            order[i + 1] = temp
+          }
+        }
+      } else {
+        for (let i = 1; i < order.length; i++) {
+          if (selected[order[i]] && !selected[order[i - 1]]) {
+            const temp = order[i]
+            order[i] = order[i - 1]
+            order[i - 1] = temp
+          }
+        }
+      }
+      const nextNodes = order.flatMap((index) => units[index].nodes)
+      flushInspector()
+      void applyOps([{ op: 'replace-nodes', nodes: nextNodes }], current)
+    },
+    [applyOps, flushInspector, selectedRootIds]
+  )
+
+  const reorderLayerRelative = useCallback(
+    (draggedId: string, targetId: string, position: 'above' | 'below') => {
+      const current = docRef.current
+      if (!current || draggedId === targetId) return
+      const nodes = activeDesignPage(current).nodes
+      const draggedRoot = designRootAncestor(nodes, draggedId)
+      const targetRoot = designRootAncestor(nodes, targetId)
+      if (draggedRoot === targetRoot) return
+      const draggedSubtree = new Set(designDescendantIds(nodes, draggedRoot))
+      if (draggedSubtree.has(targetRoot)) return
+      const targetSubtree = new Set(designDescendantIds(nodes, targetRoot))
+      const rest = nodes.filter((node) => !draggedSubtree.has(node.id))
+      const targetIndex = rest.findIndex((node) => node.id === targetRoot)
+      if (targetIndex === -1) return
+      let insertIndex = position === 'below' ? targetIndex : targetIndex + targetSubtree.size
+      const targetNodesCount = rest.filter((node) => targetSubtree.has(node.id)).length
+      if (position === 'above') insertIndex = targetIndex + Math.max(1, targetNodesCount)
+      const block = nodes.filter((node) => draggedSubtree.has(node.id))
+      insertIndex = clamp(insertIndex, 0, rest.length)
+      const beforeCount = rest.slice(0, insertIndex).length
+      flushInspector()
+      const preview = [...rest.slice(0, insertIndex), ...block, ...rest.slice(insertIndex)]
+      if (beforeCount === nodes.findIndex((node) => node.id === draggedRoot) && preview.every((node, i) => node.id === nodes[i]?.id)) {
+        return
+      }
+      void applyOps([{ op: 'replace-nodes', nodes: preview }], current)
+    },
+    [applyOps, flushInspector]
   )
 
   const selectDocument = useCallback(
@@ -986,18 +1350,206 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     }
   }, [applyOps])
 
+  const addImageFile = useCallback(
+    async (file: File, dropPoint?: Point) => {
+      if (!file.type.startsWith('image/')) {
+        notify('Choose an image file (PNG, JPEG, WebP, GIF or SVG).', 'warning')
+        return
+      }
+      if (file.size > 8 * 1024 * 1024) {
+        notify('Images need to be under 8 MB so designs stay fast to sync.', 'warning')
+        return
+      }
+      const src = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result || ''))
+        reader.onerror = () => reject(reader.error || new Error('Could not read the image'))
+        reader.readAsDataURL(file)
+      }).catch((error) => {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+        return ''
+      })
+      if (!src) return
+      const current = docRef.current
+      if (!current) return
+      const dimensions = await new Promise<{ width: number; height: number }>((resolve) => {
+        const image = new Image()
+        image.onload = () => resolve({ width: image.naturalWidth || 640, height: image.naturalHeight || 400 })
+        image.onerror = () => resolve({ width: 640, height: 400 })
+        image.src = src
+      })
+      const maxWidth = Math.min(current.width * 0.6, 720)
+      const scale = Math.min(1, maxWidth / Math.max(1, dimensions.width))
+      const width = Math.max(24, Math.round(dimensions.width * scale))
+      const height = Math.max(24, Math.round(dimensions.height * scale))
+      const x = dropPoint
+        ? Math.round(clamp(dropPoint.x - width / 2, 0, Math.max(0, current.width - width)))
+        : Math.round((current.width - width) / 2)
+      const y = dropPoint
+        ? Math.round(clamp(dropPoint.y - height / 2, 0, Math.max(0, current.height - height)))
+        : Math.round((current.height - height) / 2)
+      const before = new Set(activeDesignPage(current).nodes.map((node) => node.id))
+      const next = await applyOps([
+        {
+          op: 'add',
+          node: {
+            type: 'image',
+            name: file.name.replace(/\.[^.]+$/, '') || 'Image',
+            x,
+            y,
+            width,
+            height,
+            src,
+            fill: '#14171f',
+            objectFit: 'cover',
+          },
+        },
+      ])
+      if (next) {
+        const created = activeDesignPage(next).nodes.find((node) => !before.has(node.id))
+        if (created) setSelected([created.id])
+        setTool('select')
+      }
+    },
+    [applyOps, notify]
+  )
+
+  const addImageFiles = useCallback(
+    async (files: FileList | File[], dropPoint?: Point) => {
+      const images = Array.from(files).filter((file) => file.type.startsWith('image/'))
+      for (let index = 0; index < images.length; index++) {
+        const offset = index === 0 ? { x: 0, y: 0 } : { x: 28 * index, y: 28 * index }
+        await addImageFile(images[index], dropPoint ? { x: dropPoint.x + offset.x, y: dropPoint.y + offset.y } : undefined)
+      }
+    },
+    [addImageFile]
+  )
+
+  const pushHistorySnapshot = useCallback((previous: DesignDocument) => {
+    setHistory((entries) => [...entries.slice(-59), previous])
+    setFuture([])
+  }, [])
+
+  /** AI-revise the selected layers (or this page) in place — same design, same page. */
+  const reviseSelected = useCallback(
+    async (instruction: string, targetIds?: string[]) => {
+      const current = docRef.current
+      const clean = instruction.trim()
+      if (!current) {
+        notify('Open a design first.', 'warning')
+        return
+      }
+      if (!clean) {
+        notify('Describe the change: “make the cards rounder and the accent calmer”…', 'warning')
+        return
+      }
+      setBusy('ai')
+      try {
+        await flushInspector()
+        const previous = docRef.current || current
+        const page = activeDesignPage(current)
+        const result = await window.electronAPI.design.revise({
+          documentId: current.id,
+          instruction: clean,
+          targetNodeIds: targetIds && targetIds.length > 0 ? targetIds : [...selectedRef.current],
+          pageId: page.id,
+        })
+        if (result.document) {
+          pushHistorySnapshot(previous)
+          setDoc(result.document)
+        }
+        notify(`Applied ${result.applied} AI edit${result.applied === 1 ? '' : 's'} to this page — no new design created.`, 'success')
+        setInspectorTab('design')
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+      } finally {
+        setBusy(null)
+      }
+    },
+    [flushInspector, notify, pushHistorySnapshot]
+  )
+
+  /** "Break down": replace an image layer with editable background + text/shape layers. */
+  const breakdownImage = useCallback(
+    async (nodeId: string) => {
+      const current = docRef.current
+      if (!current || busy === 'breakdown') return
+      setBusy('breakdown')
+      try {
+        await flushInspector()
+        const previous = docRef.current || current
+        const result = await window.electronAPI.design.breakdown({ documentId: current.id, nodeId })
+        if (result.document) {
+          pushHistorySnapshot(previous)
+          setDoc(result.document)
+          setSelected([])
+        }
+        notify(
+          `Image broken down into ${result.created} editable layers — select any of them in the Layers panel to edit text, colours and shapes.`,
+          'success'
+        )
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+      } finally {
+        setBusy(null)
+      }
+    },
+    [busy, flushInspector, notify, pushHistorySnapshot]
+  )
+
   const generateDesign = useCallback(async () => {
     const cleanPrompt = prompt.trim()
+    if (aiMode === 'edit') {
+      if (!cleanPrompt) {
+        notify('Describe the change for the selected layer(s) or this page.', 'warning')
+        return
+      }
+      if (!docRef.current) {
+        notify('Open a design first — or switch to “New design”.', 'warning')
+        return
+      }
+      await reviseSelected(cleanPrompt)
+      return
+    }
     if (!cleanPrompt) {
       notify('Describe the screen you want Ariadne to design.', 'warning')
       return
     }
     setBusy('ai')
     try {
+      const width = aiPreset === 'mobile' ? 390 : aiPreset === 'square' ? 1080 : 1440
+      const height = aiPreset === 'mobile' ? 844 : aiPreset === 'square' ? 1080 : 1024
+      if (aiMode === 'page') {
+        const current = docRef.current
+        if (!current) {
+          notify('Open a design first — or switch to “New design”.', 'warning')
+          return
+        }
+        await flushInspector()
+        const previous = docRef.current || current
+        const result = await window.electronAPI.design.generatePage({
+          documentId: current.id,
+          prompt: cleanPrompt,
+          width,
+          height,
+          pageName: cleanPrompt.slice(0, 60),
+        })
+        if (result.document) {
+          pushHistorySnapshot(previous)
+          setDoc(result.document)
+        }
+        notify(
+          result.engine === 'ai' ? 'New page added to this design.' : 'New page added with the local layout engine.',
+          result.engine === 'ai' ? 'success' : 'info'
+        )
+        setSelected([])
+        setInspectorTab('design')
+        return
+      }
       const result = await window.electronAPI.design.generate(cleanPrompt, {
         title: cleanPrompt.slice(0, 70),
-        width: aiPreset === 'mobile' ? 390 : aiPreset === 'square' ? 1080 : 1440,
-        height: aiPreset === 'mobile' ? 844 : aiPreset === 'square' ? 1080 : 1024,
+        width,
+        height,
       })
       if (result.document) setDoc(result.document)
       notify(
@@ -1013,7 +1565,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     } finally {
       setBusy(null)
     }
-  }, [prompt, aiPreset, notify])
+  }, [aiMode, aiPreset, flushInspector, notify, prompt, pushHistorySnapshot, reviseSelected])
 
   const importHtml = useCallback(async () => {
     if (!htmlText.trim()) return
@@ -1085,8 +1637,10 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   const onViewportPointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       const activeTool = toolRef.current
+      setContextMenu(null)
       if (event.button === 1 || (event.button === 0 && (spaceDownRef.current || activeTool === 'hand'))) {
         event.preventDefault()
+        try { event.currentTarget.setPointerCapture(event.pointerId) } catch {}
         startPan(event)
         return
       }
@@ -1096,7 +1650,18 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       const current = docRef.current
       if (!current) return
       if (activeTool === 'select') {
-        if (!target.closest('[data-node-id]')) setSelected([])
+        if (target.closest('[data-node-id]')) return
+        const point = artboardPoint(event.clientX, event.clientY)
+        if (!point) return
+        interactionRef.current = {
+          kind: 'marquee',
+          start: point,
+          current: point,
+          additive: event.shiftKey,
+          moved: false,
+          base: event.shiftKey ? [...selectedRef.current] : [],
+        }
+        setMarquee({ x: point.x, y: point.y, width: 0, height: 0 })
         return
       }
       const point = artboardPoint(event.clientX, event.clientY)
@@ -1106,7 +1671,6 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       const nextDraft = { x: point.x, y: point.y, width: 0, height: 0 }
       interactionRef.current = { kind: 'draw', start: point, type, draft: nextDraft }
       setDraft(nextDraft)
-      setSelected([])
       setEditingId(null)
     },
     [artboardPoint, startPan]
@@ -1117,35 +1681,47 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       if (event.button !== 0) return
       if (spaceDownRef.current || toolRef.current === 'hand' || toolRef.current !== 'select') return
       event.stopPropagation()
+      setContextMenu(null)
       const current = docRef.current
       if (!current) return
       const currentPage = activeDesignPage(current)
-      if (node.x <= 0 && node.y <= 0 && node.width >= current.width && node.height >= current.height) {
-        setSelected([])
-        return
-      }
+      const targetId = event.altKey ? node.id : designRootAncestor(currentPage.nodes, node.id)
+      const target = currentPage.nodes.find((entry) => entry.id === targetId) || node
       let nextSelection = selectedRef.current
       if (event.shiftKey) {
-        nextSelection = nextSelection.includes(node.id)
-          ? nextSelection.filter((id) => id !== node.id)
-          : [...nextSelection, node.id]
-      } else if (!nextSelection.includes(node.id)) {
-        nextSelection = [node.id]
+        nextSelection = nextSelection.includes(target.id)
+          ? nextSelection.filter((id) => id !== target.id)
+          : [...nextSelection, target.id]
+      } else if (!nextSelection.includes(target.id)) {
+        nextSelection = [target.id]
       }
       setSelected(nextSelection)
       setInspectorTab('design')
-      if (node.locked) return
+      if (target.locked) return
+      const roots = selectedRootIds(currentPage.nodes, nextSelection)
+      const allIds = collectSubtreeIds(currentPage.nodes, roots)
       const origins: Record<string, { x: number; y: number }> = {}
-      for (const id of nextSelection) {
+      const boundsNodes: DesignNode[] = []
+      for (const id of allIds) {
         const found = currentPage.nodes.find((entry) => entry.id === id)
-        if (found && !found.locked) origins[id] = { x: found.x, y: found.y }
+        if (found && !found.locked) {
+          origins[id] = { x: found.x, y: found.y }
+          boundsNodes.push(found)
+        }
       }
       if (Object.keys(origins).length === 0) return
       const point = artboardPoint(event.clientX, event.clientY)
       if (!point) return
-      interactionRef.current = { kind: 'move', start: point, origins, history: current, moved: false }
+      interactionRef.current = {
+        kind: 'move',
+        start: point,
+        origins,
+        bounds: designBounds(boundsNodes),
+        history: current,
+        moved: false,
+      }
     },
-    [artboardPoint]
+    [artboardPoint, collectSubtreeIds, selectedRootIds]
   )
 
   const startResize = useCallback(
@@ -1155,12 +1731,38 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       const point = artboardPoint(event.clientX, event.clientY)
       const current = docRef.current
       if (!point || !current) return
+      const nodes = activeDesignPage(current).nodes
+      const members = designDescendantIds(nodes, node.id)
+        .map((id) => nodes.find((entry) => entry.id === id))
+        .filter((entry): entry is DesignNode => Boolean(entry))
+        .map((entry) => ({ id: entry.id, rect: { x: entry.x, y: entry.y, width: entry.width, height: entry.height } }))
       interactionRef.current = {
         kind: 'resize',
         start: point,
         node: { ...node },
         dir,
         rect: { x: node.x, y: node.y, width: node.width, height: node.height },
+        history: current,
+        moved: false,
+        members,
+      }
+    },
+    [artboardPoint]
+  )
+
+  const startRotate = useCallback(
+    (event: React.PointerEvent<HTMLSpanElement>, node: DesignNode) => {
+      event.preventDefault()
+      event.stopPropagation()
+      const point = artboardPoint(event.clientX, event.clientY)
+      const current = docRef.current
+      if (!point || !current) return
+      const center = { x: node.x + node.width / 2, y: node.y + node.height / 2 }
+      interactionRef.current = {
+        kind: 'rotate',
+        node: { ...node },
+        center,
+        startAngle: Math.atan2(point.y - center.y, point.x - center.x),
         history: current,
         moved: false,
       }
@@ -1182,18 +1784,59 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       const point = artboardPoint(event.clientX, event.clientY)
       if (!point) return
       if (interaction.kind === 'draw') {
-        const x = Math.min(interaction.start.x, point.x)
-        const y = Math.min(interaction.start.y, point.y)
-        const width = Math.abs(point.x - interaction.start.x)
-        const height = Math.abs(point.y - interaction.start.y)
+        let x = Math.min(interaction.start.x, point.x)
+        let y = Math.min(interaction.start.y, point.y)
+        let width = Math.abs(point.x - interaction.start.x)
+        let height = Math.abs(point.y - interaction.start.y)
+        if (event.shiftKey && (interaction.type === 'rect' || interaction.type === 'frame' || interaction.type === 'ellipse')) {
+          const side = Math.max(width, height)
+          width = side
+          height = side
+          if (point.x < interaction.start.x) x = interaction.start.x - side
+          if (point.y < interaction.start.y) y = interaction.start.y - side
+        }
         interaction.draft = { x, y, width, height }
         setDraft(interaction.draft)
         return
       }
+      if (interaction.kind === 'marquee') {
+        interaction.current = point
+        const dx = Math.abs(point.x - interaction.start.x)
+        const dy = Math.abs(point.y - interaction.start.y)
+        if (dx + dy > 2 / Math.max(0.1, zoomRef.current)) interaction.moved = true
+        setMarquee({
+          x: Math.min(interaction.start.x, point.x),
+          y: Math.min(interaction.start.y, point.y),
+          width: dx,
+          height: dy,
+        })
+        return
+      }
       if (interaction.kind === 'move') {
-        const dx = point.x - interaction.start.x
-        const dy = point.y - interaction.start.y
-        if (Math.abs(dx) + Math.abs(dy) > 0.5) interaction.moved = true
+        const rawDx = point.x - interaction.start.x
+        const rawDy = point.y - interaction.start.y
+        if (Math.abs(rawDx) + Math.abs(rawDy) > 0.5) interaction.moved = true
+        let dx = rawDx
+        let dy = rawDy
+        const current = docRef.current
+        if (!event.altKey && current) {
+          const currentPage = activeDesignPage(current)
+          const targets = currentPage.nodes
+            .filter((node) => node.visible && !interaction.origins[node.id])
+            .map((node) => ({ id: node.id, x: node.x, y: node.y, width: node.width, height: node.height }))
+          const threshold = clamp(7 / (zoomRef.current || 1), 2, 24)
+          const snapped = snapDesignRect(
+            { ...interaction.bounds, x: interaction.bounds.x + rawDx, y: interaction.bounds.y + rawDy },
+            targets,
+            { width: current.width, height: current.height },
+            threshold
+          )
+          dx = snapped.x - interaction.bounds.x
+          dy = snapped.y - interaction.bounds.y
+          setGuides(snapped.guides)
+        } else {
+          setGuides([])
+        }
         const updates = Object.entries(interaction.origins).map(([id, origin]) => ({
           id,
           patch: { x: origin.x + dx, y: origin.y + dy },
@@ -1205,38 +1848,75 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         const dx = point.x - interaction.start.x
         const dy = point.y - interaction.start.y
         const origin = interaction.node
-        let x = origin.x
-        let y = origin.y
-        let width = origin.width
-        let height = origin.height
-        if (interaction.dir.includes('e')) width = Math.max(8, origin.width + dx)
-        if (interaction.dir.includes('s')) height = Math.max(8, origin.height + dy)
-        if (interaction.dir.includes('w')) {
-          width = Math.max(8, origin.width - dx)
-          x = origin.x + origin.width - width
-        }
-        if (interaction.dir.includes('n')) {
-          height = Math.max(8, origin.height - dy)
-          y = origin.y + origin.height - height
-        }
-        if (event.shiftKey && interaction.dir.length === 2 && origin.width > 0 && origin.height > 0) {
-          const ratio = origin.width / origin.height
-          if (Math.abs(width - origin.width) > Math.abs(height - origin.height)) height = width / ratio
-          else width = height * ratio
-          if (interaction.dir.includes('w')) x = origin.x + origin.width - width
-          if (interaction.dir.includes('n')) y = origin.y + origin.height - height
-        }
-        interaction.rect = { x, y, width, height }
+        const rect = resizeDesignRect(origin, interaction.dir, dx, dy, {
+          keepAspect: event.shiftKey,
+          fromCenter: event.altKey,
+        })
+        interaction.rect = rect
         interaction.moved = true
-        previewNodes([{ id: origin.id, patch: { x, y, width, height } }])
+        const originRect = { x: origin.x, y: origin.y, width: origin.width, height: origin.height }
+        const scaleX = rect.width / Math.max(1, originRect.width)
+        const scaleY = rect.height / Math.max(1, originRect.height)
+        const updates = interaction.members.map((member) => {
+          if (member.id === origin.id) {
+            return { id: member.id, patch: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }
+          }
+          return {
+            id: member.id,
+            patch: {
+              x: rect.x + (member.rect.x - originRect.x) * scaleX,
+              y: rect.y + (member.rect.y - originRect.y) * scaleY,
+              width: Math.max(1, member.rect.width * scaleX),
+              height: Math.max(1, member.rect.height * scaleY),
+            },
+          }
+        })
+        previewNodes(updates)
+        return
+      }
+      if (interaction.kind === 'rotate') {
+        const angle = Math.atan2(point.y - interaction.center.y, point.x - interaction.center.x)
+        let degrees = interaction.node.rotation + ((angle - interaction.startAngle) * 180) / Math.PI
+        if (event.shiftKey) degrees = Math.round(degrees / 15) * 15
+        degrees = ((degrees + 180) % 360 + 360) % 360 - 180
+        degrees = Math.round(degrees * 10) / 10
+        interaction.moved = true
+        previewNodes([{ id: interaction.node.id, patch: { rotation: degrees } }])
       }
     }
 
-    const onPointerUp = () => {
+    const onPointerUp = (event: PointerEvent) => {
       const interaction = interactionRef.current
       interactionRef.current = null
       setDraft(null)
+      setMarquee(null)
+      setGuides([])
       if (!interaction) return
+      if (interaction.kind === 'pan') return
+      if (interaction.kind === 'marquee') {
+        if (!interaction.moved) {
+          if (!interaction.additive) setSelected([])
+          return
+        }
+        const current = docRef.current
+        if (!current || !event) return
+        const currentPage = activeDesignPage(current)
+        const x1 = Math.min(interaction.start.x, interaction.current.x)
+        const y1 = Math.min(interaction.start.y, interaction.current.y)
+        const x2 = Math.max(interaction.start.x, interaction.current.x)
+        const y2 = Math.max(interaction.start.y, interaction.current.y)
+        const found = new Set<string>()
+        for (const node of currentPage.nodes) {
+          if (!node.visible || node.locked) continue
+          if (node.x < x2 && node.x + node.width > x1 && node.y < y2 && node.y + node.height > y1) {
+            found.add(event.altKey ? node.id : designRootAncestor(currentPage.nodes, node.id))
+          }
+        }
+        const merged = interaction.additive ? Array.from(new Set([...interaction.base, ...found])) : Array.from(found)
+        setSelected(merged)
+        if (merged.length > 0) setInspectorTab('design')
+        return
+      }
       if (interaction.kind === 'draw') {
         const current = docRef.current
         if (!current) return
@@ -1317,17 +1997,36 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         return
       }
       if (interaction.kind === 'resize' && interaction.moved) {
-        const rect = interaction.rect
-        void applyOps(
-          [
-            {
+        const current = docRef.current
+        if (!current) return
+        const page = activeDesignPage(current)
+        const operations: DesignOperation[] = []
+        for (const member of interaction.members) {
+          const node = page.nodes.find((entry) => entry.id === member.id)
+          if (!node) continue
+          if (
+            node.x !== member.rect.x ||
+            node.y !== member.rect.y ||
+            node.width !== member.rect.width ||
+            node.height !== member.rect.height
+          ) {
+            operations.push({
               op: 'update',
-              id: interaction.node.id,
-              patch: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-            },
-          ],
-          interaction.history
-        )
+              id: member.id,
+              patch: { x: node.x, y: node.y, width: node.width, height: node.height },
+            })
+          }
+        }
+        if (operations.length > 0) void applyOps(operations, interaction.history)
+        return
+      }
+      if (interaction.kind === 'rotate' && interaction.moved) {
+        const current = docRef.current
+        if (!current) return
+        const node = activeDesignPage(current).nodes.find((entry) => entry.id === interaction.node.id)
+        if (node && node.rotation !== interaction.node.rotation) {
+          void applyOps([{ op: 'update', id: node.id, patch: { rotation: node.rotation } }], interaction.history)
+        }
       }
     }
 
@@ -1353,29 +2052,84 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           target.isContentEditable)
       if (event.code === 'Space' && !typing) {
         spaceDownRef.current = true
+        setSpaceDown(true)
         event.preventDefault()
       }
       if (typing) return
       const meta = event.ctrlKey || event.metaKey
-      if (meta && event.key.toLowerCase() === 'z') {
+      const key = event.key.toLowerCase()
+      if (meta && key === 'z') {
         event.preventDefault()
         if (event.shiftKey) redo()
         else undo()
         return
       }
-      if (meta && event.key.toLowerCase() === 'y') {
+      if (meta && key === 'y') {
         event.preventDefault()
         redo()
         return
       }
-      if (meta && event.key.toLowerCase() === 'd') {
+      if (meta && key === 'd') {
         event.preventDefault()
         duplicateSelected()
         return
       }
-      if (meta && event.key === '0') {
+      if (meta && key === 'c') {
+        event.preventDefault()
+        copySelected()
+        return
+      }
+      if (meta && key === 'x') {
+        event.preventDefault()
+        copySelected()
+        deleteSelected()
+        return
+      }
+      if (meta && key === 'v') {
+        if (clipboardRef.current.length > 0) {
+          event.preventDefault()
+          pasteClipboard()
+        }
+        return
+      }
+      if (meta && key === 'a') {
+        event.preventDefault()
+        const current = docRef.current
+        if (!current) return
+        const nodes = activeDesignPage(current).nodes
+        setSelected(
+          nodes
+            .filter((node) => node.type !== 'group' && node.visible)
+            .map((node) => designRootAncestor(nodes, node.id))
+            .filter((id, index, list) => list.indexOf(id) === index)
+        )
+        return
+      }
+      if (meta && key === 'g') {
+        event.preventDefault()
+        if (event.shiftKey) ungroupSelected()
+        else groupSelected()
+        return
+      }
+      if (meta && (key === ']' || key === '[')) {
+        event.preventDefault()
+        const forward = key === ']'
+        reorderSelection(event.shiftKey ? (forward ? 'front' : 'back') : forward ? 'forward' : 'backward')
+        return
+      }
+      if (meta && key === '0') {
         event.preventDefault()
         fitToScreen()
+        return
+      }
+      if (meta && (key === '=' || key === '+')) {
+        event.preventDefault()
+        zoomBy(1.1)
+        return
+      }
+      if (meta && key === '-') {
+        event.preventDefault()
+        zoomBy(1 / 1.1)
         return
       }
       if (event.key === 'Delete' || event.key === 'Backspace') {
@@ -1384,8 +2138,25 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         return
       }
       if (event.key === 'Escape') {
+        setContextMenu(null)
         if (editingIdRef.current) cancelText()
-        else setSelected([])
+        else {
+          setSelected([])
+          setMarquee(null)
+          setGuides([])
+        }
+        return
+      }
+      if (event.key === 'Enter') {
+        const current = docRef.current
+        const ids = selectedRef.current
+        if (current && ids.length === 1) {
+          const node = activeDesignPage(current).nodes.find((entry) => entry.id === ids[0])
+          if (node?.type === 'text') {
+            event.preventDefault()
+            startEditing(node)
+          }
+        }
         return
       }
       if (event.key.startsWith('Arrow')) {
@@ -1397,7 +2168,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         event.preventDefault()
         return
       }
-      const key = event.key.toLowerCase()
+      if (meta || event.altKey) return
       if (key === 'v') setTool('select')
       if (key === 'h') setTool('hand')
       if (key === 'r') setTool('rect')
@@ -1405,26 +2176,68 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       if (key === 't') setTool('text')
       if (key === 'l') setTool('line')
       if (key === 'f') setTool('frame')
+      if (key === 'g') groupSelected()
+      if (key === 'u') ungroupSelected()
+    }
+    const onPaste = (event: ClipboardEvent) => {
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      const files = event.clipboardData?.files
+      if (files && files.length > 0) {
+        const images = Array.from(files).filter((file) => file.type.startsWith('image/'))
+        if (images.length > 0) {
+          event.preventDefault()
+          void addImageFiles(images)
+        }
+      }
     }
     const onKeyUp = (event: KeyboardEvent) => {
-      if (event.code === 'Space') spaceDownRef.current = false
+      if (event.code === 'Space') {
+        spaceDownRef.current = false
+        setSpaceDown(false)
+      }
     }
     const onBlur = () => {
       spaceDownRef.current = false
+      setSpaceDown(false)
     }
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
     window.addEventListener('blur', onBlur)
+    window.addEventListener('paste', onPaste)
+    const onPointerDownGlobal = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null
+      if (target?.closest?.('input, textarea, select, [contenteditable="true"], .design-context-menu')) return
+      setContextMenu(null)
+    }
+    window.addEventListener('pointerdown', onPointerDownGlobal, true)
     return () => {
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
+      window.removeEventListener('paste', onPaste)
+      window.removeEventListener('pointerdown', onPointerDownGlobal, true)
     }
   }, [
     active,
     redo,
     undo,
     duplicateSelected,
+    copySelected,
+    pasteClipboard,
+    groupSelected,
+    ungroupSelected,
+    reorderSelection,
+    startEditing,
+    addImageFiles,
     fitToScreen,
     deleteSelected,
     cancelText,
@@ -1478,6 +2291,25 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     setZoom(next)
   }
 
+  const onCanvasDragOver = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    const types = Array.from(event.dataTransfer?.types || [])
+    if (types.includes('Files') || types.includes('text/uri-list')) {
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'copy'
+    }
+  }, [])
+
+  const onCanvasDrop = useCallback(
+    (event: React.DragEvent<HTMLDivElement>) => {
+      const files = event.dataTransfer?.files
+      if (!files || files.length === 0) return
+      event.preventDefault()
+      const point = artboardPoint(event.clientX, event.clientY) || undefined
+      void addImageFiles(files, point)
+    },
+    [addImageFiles, artboardPoint]
+  )
+
   const toolButtons: Array<{ id: Tool; label: string; hint: string }> = [
     { id: 'select', label: 'Select', hint: 'V' },
     { id: 'hand', label: 'Pan', hint: 'H · or hold Space' },
@@ -1490,6 +2322,18 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
 
   return (
     <div className={`design-workspace ${active ? 'is-active' : ''}`}>
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        hidden
+        onChange={(event) => {
+          const files = event.target.files
+          if (files && files.length > 0) void addImageFiles(files)
+          event.target.value = ''
+        }}
+      />
       <div className="studio-toolbar">
         <div className="studio-toolbar-group">
           {toolButtons.map((entry) => (
@@ -1505,10 +2349,10 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
             </button>
           ))}
           <span className="studio-toolbar-divider" />
-          <button className="studio-tool" onClick={undo} disabled={history.length === 0} title="Undo (Ctrl+Z)">
+          <button className="studio-tool" onClick={undo} disabled={history.length === 0} title="Undo (Ctrl+Z)" aria-label="Undo">
             <Glyph name="undo" />
           </button>
-          <button className="studio-tool" onClick={redo} disabled={future.length === 0} title="Redo (Ctrl+Shift+Z)">
+          <button className="studio-tool" onClick={redo} disabled={future.length === 0} title="Redo (Ctrl+Shift+Z)" aria-label="Redo">
             <Glyph name="redo" />
           </button>
         </div>
@@ -1546,7 +2390,14 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
             <Glyph name="fit" />
           </button>
           <span className="studio-toolbar-divider" />
-          <button className="studio-tool" onClick={() => void addImage()} title="Add image from URL">
+          <button
+            className="studio-tool"
+            onClick={(event) => {
+              if (event.shiftKey) void addImage()
+              else imageInputRef.current?.click()
+            }}
+            title="Add image (click to upload, Shift+click for URL)"
+          >
             <Glyph name="image" />
           </button>
           <button
@@ -1698,12 +2549,54 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
               </div>
               <div className="studio-layer-list">
                 {page &&
-                  [...page.nodes].reverse().map((node) => (
+                  [...page.nodes].reverse().map((node) => {
+                    let depth = 0
+                    let parentId = node.parentId
+                    const guard = new Set<string>()
+                    while (parentId && !guard.has(parentId)) {
+                      guard.add(parentId)
+                      depth += 1
+                      parentId = page.nodes.find((entry) => entry.id === parentId)?.parentId || null
+                    }
+                    return (
                     <div
                       key={node.id}
+                      draggable
                       className={`studio-layer-row ${selected.includes(node.id) ? 'active' : ''} ${
                         node.visible ? '' : 'is-hidden'
+                      } ${node.type === 'group' ? 'is-group' : ''} ${
+                        layerDrop?.id === node.id ? `drop-${layerDrop.position}` : ''
                       }`}
+                      style={{ marginLeft: Math.min(36, depth * 12) }}
+                      onDragStart={(event) => {
+                        layerDragRef.current = node.id
+                        event.dataTransfer.effectAllowed = 'move'
+                        event.dataTransfer.setData('text/plain', node.id)
+                      }}
+                      onDragEnd={() => {
+                        layerDragRef.current = null
+                        setLayerDrop(null)
+                      }}
+                      onDragOver={(event) => {
+                        if (!layerDragRef.current) return
+                        event.preventDefault()
+                        event.dataTransfer.dropEffect = 'move'
+                        const rect = event.currentTarget.getBoundingClientRect()
+                        const position: 'above' | 'below' =
+                          event.clientY < rect.top + rect.height / 2 ? 'above' : 'below'
+                        if (layerDrop?.id !== node.id || layerDrop.position !== position) {
+                          setLayerDrop({ id: node.id, position })
+                        }
+                      }}
+                      onDrop={(event) => {
+                        event.preventDefault()
+                        const dragged = layerDragRef.current || event.dataTransfer.getData('text/plain')
+                        const position =
+                          layerDrop?.id === node.id ? layerDrop.position : event.clientY < event.currentTarget.getBoundingClientRect().top + event.currentTarget.getBoundingClientRect().height / 2 ? 'above' : 'below'
+                        if (dragged && dragged !== node.id) reorderLayerRelative(dragged, node.id, position)
+                        layerDragRef.current = null
+                        setLayerDrop(null)
+                      }}
                       onClick={(event) => {
                         if (event.shiftKey) {
                           setSelected((current) =>
@@ -1749,7 +2642,8 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                         <LockGlyph open={!node.locked} />
                       </button>
                     </div>
-                  ))}
+                    )
+                  })}
                 {page && page.nodes.length === 0 && (
                   <p className="studio-empty-note">Pick a shape and drag on the artboard to add the first layer.</p>
                 )}
@@ -1760,10 +2654,18 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
 
         <div className="design-canvas-wrap">
           <div
-            className={`design-canvas ${tool === 'hand' || spaceDownRef.current ? 'is-panning' : ''}`}
+            className={`design-canvas ${tool === 'hand' || spaceDown ? 'is-panning' : ''}`}
             ref={viewportRef}
             onPointerDown={onViewportPointerDown}
             onPointerMove={onCanvasPointerMove}
+            onDragOver={onCanvasDragOver}
+            onDrop={onCanvasDrop}
+            onContextMenu={(event) => {
+              const target = event.target as HTMLElement
+              if (target.closest('[data-node-id]')) return
+              event.preventDefault()
+              setContextMenu({ x: event.clientX, y: event.clientY, nodeId: null })
+            }}
             style={{ touchAction: 'none' }}
           >
             {doc && page ? (
@@ -1780,13 +2682,45 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                     background: page.background,
                   }}
                 >
-                  {page.nodes.map((node) => (
+                  {page.nodes.map((node) => {
+                    // Visibility/lock cascade from ancestors: hiding or locking
+                    // a group affects everything inside it.
+                    let effectiveVisible = node.visible
+                    let effectiveLocked = node.locked
+                    {
+                      let parentId = node.parentId
+                      const guard = new Set<string>()
+                      while (parentId && !guard.has(parentId)) {
+                        guard.add(parentId)
+                        const parent = page.nodes.find((entry) => entry.id === parentId)
+                        if (!parent) break
+                        if (!parent.visible) effectiveVisible = false
+                        if (parent.locked) effectiveLocked = true
+                        parentId = parent.parentId
+                      }
+                    }
+                    return (
                     <div
                       key={node.id}
                       data-node-id={node.id}
-                      className={`design-node design-node-${node.type} ${node.locked ? 'is-locked' : ''}`}
-                      style={nodeStyle(node)}
+                      className={`design-node design-node-${node.type} ${effectiveLocked ? 'is-locked' : ''} ${
+                        node.type === 'group' ? 'is-group' : ''
+                      }`}
+                      style={{ ...nodeStyle(node), display: effectiveVisible ? nodeStyle(node).display : 'none' }}
                       onPointerDown={(event) => onNodePointerDown(event, node)}
+                      onContextMenu={(event) => {
+                        event.preventDefault()
+                        event.stopPropagation()
+                        const current = docRef.current
+                        if (!current) return
+                        const currentPage = activeDesignPage(current)
+                        const targetId = designRootAncestor(currentPage.nodes, node.id)
+                        if (!selectedRef.current.includes(targetId)) {
+                          setSelected([targetId])
+                          setInspectorTab('design')
+                        }
+                        setContextMenu({ x: event.clientX, y: event.clientY, nodeId: targetId })
+                      }}
                       onDoubleClick={(event) => {
                         if (node.type !== 'text') return
                         event.stopPropagation()
@@ -1805,7 +2739,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                               objectFit: node.objectFit || 'cover',
                               display: 'block',
                               borderRadius: 'inherit',
-                              pointerEvents: 'none',
+                              pointerEvents: node.locked ? 'none' : 'auto',
                               userSelect: 'none',
                             }}
                           />
@@ -1818,7 +2752,8 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                         node.text
                       )}
                     </div>
-                  ))}
+                    )
+                  })}
 
                   {selectedNodes.map((node) => (
                     <div
@@ -1850,8 +2785,58 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                             onPointerDown={(event) => startResize(event, node, handle.dir)}
                           />
                         ))}
+                      {selectedNodes.length === 1 && !node.locked && (
+                        <>
+                          <span
+                            className="design-rotate-stem"
+                            style={{
+                              height: Math.max(10, 20 / zoom),
+                              width: Math.max(0.6, 1 / zoom),
+                              top: -Math.max(10, 20 / zoom),
+                            }}
+                          />
+                          <span
+                            data-handle="rotate"
+                            className="design-rotate-handle"
+                            title="Drag to rotate (Shift snaps to 15°)"
+                            style={{
+                              left: '50%',
+                              top: -Math.max(14, 28 / zoom),
+                              width: Math.max(6, 10 / zoom),
+                              height: Math.max(6, 10 / zoom),
+                            }}
+                            onPointerDown={(event) => startRotate(event, node)}
+                          />
+                        </>
+                      )}
                     </div>
                   ))}
+
+                  {guides.map((guide, index) =>
+                    guide.orientation === 'v' ? (
+                      <div
+                        key={`guide-v-${index}`}
+                        className="design-guide design-guide-v"
+                        style={{
+                          left: guide.position,
+                          top: guide.start,
+                          height: Math.max(1, guide.end - guide.start),
+                          width: Math.max(0.5, 1 / zoom),
+                        }}
+                      />
+                    ) : (
+                      <div
+                        key={`guide-h-${index}`}
+                        className="design-guide design-guide-h"
+                        style={{
+                          top: guide.position,
+                          left: guide.start,
+                          width: Math.max(1, guide.end - guide.start),
+                          height: Math.max(0.5, 1 / zoom),
+                        }}
+                      />
+                    )
+                  )}
 
                   {draft && (
                     <div
@@ -1905,6 +2890,18 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                     />
                   )}
                 </div>
+                {marquee && (
+                  <div
+                    className="design-marquee"
+                    style={{
+                      left: marquee.x,
+                      top: marquee.y,
+                      width: marquee.width,
+                      height: marquee.height,
+                      borderWidth: Math.max(0.5, 1 / zoom),
+                    }}
+                  />
+                )}
               </div>
             ) : (
               <div className="studio-canvas-empty">
@@ -1971,7 +2968,44 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
 
             {inspectorTab === 'design' ? (
               <div className="studio-inspector-body">
-                {selectedNode ? (
+                {selectedNodes.length > 1 ? (
+                  <>
+                    <div className="studio-panel-head">
+                      <span>{selectedNodes.length} layers selected</span>
+                      <small>Multi-select</small>
+                    </div>
+                    <div className="studio-align-grid" role="group" aria-label="Align selection">
+                      <button className="secondary-btn small" onClick={() => alignSelected('left')} title="Align left">⇤ Left</button>
+                      <button className="secondary-btn small" onClick={() => alignSelected('center-h')} title="Align horizontal centres">↔ Centre</button>
+                      <button className="secondary-btn small" onClick={() => alignSelected('right')} title="Align right">Right ⇥</button>
+                      <button className="secondary-btn small" onClick={() => alignSelected('top')} title="Align top">⇧ Top</button>
+                      <button className="secondary-btn small" onClick={() => alignSelected('middle-v')} title="Align vertical centres">↕ Middle</button>
+                      <button className="secondary-btn small" onClick={() => alignSelected('bottom')} title="Align bottom">Bottom ⇩</button>
+                      <button className="secondary-btn small" onClick={() => distributeSelected('h')} title="Distribute horizontally">Distribute H</button>
+                      <button className="secondary-btn small" onClick={() => distributeSelected('v')} title="Distribute vertically">Distribute V</button>
+                    </div>
+                    <div className="studio-inspector-actions">
+                      <button className="secondary-btn small" onClick={groupSelected} title="Group (Ctrl+G)">
+                        Group
+                      </button>
+                      <button className="secondary-btn small" onClick={duplicateSelected} title="Duplicate (Ctrl+D)">
+                        <Glyph name="copy" size={12} /> Duplicate
+                      </button>
+                      <button className="secondary-btn small danger" onClick={deleteSelected}>
+                        <Glyph name="trash" size={12} /> Delete
+                      </button>
+                    </div>
+                    <div className="studio-panel-head" style={{ marginTop: 8 }}>
+                      <span>Arrange</span>
+                    </div>
+                    <div className="studio-align-grid">
+                      <button className="secondary-btn small" onClick={() => reorderSelection('front')} title="Bring to front (Ctrl+Shift+])">Front</button>
+                      <button className="secondary-btn small" onClick={() => reorderSelection('forward')} title="Bring forward (Ctrl+])">Forward</button>
+                      <button className="secondary-btn small" onClick={() => reorderSelection('backward')} title="Send backward (Ctrl+[)">Backward</button>
+                      <button className="secondary-btn small" onClick={() => reorderSelection('back')} title="Send to back (Ctrl+Shift+[)">Back</button>
+                    </div>
+                  </>
+                ) : selectedNode ? (
                   <>
                     <div className="studio-inspector-title">
                       <span className="studio-layer-type">
@@ -2150,12 +3184,26 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                             <button
                               key={value}
                               className={selectedNode.objectFit === value ? 'active' : ''}
+                              aria-pressed={selectedNode.objectFit === value}
                               onClick={() => updateSelected({ objectFit: value })}
                             >
                               {value}
                             </button>
                           ))}
                         </div>
+                        <button
+                          className="secondary-btn small studio-wide-btn"
+                          disabled={busy === 'breakdown'}
+                          onClick={() => void breakdownImage(selectedNode.id)}
+                          title="AI separates this image into a background fill plus editable text and shape layers"
+                        >
+                          <Glyph name="sparkle" size={13} />{' '}
+                          {busy === 'breakdown' ? 'Breaking down…' : 'Break down into layers'}
+                        </button>
+                        <p className="studio-hint">
+                          Replaces the photo with editable layers (background, text, shapes) in place. Undo restores
+                          the image. Needs a vision-capable model.
+                        </p>
                       </>
                     )}
 
@@ -2177,15 +3225,33 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                     <div className="studio-inspector-actions">
                       <button
                         className="secondary-btn small"
-                        onClick={() => {
-                          void applyOps([{ op: 'duplicate', id: selectedNode.id }])
-                        }}
+                        onClick={duplicateSelected}
+                        title="Duplicate (Ctrl+D)"
                       >
                         <Glyph name="copy" size={12} /> Duplicate
                       </button>
                       <button className="secondary-btn small danger" onClick={deleteSelected}>
                         <Glyph name="trash" size={12} /> Delete
                       </button>
+                    </div>
+                    <div className="studio-align-grid" style={{ marginTop: 6 }}>
+                      <button className="secondary-btn small" onClick={() => reorderSelection('front')} title="Bring to front (Ctrl+Shift+])">
+                        Front
+                      </button>
+                      <button className="secondary-btn small" onClick={() => reorderSelection('forward')} title="Bring forward (Ctrl+])">
+                        Forward
+                      </button>
+                      <button className="secondary-btn small" onClick={() => reorderSelection('backward')} title="Send backward (Ctrl+[)">
+                        Backward
+                      </button>
+                      <button className="secondary-btn small" onClick={() => reorderSelection('back')} title="Send to back (Ctrl+Shift+[)">
+                        Back
+                      </button>
+                      {selectedNode.type === 'group' && (
+                        <button className="secondary-btn small" onClick={ungroupSelected} title="Ungroup (Ctrl+Shift+G)">
+                          Ungroup
+                        </button>
+                      )}
                     </div>
                   </>
                 ) : (
@@ -2273,36 +3339,109 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                     <Glyph name="sparkle" size={16} />
                   </span>
                   <div>
-                    <strong>Describe a screen</strong>
-                    <span>Ariadne builds real, editable layers.</span>
+                    <strong>Design with AI</strong>
+                    <span>Edits land where you point them — no new file per prompt.</span>
                   </div>
                 </div>
-                <div className="studio-segmented">
-                  <button className={aiPreset === 'desktop' ? 'active' : ''} onClick={() => setAiPreset('desktop')}>
-                    Desktop
+                <div className="studio-segmented design-ai-mode" role="group" aria-label="Where AI applies changes">
+                  <button
+                    className={aiMode === 'edit' ? 'active' : ''}
+                    aria-pressed={aiMode === 'edit'}
+                    disabled={!doc}
+                    onClick={() => setAiMode('edit')}
+                    title="Change the selected layers, or this page, in place"
+                  >
+                    This page
                   </button>
-                  <button className={aiPreset === 'mobile' ? 'active' : ''} onClick={() => setAiPreset('mobile')}>
-                    Mobile
+                  <button
+                    className={aiMode === 'page' ? 'active' : ''}
+                    aria-pressed={aiMode === 'page'}
+                    disabled={!doc}
+                    onClick={() => setAiMode('page')}
+                    title="Generate a new page inside this design"
+                  >
+                    New page
                   </button>
-                  <button className={aiPreset === 'square' ? 'active' : ''} onClick={() => setAiPreset('square')}>
-                    Square
+                  <button
+                    className={aiMode === 'new' ? 'active' : ''}
+                    aria-pressed={aiMode === 'new'}
+                    onClick={() => setAiMode('new')}
+                    title="Create a separate design document"
+                  >
+                    New design
                   </button>
                 </div>
+                {aiMode === 'edit' && (
+                  <>
+                    {selectedNodes.length > 0 ? (
+                      <div className="design-ai-target">
+                        <span>
+                          Editing: {selectedNodes.map((node) => node.name).slice(0, 3).join(', ')}
+                          {selectedNodes.length > 3 ? ` +${selectedNodes.length - 3} more` : ''}
+                        </span>
+                        <button className="studio-mini-btn" onClick={() => setSelected([])} title="Clear selection — edit the whole page" aria-label="Clear target selection">
+                          <Glyph name="close" size={11} />
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="studio-hint">No layer selected — AI will restyle this whole page. Select layers above to target them.</p>
+                    )}
+                    <div className="design-ai-chips">
+                      {[
+                        'Improve layout, spacing and hierarchy',
+                        'Recolour with a calmer, more polished palette',
+                        'Restyle: softer corners and gentler shadows',
+                        'Make the text larger, bolder and more readable',
+                      ].map((chip) => (
+                        <button key={chip} disabled={busy === 'ai' || !doc} onClick={() => void reviseSelected(chip)}>
+                          {chip}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+                {aiMode !== 'edit' && (
+                  <div className="studio-segmented">
+                    <button className={aiPreset === 'desktop' ? 'active' : ''} aria-pressed={aiPreset === 'desktop'} onClick={() => setAiPreset('desktop')}>
+                      Desktop
+                    </button>
+                    <button className={aiPreset === 'mobile' ? 'active' : ''} aria-pressed={aiPreset === 'mobile'} onClick={() => setAiPreset('mobile')}>
+                      Mobile
+                    </button>
+                    <button className={aiPreset === 'square' ? 'active' : ''} aria-pressed={aiPreset === 'square'} onClick={() => setAiPreset('square')}>
+                      Square
+                    </button>
+                  </div>
+                )}
                 <label className="studio-field">
-                  <span>Prompt</span>
+                  <span>{aiMode === 'edit' ? 'What should AI change?' : 'Prompt'}</span>
                   <textarea
                     rows={5}
                     value={prompt}
                     onChange={(event) => setPrompt(event.target.value)}
-                    placeholder="A calm analytics dashboard for a climate startup, dark mode, one accent colour…"
+                    placeholder={
+                      aiMode === 'edit'
+                        ? 'e.g. Make the hero card rounder with a calmer blue…'
+                        : 'A calm analytics dashboard for a climate startup, dark mode, one accent colour…'
+                    }
                   />
                 </label>
                 <button className="primary-btn small studio-wide-btn" onClick={() => void generateDesign()} disabled={busy === 'ai'}>
-                  <Glyph name="sparkle" size={13} /> {busy === 'ai' ? 'Designing…' : 'Generate canvas'}
+                  <Glyph name="sparkle" size={13} />{' '}
+                  {busy === 'ai'
+                    ? 'Working…'
+                    : aiMode === 'edit'
+                      ? 'Improve this page'
+                      : aiMode === 'page'
+                        ? 'Generate new page'
+                        : 'Generate canvas'}
                 </button>
                 <p className="studio-hint">
-                  The model returns HTML and Ariadne converts it into frames, text and shapes. With no provider
-                  configured, the local layout engine takes over.
+                  {aiMode === 'edit'
+                    ? 'Same design, same page — only the layers you described change. Undo restores them.'
+                    : aiMode === 'page'
+                      ? 'Adds a freshly designed page to this design; your existing pages are untouched.'
+                      : 'Creates a separate design in the list. The model returns HTML and Ariadne converts it into frames, text and shapes; with no provider configured, the local layout engine takes over.'}
                 </p>
 
                 <div className="studio-inspector-divider" />
@@ -2368,6 +3507,159 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
             <span>Replace the current design instead of creating a new one</span>
           </label>
         </StudioModal>
+      )}
+
+      {contextMenu && (
+        <div
+          className="design-context-menu"
+          role="menu"
+          style={{
+            left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 224)),
+            top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 340)),
+          }}
+          onPointerDown={(event) => event.stopPropagation()}
+          onContextMenu={(event) => event.preventDefault()}
+        >
+          {(() => {
+            const menuNode = contextMenu.nodeId && page ? page.nodes.find((node) => node.id === contextMenu.nodeId) : null
+            if (menuNode) {
+              return (
+                <>
+                  <button role="menuitem" onClick={() => { setContextMenu(null); duplicateSelected() }}>
+                    Duplicate <kbd>Ctrl D</kbd>
+                  </button>
+                  <button role="menuitem" onClick={() => { setContextMenu(null); copySelected() }}>
+                    Copy <kbd>Ctrl C</kbd>
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setContextMenu(null)
+                      if (clipboardRef.current.length > 0) pasteClipboard()
+                    }}
+                    disabled={clipboardRef.current.length === 0}
+                  >
+                    Paste <kbd>Ctrl V</kbd>
+                  </button>
+                  {selectedNodes.length > 1 && (
+                    <button role="menuitem" onClick={() => { setContextMenu(null); groupSelected() }}>
+                      Group selection <kbd>Ctrl G</kbd>
+                    </button>
+                  )}
+                  {menuNode.type === 'group' && (
+                    <button role="menuitem" onClick={() => { setContextMenu(null); ungroupSelected() }}>
+                      Ungroup <kbd>Ctrl ⇧ G</kbd>
+                    </button>
+                  )}
+                  <span className="design-context-sep" />
+                  <button role="menuitem" onClick={() => { setContextMenu(null); reorderSelection('front') }}>
+                    Bring to front
+                  </button>
+                  <button role="menuitem" onClick={() => { setContextMenu(null); reorderSelection('forward') }}>
+                    Bring forward <kbd>Ctrl ]</kbd>
+                  </button>
+                  <button role="menuitem" onClick={() => { setContextMenu(null); reorderSelection('backward') }}>
+                    Send backward <kbd>Ctrl [</kbd>
+                  </button>
+                  <button role="menuitem" onClick={() => { setContextMenu(null); reorderSelection('back') }}>
+                    Send to back
+                  </button>
+                  <span className="design-context-sep" />
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setContextMenu(null)
+                      toggleNode(menuNode, { locked: !menuNode.locked })
+                    }}
+                  >
+                    {menuNode.locked ? 'Unlock layer' : 'Lock layer'}
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setContextMenu(null)
+                      toggleNode(menuNode, { visible: !menuNode.visible })
+                    }}
+                  >
+                    {menuNode.visible ? 'Hide layer' : 'Show layer'}
+                  </button>
+                  {menuNode.type === 'text' && (
+                    <button role="menuitem" onClick={() => { setContextMenu(null); startEditing(menuNode) }}>
+                      Edit text <kbd>Enter</kbd>
+                    </button>
+                  )}
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setContextMenu(null)
+                      setInspectorTab('ai')
+                      setAiMode('edit')
+                    }}
+                  >
+                    ✦ Improve with AI…
+                  </button>
+                  {menuNode.type === 'image' && (
+                    <button
+                      role="menuitem"
+                      disabled={busy === 'breakdown'}
+                      onClick={() => {
+                        setContextMenu(null)
+                        void breakdownImage(menuNode.id)
+                      }}
+                    >
+                      ✦ Break down into layers…
+                    </button>
+                  )}
+                  <span className="design-context-sep" />
+                  <button role="menuitem" className="danger" onClick={() => { setContextMenu(null); deleteSelected() }}>
+                    Delete <kbd>Del</kbd>
+                  </button>
+                </>
+              )
+            }
+            return (
+              <>
+                <button
+                  role="menuitem"
+                  disabled={clipboardRef.current.length === 0}
+                  onClick={() => { setContextMenu(null); pasteClipboard() }}
+                >
+                  Paste <kbd>Ctrl V</kbd>
+                </button>
+                <button role="menuitem" onClick={() => { setContextMenu(null); imageInputRef.current?.click() }}>
+                  Upload image…
+                </button>
+                <button role="menuitem" onClick={() => { setContextMenu(null); void addImage() }}>
+                  Add image from URL…
+                </button>
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null)
+                    const current = docRef.current
+                    if (!current) return
+                    const nodes = activeDesignPage(current).nodes
+                    setSelected(
+                      nodes
+                        .filter((node) => node.type !== 'group' && node.visible)
+                        .map((node) => designRootAncestor(nodes, node.id))
+                        .filter((id, index, list) => list.indexOf(id) === index)
+                    )
+                  }}
+                >
+                  Select all <kbd>Ctrl A</kbd>
+                </button>
+                <span className="design-context-sep" />
+                <button role="menuitem" onClick={() => { setContextMenu(null); fitToScreen() }}>
+                  Fit to screen <kbd>Ctrl 0</kbd>
+                </button>
+                <button role="menuitem" onClick={() => { setContextMenu(null); void addPage() }}>
+                  Add page
+                </button>
+              </>
+            )
+          })()}
+        </div>
       )}
 
       {shareOpen && (

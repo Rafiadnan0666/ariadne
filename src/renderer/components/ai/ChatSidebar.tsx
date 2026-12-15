@@ -143,6 +143,28 @@ interface ToolResultEntry {
   error?: string
 }
 
+/** CAPTCHA / login / verification handoff from the main process. */
+interface AgentHandoff {
+  kind: string
+  label?: string
+  reason: string
+  selector?: string
+  rect?: { x: number; y: number; width: number; height: number }
+  tabId?: string
+  url?: string
+}
+
+type SwarmTaskStatus = 'running' | 'done' | 'error' | 'skipped'
+
+interface SwarmTaskState {
+  index: number
+  title: string
+  status: SwarmTaskStatus
+  summary?: string
+  error?: string
+  usage?: { promptTokens: number; completionTokens: number; totalTokens: number }
+}
+
 const ToolCallList: React.FC<{ calls: ToolCall[] }> = ({ calls }) => (
   <div className="ai-tool-calls">
     {calls.map((tc, idx) => (
@@ -353,6 +375,8 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const [agentRunning, setAgentRunning] = useState(false)
   const [pendingToolCall, setPendingToolCall] = useState<PendingToolCall | null>(null)
   const [pendingToolCalls, setPendingToolCalls] = useState<PendingToolCall[]>([])
+  const [agentHandoff, setAgentHandoff] = useState<AgentHandoff | null>(null)
+  const [swarmTasks, setSwarmTasks] = useState<SwarmTaskState[]>([])
   const [ragMode, setRagMode] = useState<'off' | 'active' | 'all'>('off')
   const [ragBusy, setRagBusy] = useState(false)
   const [ragInfo, setRagInfo] = useState<{ sources: number; chunks: number } | null>(null)
@@ -606,8 +630,63 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       // The main process already streams an `observe` step with the result.
       // Keep this handler to accumulate structured calls/results for the
       // final trace without duplicating that line.
+      // Fallback: a tool result can itself carry a handoff (older runs or
+      // direct execute-tools batches) even if the dedicated event missed us.
+      const rawResult = payload.result.result as
+        | { handoff?: boolean; reason?: string; challenge?: { kind?: string; label?: string; selector?: string }; url?: string; tabId?: string }
+        | undefined
+      if (rawResult?.handoff) {
+        setAgentHandoff({
+          kind: rawResult.challenge?.kind || 'verification',
+          label: rawResult.challenge?.label,
+          reason: rawResult.reason || 'Ariadne needs you to complete a verification step in the browser window.',
+          selector: rawResult.challenge?.selector,
+          tabId: rawResult.tabId,
+          url: rawResult.url,
+        })
+      }
     })
     return () => unsub()
+  }, [isOpen])
+
+  // Agent: human-verification handoff (CAPTCHA / login / OTP / Cloudflare).
+  // The main process has already switched to the blocked tab, highlighted the
+  // exact element and focused/flashed the window; this card tells the user
+  // what to do and offers Resume.
+  useEffect(() => {
+    if (!isOpen) return
+    const unsub = window.electronAPI.ai.onAgentHandoff?.((payload: AgentHandoff) => {
+      setAgentHandoff(payload)
+    })
+    return () => unsub?.()
+  }, [isOpen])
+
+  // Agent: swarm sub-agent progress.
+  useEffect(() => {
+    if (!isOpen) return
+    const unsub = window.electronAPI.ai.onAgentSwarm?.((event: any) => {
+      const index = Number(event?.index)
+      if (!Number.isFinite(index)) return
+      const title = String(event.title || `Task ${index + 1}`)
+      setSwarmTasks((prev) => {
+        const next = [...prev]
+        const existing = next.findIndex((task) => task.index === index)
+        const status: SwarmTaskStatus =
+          event.type === 'done' ? 'done' : event.type === 'error' ? 'error' : event.type === 'skipped' ? 'skipped' : 'running'
+        const entry: SwarmTaskState = {
+          index,
+          title,
+          status,
+          summary: event.summary ? String(event.summary) : existing >= 0 ? next[existing].summary : undefined,
+          error: event.error ? String(event.error) : undefined,
+          usage: event.usage || (existing >= 0 ? next[existing].usage : undefined),
+        }
+        if (existing >= 0) next[existing] = entry
+        else next.push(entry)
+        return next.sort((a, b) => a.index - b.index)
+      })
+    })
+    return () => unsub?.()
   }, [isOpen])
 
   const currentModel = models.find((model) => model.id === slots[selectedSlot]) || null
@@ -830,6 +909,8 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
     setAgentRunning(false)
     setAgentSteps([])
     setPendingToolCalls([])
+    setAgentHandoff(null)
+    setSwarmTasks([])
   }, [])
 
   const retry = useCallback(
@@ -888,6 +969,8 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       setAgentRunning(true)
       setAgentSteps([])
       setPendingToolCalls([])
+      setAgentHandoff(null)
+      setSwarmTasks([])
 
       try {
         // The main process resolves the live webContents from the tab id.
@@ -967,10 +1050,22 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
     [pendingToolCalls, notify]
   )
 
+  // Agent: resume after the user completes a CAPTCHA/login/verification step.
+  // The agent loop pauses on handoff, so resuming starts a fresh run on the
+  // current page with full context of what was blocked.
+  const resumeAfterHandoff = useCallback(async () => {
+    setAgentHandoff(null)
+    await runAgent(
+      "I've completed the verification step in the browser window. Continue the previous task from the current page."
+    )
+  }, [runAgent])
+
   const clearChat = useCallback(() => {
     setMessages([])
     setAgentSteps([])
     setPendingToolCalls([])
+    setAgentHandoff(null)
+    setSwarmTasks([])
     setAgentMode(false)
   }, [])
 
@@ -1706,6 +1801,40 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         </div>
       )}
 
+      {swarmTasks.length > 0 && (
+        <div className="ai-agent-swarm">
+          <div className="ai-agent-swarm-header">
+            <span className="ai-agent-swarm-title">
+              <Icon name="layers" size={12} /> Swarm sub-agents
+            </span>
+            <span className="ai-agent-swarm-count">
+              {swarmTasks.filter((task) => task.status === 'done').length}/{swarmTasks.length} done
+            </span>
+          </div>
+          <div className="ai-agent-swarm-list">
+            {swarmTasks.map((task) => (
+              <div key={task.index} className={`ai-agent-swarm-task ${task.status}`}>
+                <span className="ai-agent-swarm-status" aria-hidden="true">
+                  {task.status === 'running' ? '…' : task.status === 'done' ? '✓' : task.status === 'skipped' ? '−' : '!'}
+                </span>
+                <span className="ai-agent-swarm-task-main">
+                  <span className="ai-agent-swarm-task-title">{task.title}</span>
+                  {task.status === 'done' && task.summary && (
+                    <span className="ai-agent-swarm-task-summary">{task.summary}</span>
+                  )}
+                  {(task.status === 'error' || task.status === 'skipped') && task.error && (
+                    <span className="ai-agent-swarm-task-error">{task.error}</span>
+                  )}
+                </span>
+                {task.usage && task.usage.totalTokens > 0 && (
+                  <span className="ai-agent-swarm-task-tokens">{formatTokens(task.usage.totalTokens)} tok</span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {pendingToolCalls.length > 0 && (
         <div className="ai-agent-approval">
           <div className="ai-agent-approval-header">
@@ -1749,6 +1878,39 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {agentHandoff && (
+        <div className="ai-agent-handoff" role="alert">
+          <div className="ai-agent-handoff-header">
+            <span className="ai-agent-handoff-title">
+              <Icon name="alert-triangle" size={12} /> {agentHandoff.label || 'Verification needed'}
+            </span>
+            <span className="ai-agent-handoff-pulse" aria-hidden="true" />
+          </div>
+          <p className="ai-agent-handoff-reason">{agentHandoff.reason}</p>
+          {agentHandoff.url && (
+            <p className="ai-agent-handoff-url" title={agentHandoff.url}>
+              {hostOf(agentHandoff.url)}
+              {agentHandoff.selector ? ` · ${agentHandoff.selector}` : ''}
+            </p>
+          )}
+          <p className="ai-agent-handoff-hint">
+            The blocking element is highlighted in the browser window. Complete it there, then resume.
+          </p>
+          <div className="ai-agent-handoff-actions">
+            <button className="secondary-btn small" onClick={() => setAgentHandoff(null)}>
+              Dismiss
+            </button>
+            <button
+              className="primary-btn small"
+              disabled={loading || agentRunning}
+              onClick={() => void resumeAfterHandoff()}
+            >
+              <Icon name="check" size={12} /> I&apos;m done — continue
+            </button>
+          </div>
         </div>
       )}
 

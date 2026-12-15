@@ -19,6 +19,8 @@ const EVENT_CHANNELS = new Set([
   'ai:agent:tool-call',
   'ai:agent:tool-result',
   'ai:agent:tool-approval-request',
+  'ai:agent:handoff',
+  'ai:agent:swarm',
   'ai:detached-context',
   'ai:detached-closed',
   'open-settings',
@@ -230,6 +232,8 @@ const ai = {
   onAgentStep: (callback: (step: any) => void) => on('ai:agent:step', callback),
   onAgentToolCall: (callback: (payload: { toolCall: any; preview: string; requiresApproval: boolean; origin?: string }) => void) => on('ai:agent:tool-call', callback),
   onAgentToolResult: (callback: (payload: { toolCall: any; result: { success: boolean; result?: unknown; error?: string } }) => void) => on('ai:agent:tool-result', callback),
+  onAgentHandoff: (callback: (payload: { kind: string; label?: string; reason: string; selector?: string; rect?: { x: number; y: number; width: number; height: number }; tabId?: string; url?: string }) => void) => on('ai:agent:handoff', callback),
+  onAgentSwarm: (callback: (event: any) => void) => on('ai:agent:swarm', callback),
   getToolApprovalDecisions: () => invoke<Record<string, boolean>>('ai:agent:tool-approval:decisions'),
   clearToolApprovals: (origin?: string, tool?: string) => invoke<any>('ai:agent:tool-approval:clear', origin, tool),
   // Detached AI window
@@ -294,6 +298,7 @@ const context = {
   removeItem: (itemId: string) => invoke<any>('context:remove-item', itemId),
   removeTab: (tabId: string) => invoke<any>('context:remove-tab', tabId),
   getItemText: (itemId: string) => invoke<any>('context:get-item-text', itemId),
+  getState: () => invoke<any>('context:get-state'),
   screenshot: (tabId: string) => invoke<any>('context:screenshot', tabId),
   markTabPrivate: (tabId: string, isPrivate: boolean) => invoke<any>('context:mark-tab-private', tabId, isPrivate),
 }
@@ -335,6 +340,11 @@ const design = {
   duplicate: (documentId: string) => invoke<any>('design:duplicate', documentId),
   generate: (prompt: string, options?: { title?: string; width?: number; height?: number }) =>
     invoke<any>('design:generate', prompt, options),
+  generatePage: (payload: { documentId: string; prompt: string; width?: number; height?: number; pageName?: string }) =>
+    invoke<any>('design:generate-page', payload),
+  revise: (payload: { documentId: string; instruction: string; targetNodeIds?: string[]; pageId?: string }) =>
+    invoke<any>('design:revise', payload),
+  breakdown: (payload: { documentId: string; nodeId: string }) => invoke<any>('design:breakdown', payload),
   saveImage: (payload: { dataUrl: string; title?: string }) => invoke<any>('design:save-image', payload),
   onUpdated: (callback: (state: any) => void) => on('design:updated', callback),
 }
@@ -349,10 +359,15 @@ const docs = {
   delete: (documentId: string) => invoke<any>('docs:delete', documentId),
   duplicate: (documentId: string) => invoke<any>('docs:duplicate', documentId),
   import: () => invoke<any>('docs:import'),
+  importTemplate: (documentId?: string) => invoke<any>('docs:import-template', documentId),
   export: (payload: { documentId?: string; title?: string }) => invoke<any>('docs:export', payload),
   mirrorPath: (documentId: string) => invoke<string | null>('docs:mirror-path', documentId),
   openFolder: () => invoke<string>('docs:open-folder'),
-  generate: (prompt: string, options?: { title?: string }) => invoke<any>('docs:generate', prompt, options),
+  generate: (prompt: string, options?: { title?: string; documentId?: string; mode?: 'new' | 'edit' }) =>
+    invoke<any>('docs:generate', prompt, options),
+  improveBlock: (payload: { documentId: string; blockId: string; instruction: string }) =>
+    invoke<any>('docs:improve-block', payload),
+  saveOriginal: (documentId: string) => invoke<any>('docs:save-original', documentId),
   onUpdated: (callback: (state: any) => void) => on('docs:updated', callback),
 }
 

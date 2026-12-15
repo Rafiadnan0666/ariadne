@@ -88,6 +88,8 @@ export type DesignOperation =
   | { op: 'delete'; id: string }
   | { op: 'duplicate'; id: string }
   | { op: 'reorder'; id: string; index: number }
+  | { op: 'group'; ids: string[] }
+  | { op: 'ungroup'; id: string }
   | { op: 'replace-nodes'; nodes: Array<Partial<DesignNode>> }
   | { op: 'clear' }
   | { op: 'title'; title: string }
@@ -96,6 +98,23 @@ export type DesignOperation =
   | { op: 'add-page'; name?: string; background?: string }
   | { op: 'delete-page'; pageId: string }
   | { op: 'set-page'; pageId: string }
+
+export interface DesignRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface DesignGuide {
+  orientation: 'v' | 'h'
+  /** World coordinate of the guide line. */
+  position: number
+  start: number
+  end: number
+  /** Which edge/center produced the guide. */
+  source?: string
+}
 
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, Number.isFinite(value) ? value : min))
@@ -200,6 +219,207 @@ export function activeDesignPage(document: DesignDocument): DesignPage {
   return document.pages.find((page) => page.id === document.activePageId) || document.pages[0]
 }
 
+/** Ids of a node plus every descendant (parentId chain), rooted at `id`. */
+export function designDescendantIds(nodes: Array<Pick<DesignNode, 'id' | 'parentId'>>, id: string): string[] {
+  const result = new Set<string>()
+  if (!nodes.some((node) => node.id === id)) return []
+  result.add(id)
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const node of nodes) {
+      if (node.parentId && result.has(node.parentId) && !result.has(node.id)) {
+        result.add(node.id)
+        grew = true
+      }
+    }
+  }
+  return Array.from(result)
+}
+
+/** Top-level group ancestor of a node, or the node itself when it is not grouped. */
+export function designRootAncestor(nodes: Array<Pick<DesignNode, 'id' | 'parentId'>>, id: string): string {
+  const byId = new Map(nodes.map((node) => [node.id, node]))
+  let current = id
+  const guard = new Set<string>()
+  while (!guard.has(current)) {
+    guard.add(current)
+    const node = byId.get(current)
+    if (!node?.parentId) break
+    const parent = byId.get(node.parentId)
+    if (!parent) break
+    current = parent.id
+  }
+  return current
+}
+
+export function designBounds(nodes: Array<Pick<DesignNode, 'x' | 'y' | 'width' | 'height'>>): DesignRect {
+  if (nodes.length === 0) return { x: 0, y: 0, width: 0, height: 0 }
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const node of nodes) {
+    minX = Math.min(minX, node.x)
+    minY = Math.min(minY, node.y)
+    maxX = Math.max(maxX, node.x + node.width)
+    maxY = Math.max(maxY, node.y + node.height)
+  }
+  return { x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) }
+}
+
+/**
+ * Snap a moving rect to artboard and sibling edges/centres. Returns the
+ * adjusted top-left plus alignment guides in world coordinates.
+ */
+export function snapDesignRect(
+  rect: DesignRect,
+  targets: Array<DesignRect & { id?: string }>,
+  artboard: { width: number; height: number },
+  threshold = 6
+): { x: number; y: number; guides: DesignGuide[] } {
+  const xCandidates: Array<{ offset: number; position: number }> = [
+    { offset: 0, position: 0 },
+    { offset: rect.width / 2, position: artboard.width / 2 },
+    { offset: rect.width, position: artboard.width },
+  ]
+  const yCandidates: Array<{ offset: number; position: number }> = [
+    { offset: 0, position: 0 },
+    { offset: rect.height / 2, position: artboard.height / 2 },
+    { offset: rect.height, position: artboard.height },
+  ]
+  for (const target of targets) {
+    xCandidates.push(
+      { offset: 0, position: target.x },
+      { offset: rect.width / 2, position: target.x + target.width / 2 },
+      { offset: rect.width, position: target.x + target.width }
+    )
+    yCandidates.push(
+      { offset: 0, position: target.y },
+      { offset: rect.height / 2, position: target.y + target.height / 2 },
+      { offset: rect.height, position: target.y + target.height }
+    )
+  }
+  let bestX: { delta: number; position: number } | null = null
+  for (const candidate of xCandidates) {
+    const delta = candidate.position - (rect.x + candidate.offset)
+    if (Math.abs(delta) <= threshold && (!bestX || Math.abs(delta) < Math.abs(bestX.delta))) {
+      bestX = { delta, position: candidate.position }
+    }
+  }
+  let bestY: { delta: number; position: number } | null = null
+  for (const candidate of yCandidates) {
+    const delta = candidate.position - (rect.y + candidate.offset)
+    if (Math.abs(delta) <= threshold && (!bestY || Math.abs(delta) < Math.abs(bestY.delta))) {
+      bestY = { delta, position: candidate.position }
+    }
+  }
+  const x = rect.x + (bestX?.delta || 0)
+  const y = rect.y + (bestY?.delta || 0)
+  const guides: DesignGuide[] = []
+  if (bestX) {
+    const touching = targets.filter(
+      (target) =>
+        Math.abs(target.x - bestX!.position) < 0.5 ||
+        Math.abs(target.x + target.width / 2 - bestX!.position) < 0.5 ||
+        Math.abs(target.x + target.width - bestX!.position) < 0.5 ||
+        bestX!.position === 0 ||
+        bestX!.position === artboard.width ||
+        bestX!.position === artboard.width / 2
+    )
+    const ys = touching.flatMap((target) => [target.y, target.y + target.height])
+    guides.push({
+      orientation: 'v',
+      position: bestX.position,
+      start: ys.length ? Math.min(y, ...ys) : 0,
+      end: ys.length ? Math.max(y + rect.height, ...ys) : artboard.height,
+      source: 'snap',
+    })
+  }
+  if (bestY) {
+    const touching = targets.filter(
+      (target) =>
+        Math.abs(target.y - bestY!.position) < 0.5 ||
+        Math.abs(target.y + target.height / 2 - bestY!.position) < 0.5 ||
+        Math.abs(target.y + target.height - bestY!.position) < 0.5 ||
+        bestY!.position === 0 ||
+        bestY!.position === artboard.height ||
+        bestY!.position === artboard.height / 2
+    )
+    const xs = touching.flatMap((target) => [target.x, target.x + target.width])
+    guides.push({
+      orientation: 'h',
+      position: bestY.position,
+      start: xs.length ? Math.min(x, ...xs) : 0,
+      end: xs.length ? Math.max(x + rect.width, ...xs) : artboard.width,
+      source: 'snap',
+    })
+  }
+  return { x, y, guides }
+}
+
+/**
+ * Rotation-aware resize. `dx`/`dy` are world-space pointer deltas from the
+ * opposite corner; the returned rect is the node's unrotated box.
+ */
+export function resizeDesignRect(
+  origin: DesignRect & { rotation?: number },
+  dir: string,
+  dx: number,
+  dy: number,
+  options: { keepAspect?: boolean; fromCenter?: boolean } = {}
+): DesignRect {
+  const rotation = ((origin.rotation || 0) * Math.PI) / 180
+  const cos = Math.cos(rotation)
+  const sin = Math.sin(rotation)
+  // Project the pointer delta onto the node's local axes.
+  const localDx = dx * cos + dy * sin
+  const localDy = -dx * sin + dy * cos
+  const dirX = dir.includes('e') ? 1 : dir.includes('w') ? -1 : 0
+  const dirY = dir.includes('s') ? 1 : dir.includes('n') ? -1 : 0
+  let width = origin.width
+  let height = origin.height
+  let localShiftX = 0
+  let localShiftY = 0
+  if (dirX !== 0) {
+    const nextWidth = options.fromCenter
+      ? Math.max(2, origin.width + dirX * localDx * 2)
+      : Math.max(2, origin.width + dirX * localDx)
+    localShiftX = options.fromCenter ? 0 : (dirX * (nextWidth - origin.width)) / 2
+    width = nextWidth
+  }
+  if (dirY !== 0) {
+    const nextHeight = options.fromCenter
+      ? Math.max(2, origin.height + dirY * localDy * 2)
+      : Math.max(2, origin.height + dirY * localDy)
+    localShiftY = options.fromCenter ? 0 : (dirY * (nextHeight - origin.height)) / 2
+    height = nextHeight
+  }
+  if (options.keepAspect && dirX !== 0 && dirY !== 0 && origin.width > 0 && origin.height > 0) {
+    const ratio = origin.width / origin.height
+    if (Math.abs(width - origin.width) >= Math.abs(height - origin.height)) {
+      const nextHeight = Math.max(2, width / ratio)
+      if (!options.fromCenter) localShiftY = (dirY * (nextHeight - origin.height)) / 2
+      height = nextHeight
+    } else {
+      const nextWidth = Math.max(2, height * ratio)
+      if (!options.fromCenter) localShiftX = (dirX * (nextWidth - origin.width)) / 2
+      width = nextWidth
+    }
+  }
+  // Rotate the local centre shift back into world space.
+  const worldShiftX = localShiftX * cos - localShiftY * sin
+  const worldShiftY = localShiftX * sin + localShiftY * cos
+  const centerX = origin.x + origin.width / 2 + worldShiftX
+  const centerY = origin.y + origin.height / 2 + worldShiftY
+  return {
+    x: centerX - width / 2,
+    y: centerY - height / 2,
+    width,
+    height,
+  }
+}
+
 /** Apply a batch of operations atomically and return the new document. */
 export function applyDesignOperations(document: DesignDocument, operations: DesignOperation[]): DesignDocument {
   const next: DesignDocument = {
@@ -235,29 +455,97 @@ export function applyDesignOperations(document: DesignDocument, operations: Desi
       }
       case 'delete': {
         const before = page.nodes.length
-        page.nodes = page.nodes.filter((node) => node.id !== operation.id && node.parentId !== operation.id)
+        const doomed = new Set(designDescendantIds(page.nodes, operation.id))
+        if (doomed.size > 0) {
+          page.nodes = page.nodes.filter((node) => !doomed.has(node.id))
+        }
         if (page.nodes.length !== before) structureChanged = true
         break
       }
       case 'duplicate': {
+        const sourceIds = designDescendantIds(page.nodes, operation.id)
         const source = page.nodes.find((node) => node.id === operation.id)
-        if (!source) break
-        const clone = createDesignNode({
-          ...source,
-          id: designUid(source.type[0]),
-          name: `${source.name} copy`,
-          x: source.x + 24,
-          y: source.y + 24,
-        })
-        page.nodes.push(clone)
+        if (!source || sourceIds.length === 0) break
+        const idMap = new Map<string, string>()
+        for (const id of sourceIds) {
+          const original = page.nodes.find((node) => node.id === id)!
+          idMap.set(id, designUid(original.type[0]))
+        }
+        const clones = page.nodes
+          .filter((node) => idMap.has(node.id))
+          .map((node) =>
+            createDesignNode({
+              ...node,
+              id: idMap.get(node.id)!,
+              parentId: node.parentId && idMap.has(node.parentId) ? idMap.get(node.parentId)! : node.parentId,
+              name: node.id === source.id ? `${node.name} copy` : node.name,
+              x: node.x + 24,
+              y: node.y + 24,
+              updatedAt: Date.now(),
+            })
+          )
+        page.nodes.push(...clones)
         structureChanged = true
         break
       }
       case 'reorder': {
         const index = page.nodes.findIndex((node) => node.id === operation.id)
         if (index === -1) break
-        const [node] = page.nodes.splice(index, 1)
-        page.nodes.splice(clamp(Number(operation.index), 0, page.nodes.length), 0, node)
+        const subtree = new Set(designDescendantIds(page.nodes, operation.id))
+        const block = page.nodes.filter((node) => subtree.has(node.id))
+        const rest = page.nodes.filter((node) => !subtree.has(node.id))
+        const insertAt = clamp(Math.round(Number(operation.index) || 0), 0, rest.length)
+        rest.splice(insertAt, 0, ...block)
+        page.nodes = rest
+        structureChanged = true
+        break
+      }
+      case 'group': {
+        const ids = Array.isArray(operation.ids) ? operation.ids : []
+        const existing = page.nodes.filter((node) => ids.includes(node.id))
+        if (existing.length < 2) break
+        const nested = new Set<string>()
+        for (const node of existing) {
+          let parentId = node.parentId
+          const guard = new Set<string>()
+          while (parentId && !guard.has(parentId)) {
+            guard.add(parentId)
+            if (ids.includes(parentId)) {
+              nested.add(node.id)
+              break
+            }
+            parentId = page.nodes.find((candidate) => candidate.id === parentId)?.parentId || null
+          }
+        }
+        const roots = existing.filter((node) => !nested.has(node.id))
+        if (roots.length < 2) break
+        const bounds = designBounds(roots)
+        const group = createDesignNode({
+          type: 'group',
+          name: 'Group',
+          x: bounds.x,
+          y: bounds.y,
+          width: bounds.width,
+          height: bounds.height,
+          fill: 'transparent',
+        })
+        for (const root of roots) {
+          const at = page.nodes.findIndex((node) => node.id === root.id)
+          if (at !== -1) page.nodes[at] = { ...page.nodes[at], parentId: group.id, updatedAt: Date.now() }
+        }
+        page.nodes.push(group)
+        structureChanged = true
+        break
+      }
+      case 'ungroup': {
+        const group = page.nodes.find((node) => node.id === operation.id && node.type === 'group')
+        if (!group) break
+        const nextParent = group.parentId || null
+        page.nodes = page.nodes
+          .filter((node) => node.id !== group.id)
+          .map((node) =>
+            node.parentId === group.id ? { ...node, parentId: nextParent, updatedAt: Date.now() } : node
+          )
         structureChanged = true
         break
       }
@@ -317,6 +605,177 @@ export function applyDesignOperations(document: DesignDocument, operations: Desi
     next.updatedAt = Date.now()
   }
   return next
+}
+
+/* ------------------------------------------------------------------ */
+/* Image breakdown: vision JSON -> editable canvas nodes               */
+/* ------------------------------------------------------------------ */
+
+const clamp01 = (value: unknown, fallback: number): number => {
+  const n = Number(value)
+  return Number.isFinite(n) ? clamp(n, 0, 1) : fallback
+}
+
+const hexColor = (value: unknown, fallback: string): string => {
+  const s = String(value || '').trim()
+  return /^#[0-9a-f]{3,8}$/i.test(s) || /^transparent$/i.test(s) ? s : fallback
+}
+
+/**
+ * Turn a vision model's breakdown of an image into canvas nodes placed
+ * inside `rect` (the image node's bounds). Coordinates in the payload are
+ * normalized 0..1 over the image; fontSize is either a fraction of the
+ * image height (<1) or pixels. A background rect is emitted first when
+ * the model reports a dominant background colour, so every extracted
+ * element stays editable in the layers panel.
+ */
+export function breakdownToNodes(payload: unknown, rect: DesignRect): Array<Partial<DesignNode>> {
+  const root = (payload && typeof payload === 'object' ? payload : {}) as {
+    background?: unknown
+    elements?: unknown
+  }
+  const elements = Array.isArray(root.elements) ? root.elements : []
+  const nodes: Array<Partial<DesignNode>> = []
+  const spansFull = (el: Record<string, unknown>) =>
+    clamp01(el.x, 0) <= 0.02 && clamp01(el.y, 0) <= 0.02 && clamp01(el.width, 0) >= 0.95
+
+  const background = hexColor(root.background, '')
+  if (background && background.toLowerCase() !== 'transparent') {
+    nodes.push({
+      type: 'rect',
+      name: 'Background',
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      fill: background,
+      radius: 0,
+    })
+  }
+
+  for (const raw of elements.slice(0, 80)) {
+    if (!raw || typeof raw !== 'object') continue
+    const el = raw as Record<string, unknown>
+    const kind = String(el.kind || el.type || 'rect').toLowerCase()
+    const x = rect.x + clamp01(el.x, 0) * rect.width
+    const y = rect.y + clamp01(el.y, 0) * rect.height
+    const w = Math.max(4, clamp01(el.width, 0.2) * rect.width)
+    const h = Math.max(4, clamp01(el.height, 0.1) * rect.height)
+    if (kind === 'text') {
+      const text = String(el.text || '').trim()
+      if (!text) continue
+      const rawSize = Number(el.fontSize)
+      const fontSize = clamp(
+        Number.isFinite(rawSize) && rawSize > 0 ? (rawSize < 1 ? rawSize * rect.height : rawSize) : 16,
+        6,
+        400
+      )
+      nodes.push({
+        type: 'text',
+        name: String(el.name || text).slice(0, 60),
+        x,
+        y,
+        width: w,
+        height: Math.max(h, fontSize * 1.4),
+        text: text.slice(0, 2000),
+        fontSize: Math.round(fontSize),
+        fontWeight: clamp(Number(el.weight) || 400, 100, 900),
+        color: hexColor(el.color, '#e6e8eb'),
+        textAlign: el.align === 'center' || el.align === 'right' ? el.align : 'left',
+      })
+    } else if (kind === 'ellipse' || kind === 'circle') {
+      nodes.push({
+        type: 'ellipse',
+        name: String(el.name || 'Ellipse').slice(0, 60),
+        x,
+        y,
+        width: w,
+        height: h,
+        fill: hexColor(el.fill, '#7aa2f7'),
+        stroke: hexColor(el.stroke, 'transparent'),
+        strokeWidth: Number(el.strokeWidth) || 0,
+        radius: 0,
+        opacity: clamp01(el.opacity, 1),
+      })
+    } else if (kind === 'line') {
+      nodes.push({
+        type: 'line',
+        name: String(el.name || 'Line').slice(0, 60),
+        x,
+        y,
+        width: w,
+        height: Math.max(2, h),
+        fill: hexColor(el.fill || el.color, '#e6e8eb'),
+        stroke: 'transparent',
+        strokeWidth: 0,
+        radius: 0,
+      })
+    } else {
+      // rect / shape / card / button / unknown → editable rect
+      if (spansFull(el) && background) continue // whole-image rect duplicates the background
+      nodes.push({
+        type: 'rect',
+        name: String(el.name || 'Shape').slice(0, 60),
+        x,
+        y,
+        width: w,
+        height: h,
+        fill: hexColor(el.fill, '#2a2f3a'),
+        stroke: hexColor(el.stroke, 'transparent'),
+        strokeWidth: Number(el.strokeWidth) || 0,
+        radius: clamp(Number(el.radius) || 0, 0, 1000),
+        opacity: clamp01(el.opacity, 1),
+      })
+    }
+  }
+  return nodes
+}
+
+/** Extract the first JSON object/array from a model reply, tolerating fences and prose. */
+export function extractJsonValue(content: string): unknown {
+  const text = String(content || '')
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  const candidates = [fenced?.[1], text]
+  for (const candidate of candidates) {
+    if (!candidate) continue
+    try {
+      return JSON.parse(candidate.trim())
+    } catch {
+      // fall through to the balanced scan
+    }
+    // Balanced scan from every bracket, so a `{` inside a `[...]` (or vice
+    // versa) doesn't truncate the value the way first/last-index slicing did.
+    for (let start = 0; start < candidate.length; start++) {
+      const open = candidate[start]
+      if (open !== '{' && open !== '[') continue
+      let depth = 0
+      let inString = false
+      let escaped = false
+      for (let i = start; i < candidate.length; i++) {
+        const ch = candidate[i]
+        if (inString) {
+          if (escaped) escaped = false
+          else if (ch === '\\') escaped = true
+          else if (ch === '"') inString = false
+          continue
+        }
+        if (ch === '"') inString = true
+        else if (ch === '{' || ch === '[') depth++
+        else if (ch === '}' || ch === ']') {
+          depth--
+          if (depth === 0) {
+            try {
+              return JSON.parse(candidate.slice(start, i + 1))
+            } catch {
+              break
+            }
+          }
+          if (depth < 0) break
+        }
+      }
+    }
+  }
+  return null
 }
 
 /* ------------------------------------------------------------------ */

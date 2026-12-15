@@ -5,10 +5,13 @@ import {
   DocBlock,
   DocBlockType,
   DocDocument,
+  DocTemplate,
   DOC_PAGE_SIZES,
   createDocBlock,
   createDocDocument,
   escapeDocHtml,
+  formatDocCitation,
+  normalizeDocTemplate,
   sanitizeDocHtml,
 } from '../../shared/docs'
 import { createZip, STYLES_XML, type ZipEntry } from '../research/docx'
@@ -126,7 +129,7 @@ function imageInfo(src: string): { data: Buffer; extension: string; contentType:
 
 function inlineRuns(html: string, context: WriteContext): string {
   const source = sanitizeDocHtml(html || '')
-  const stack = { bold: false, italic: false, underline: false, strike: false, code: false, link: '' }
+  const stack = { bold: false, italic: false, underline: false, strike: false, code: false, sup: false, sub: false, link: '' }
   const output: string[] = []
   let linkDepth = 0
   const tokenPattern = /<[^>]+>|[^<]+/g
@@ -138,6 +141,8 @@ function inlineRuns(html: string, context: WriteContext): string {
     if (stack.italic) props.push('<w:i/>')
     if (stack.underline) props.push('<w:u w:val="single"/>')
     if (stack.strike) props.push('<w:strike/>')
+    if (stack.sup) props.push('<w:vertAlign w:val="superscript"/>')
+    if (stack.sub) props.push('<w:vertAlign w:val="subscript"/>')
     if (stack.code) props.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/><w:sz w:val="20"/><w:color w:val="C7254E"/>')
     if (stack.link) props.push('<w:color w:val="1F5FBF"/><w:u w:val="single"/>')
     const rPr = props.length > 0 ? `<w:rPr>${props.join('')}</w:rPr>` : ''
@@ -164,6 +169,8 @@ function inlineRuns(html: string, context: WriteContext): string {
     else if (tag === 'u') stack.underline = !closing
     else if (tag === 's' || tag === 'strike' || tag === 'del') stack.strike = !closing
     else if (tag === 'code') stack.code = !closing
+    else if (tag === 'sup') stack.sup = !closing
+    else if (tag === 'sub') stack.sub = !closing
     else if (tag === 'a') {
       if (!closing) {
         const href = token.match(/href="([^"]*)"/i)?.[1] || ''
@@ -315,6 +322,125 @@ function tableXml(block: DocBlock, context: WriteContext): string {
   return parts.join('')
 }
 
+function headerXmlFromText(text: string): string {
+  const safe = escapeXml(text).slice(0, 600)
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:p><w:pPr><w:jc w:val="right"/><w:spacing w:after="0"/></w:pPr><w:r><w:rPr><w:sz w:val="18"/><w:color w:val="8A857B"/></w:rPr><w:t xml:space="preserve">${safe}</w:t></w:r></w:p>
+</w:hdr>`
+}
+
+function footerXmlFromTemplate(text: string, pageNumbers: boolean): string {
+  const safe = escapeXml(text).slice(0, 600)
+  if (!pageNumbers) {
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:p><w:pPr><w:jc w:val="center"/><w:spacing w:after="0"/></w:pPr><w:r><w:rPr><w:sz w:val="18"/><w:color w:val="8A857B"/></w:rPr><w:t xml:space="preserve">${safe}</w:t></w:r></w:p>
+</w:ftr>`
+  }
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:p><w:pPr><w:jc w:val="center"/><w:spacing w:after="0"/></w:pPr>
+    ${safe ? `<w:r><w:rPr><w:sz w:val="18"/><w:color w:val="8A857B"/></w:rPr><w:t xml:space="preserve">${safe}  ·  </w:t></w:r>` : ''}
+    <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="8A857B"/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r>
+    <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="8A857B"/></w:rPr><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>
+    <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="8A857B"/></w:rPr><w:fldChar w:fldCharType="separate"/></w:r>
+    <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="8A857B"/></w:rPr><w:t>1</w:t></w:r>
+    <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="8A857B"/></w:rPr><w:fldChar w:fldCharType="end"/></w:r>
+  </w:p>
+</w:ftr>`
+}
+
+function safeRawHeaderFooter(xml: string | undefined, root: 'hdr' | 'ftr'): string | undefined {
+  if (!xml) return undefined
+  const trimmed = xml.trim()
+  if (!new RegExp(`<w:${root}\\b`).test(trimmed)) return undefined
+  // Raw parts with image/hyperlink relationships would dangle without their rels.
+  if (/<w:drawing\b|<a:blip\b|r:embed=|r:id=/.test(trimmed)) return undefined
+  if (!/xmlns:w=/.test(trimmed)) return undefined
+  // Local relationships inside header/footer are ignored, so remove reference attributes.
+  return trimmed.replace(/\s+r:id="[^"]*"/g, '').slice(0, 300000)
+}
+
+function styleColorFromXml(xml: string, styleId: string, fallback?: string): string | undefined {
+  const styleMatch = xml.match(
+    new RegExp(`<w:style\\b[^>]*w:styleId="${styleId}"[\\s\\S]*?<\\/w:style>`, 'i')
+  )?.[0]
+  const scope = styleMatch || ''
+  const color = scope.match(/<w:color\b[^>]*w:val="([0-9A-Fa-f]{6})"/)?.[1]
+  if (color) return `#${color.toLowerCase()}`
+  const themeColor = scope.match(/<w:color\b[^>]*w:themeColor="([^"]+)"/)?.[1]
+  if (themeColor) {
+    const themeMatch = xml.match(new RegExp(`<a:${themeColor}>[\\s\\S]*?val="([0-9A-Fa-f]{6})"`))
+    if (themeMatch) return `#${themeMatch[1].toLowerCase()}`
+  }
+  return fallback
+}
+
+function applyTemplateStyles(xml: string, template: DocTemplate): string {
+  let output = xml
+  const bodyFont = template.fontFamily
+  if (bodyFont) {
+    const escaped = escapeXml(bodyFont)
+    output = output.replace(
+      /(<w:rPrDefault>[\s\S]*?<w:rFonts\b)([^>]*?)(\/>)/,
+      (_match, start: string, attrs: string, end: string) => {
+        let nextAttrs = attrs
+        if (/w:ascii="/.test(nextAttrs)) nextAttrs = nextAttrs.replace(/w:ascii="[^"]*"/, `w:ascii="${escaped}"`)
+        else nextAttrs += ` w:ascii="${escaped}"`
+        if (/w:hAnsi="/.test(nextAttrs)) nextAttrs = nextAttrs.replace(/w:hAnsi="[^"]*"/, `w:hAnsi="${escaped}"`)
+        else nextAttrs += ` w:hAnsi="${escaped}"`
+        if (/w:cs="/.test(nextAttrs)) nextAttrs = nextAttrs.replace(/w:cs="[^"]*"/, `w:cs="${escaped}"`)
+        return `${start}${nextAttrs}${end}`
+      }
+    )
+  }
+  if (template.fontSizePt) {
+    const halfPoints = Math.round(template.fontSizePt * 2)
+    output = output.replace(
+      /(<w:rPrDefault>[\s\S]*?<w:sz\b[^>]*w:val=")\d+("[^>]*\/>[\s\S]*?<w:szCs\b[^>]*w:val=")\d+(")/,
+      `$1${halfPoints}$2${halfPoints}$3`
+    )
+  }
+  if (template.headingFontFamily) {
+    const escaped = escapeXml(template.headingFontFamily)
+    output = output.replace(
+      /(<w:style\b[^>]*w:styleId="Heading1"[\s\S]*?<w:rFonts\b)([^>]*?)(\/>)/,
+      (_match, start: string, attrs: string, end: string) => {
+        let next = attrs
+        if (/w:ascii="/.test(next)) next = next.replace(/w:ascii="[^"]*"/, `w:ascii="${escaped}"`)
+        else next += ` w:ascii="${escaped}"`
+        if (/w:hAnsi="/.test(next)) next = next.replace(/w:hAnsi="[^"]*"/, `w:hAnsi="${escaped}"`)
+        else next += ` w:hAnsi="${escaped}"`
+        return `${start}${next}${end}`
+      }
+    )
+  }
+  const tintStyle = (styleId: string, color?: string): void => {
+    if (!color) return
+    const hex = color.replace('#', '').toUpperCase()
+    output = output.replace(
+      new RegExp(`(<w:style\\b[^>]*w:styleId="${styleId}"[\\s\\S]*?)(<\\/w:style>)`, 'i'),
+      (whole: string, inner: string, end: string) => {
+        if (/<w:color\b/.test(inner)) return `${inner.replace(/<w:color\b[^>]*\/>/, `<w:color w:val="${hex}"/>`)}${end}`
+        if (/<\/w:rPr>/.test(inner)) return `${inner.replace(/<\/w:rPr>/, `<w:color w:val="${hex}"/></w:rPr>`)}${end}`
+        return whole
+      }
+    )
+  }
+  tintStyle('Normal', template.textColor)
+  tintStyle('Title', template.headingColor)
+  tintStyle('Heading1', template.headingColor)
+  tintStyle('Heading2', template.headingColor)
+  tintStyle('Heading3', template.headingColor)
+  tintStyle('Quote', template.accentColor)
+  return output
+}
+
+function escapeXmlRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
 function footerXml(title: string): string {
   const safeTitle = escapeXml(title).slice(0, 180)
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -338,6 +464,7 @@ function marginsFor(value: DocDocument['page']['margins']): { top: number; right
 
 export function buildDocxBuffer(document: DocDocument): Buffer {
   const context: WriteContext = { images: [], links: [], nextImage: 0, nextLink: 0, nextDrawing: 0 }
+  const template = normalizeDocTemplate(document.template)
   const body: string[] = []
   const listNums: Array<{ numId: number; abstractId: number }> = []
   let nextNumId = 2
@@ -404,17 +531,56 @@ export function buildDocxBuffer(document: DocDocument): Buffer {
       }
     }
   }
+  const citations = Array.isArray(document.citations) ? document.citations : []
+  if (citations.length > 0) {
+    body.push(paragraphXml(runText('References', { bold: true, size: 30 }), { style: 'Heading1', keepNext: true }))
+    citations.forEach((citation, index) => {
+      body.push(
+        paragraphXml(runText(formatDocCitation(citation, index), { size: 22 }), {
+          style: 'Bibliography',
+          spaceAfter: 120,
+        })
+      )
+    })
+  }
   if (body.length === 0) body.push(paragraphXml(''))
-  const page = DOC_PAGE_SIZES[document.page.size] || DOC_PAGE_SIZES.letter
-  const margins = marginsFor(document.page.margins)
+  const standardPage = DOC_PAGE_SIZES[document.page.size] || DOC_PAGE_SIZES.letter
+  const useRawSize = Boolean(
+    template?.pageWidth && template?.pageHeight && (!template.pageSize || template.pageSize === document.page.size)
+  )
+  const pageWidth = useRawSize ? Math.round(template!.pageWidth!) : standardPage.docxWidth
+  const pageHeight = useRawSize ? Math.round(template!.pageHeight!) : standardPage.docxHeight
+  const margins =
+    template?.margins && (!template.marginPreset || template.marginPreset === document.page.margins)
+      ? template.margins
+      : marginsFor(document.page.margins)
+  const headerXml =
+    safeRawHeaderFooter(template?.headerXml, 'hdr') ||
+    (template?.headerText ? headerXmlFromText(template.headerText) : undefined)
+  let footerXmlContent: string | undefined
+  if (template) {
+    footerXmlContent = safeRawHeaderFooter(template.footerXml, 'ftr')
+    if (!footerXmlContent && (template.footerText || template.hasPageNumbers || template.footerXml)) {
+      footerXmlContent = footerXmlFromTemplate(template.footerText || '', template.hasPageNumbers !== false)
+    }
+  } else {
+    footerXmlContent = footerXml(document.title)
+  }
+  const rawStyles =
+    template?.stylesXml && /<w:styles\b/.test(template.stylesXml) ? template.stylesXml : undefined
+  const stylesXml = template ? applyTemplateStyles(rawStyles || STYLES_XML, template) : STYLES_XML
+  const themeXml = template?.themeXml && /<a:theme\b/.test(template.themeXml) ? template.themeXml : undefined
+  const headerRef = headerXml ? '<w:headerReference w:type="default" r:id="rIdHeader"/>' : ''
+  const footerRef = footerXmlContent ? '<w:footerReference w:type="default" r:id="rIdFooter"/>' : ''
   const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
   <w:body>
     ${body.join('\n    ')}
     <w:sectPr>
-      <w:footerReference w:type="default" r:id="rIdFooter"/>
-      <w:pgSz w:w="${page.docxWidth}" w:h="${page.docxHeight}"/>
-      <w:pgMar w:top="${margins.top}" w:right="${margins.right}" w:bottom="${margins.bottom}" w:left="${margins.left}" w:header="720" w:footer="720" w:gutter="0"/>
+      ${headerRef}
+      ${footerRef}
+      <w:pgSz w:w="${pageWidth}" w:h="${pageHeight}"/>
+      <w:pgMar w:top="${Math.round(margins.top)}" w:right="${Math.round(margins.right)}" w:bottom="${Math.round(margins.bottom)}" w:left="${Math.round(margins.left)}" w:header="720" w:footer="720" w:gutter="0"/>
       <w:cols w:space="720"/>
       <w:docGrid w:linePitch="360"/>
     </w:sectPr>
@@ -451,7 +617,9 @@ export function buildDocxBuffer(document: DocDocument): Buffer {
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
   <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
   <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
-  <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>
+  ${headerXml ? '<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>' : ''}
+  ${footerXmlContent ? '<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>' : ''}
+  ${themeXml ? '<Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>' : ''}
   <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
   <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
 </Types>`
@@ -463,8 +631,22 @@ export function buildDocxBuffer(document: DocDocument): Buffer {
 </Relationships>`
   const documentRels = [
     '<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>',
-    '<Relationship Id="rIdFooter" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>',
+    ...(headerXml
+      ? [
+          '<Relationship Id="rIdHeader" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>',
+        ]
+      : []),
+    ...(footerXmlContent
+      ? [
+          '<Relationship Id="rIdFooter" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>',
+        ]
+      : []),
     '<Relationship Id="rIdNumbering" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>',
+    ...(themeXml
+      ? [
+          '<Relationship Id="rIdTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>',
+        ]
+      : []),
     ...context.links.map(
       (link) =>
         `<Relationship Id="${link.rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${escapeXml(
@@ -500,9 +682,11 @@ export function buildDocxBuffer(document: DocDocument): Buffer {
     { name: 'docProps/core.xml', data: Buffer.from(core, 'utf-8') },
     { name: 'docProps/app.xml', data: Buffer.from(app, 'utf-8') },
     { name: 'word/document.xml', data: Buffer.from(documentXml, 'utf-8') },
-    { name: 'word/styles.xml', data: Buffer.from(STYLES_XML, 'utf-8') },
+    { name: 'word/styles.xml', data: Buffer.from(stylesXml, 'utf-8') },
+    ...(headerXml ? [{ name: 'word/header1.xml', data: Buffer.from(headerXml, 'utf-8') }] : []),
+    ...(footerXmlContent ? [{ name: 'word/footer1.xml', data: Buffer.from(footerXmlContent, 'utf-8') }] : []),
+    ...(themeXml ? [{ name: 'word/theme/theme1.xml', data: Buffer.from(themeXml, 'utf-8') }] : []),
     { name: 'word/numbering.xml', data: Buffer.from(numberingXml, 'utf-8') },
-    { name: 'word/footer1.xml', data: Buffer.from(footerXml(document.title), 'utf-8') },
     { name: 'word/_rels/document.xml.rels', data: Buffer.from(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   ${documentRels}
@@ -524,6 +708,8 @@ interface ParsedRunStyle {
   underline: boolean
   strike: boolean
   code: boolean
+  sup: boolean
+  sub: boolean
   color: string
 }
 
@@ -535,12 +721,15 @@ function runStyle(runXml: string): ParsedRunStyle {
     return match[1] === undefined || !/^(0|false|none)$/i.test(match[1])
   }
   const color = rPr.match(/<w:color\s+w:val="([^"]+)"/)?.[1] || ''
+  const vertAlign = rPr.match(/<w:vertAlign\s+w:val="([^"]+)"/)?.[1] || ''
   return {
     bold: toggle('b'),
     italic: toggle('i'),
     underline: toggle('u'),
     strike: toggle('strike') || toggle('dstrike'),
     code: /w:ascii="Consolas"|w:ascii="Courier/i.test(rPr),
+    sup: /^superscript$/i.test(vertAlign),
+    sub: /^subscript$/i.test(vertAlign),
     color: color ? `#${color.replace(/^#/, '')}` : '',
   }
 }
@@ -562,6 +751,8 @@ function runsToHtml(paragraphXml: string, relationships: Map<string, string>): s
     if (pieces.length === 0) return
     let html = pieces.join('')
     if (style.code) html = `<code>${html}</code>`
+    if (style.sup) html = `<sup>${html}</sup>`
+    if (style.sub) html = `<sub>${html}</sub>`
     if (style.strike) html = `<s>${html}</s>`
     if (style.underline) html = `<u>${html}</u>`
     if (style.italic) html = `<em>${html}</em>`
@@ -688,6 +879,138 @@ function imageBlockFromParagraph(
   })
 }
 
+function xmlTagAttributes(xml: string, tagName: string): Record<string, string> {
+  const tag = xml.match(new RegExp(`<w:${tagName}\\b[^>]*>`))?.[0] || ''
+  const attributes: Record<string, string> = {}
+  for (const match of tag.matchAll(/w:([a-zA-Z]+)="([^"]*)"/g)) attributes[match[1]] = match[2]
+  return attributes
+}
+
+function firstStyleFont(stylesXml: string, styleId?: string): string | undefined {
+  const scope = styleId
+    ? stylesXml.match(new RegExp(`<w:style\\b[^>]*w:styleId="${styleId}"[\\s\\S]*?<\\/w:style>`, 'i'))?.[0] || ''
+    : ''
+  const font = (scope || stylesXml).match(/<w:rFonts\b[^>]*w:ascii="([^"]+)"/i)?.[1]
+  return font ? decodeXml(font) : undefined
+}
+
+function firstStyleSize(stylesXml: string, styleId?: string): number | undefined {
+  const scope = styleId
+    ? stylesXml.match(new RegExp(`<w:style\\b[^>]*w:styleId="${styleId}"[\\s\\S]*?<\\/w:style>`, 'i'))?.[0] || ''
+    : ''
+  const halfPoints = (scope || stylesXml).match(/<w:sz\b[^>]*w:val="(\d+)"/)?.[1]
+  const value = Number(halfPoints)
+  return Number.isFinite(value) && value > 0 ? value / 2 : undefined
+}
+
+function extractTemplateFromParts(
+  filePath: string,
+  entries: Map<string, Buffer>,
+  documentXml: string,
+  relsXml: string
+): DocTemplate | null {
+  const stylesXml = entries.get('word/styles.xml')?.toString('utf-8')
+  const hasStyles = Boolean(stylesXml && /<w:styles\b/.test(stylesXml))
+  let themeXml: string | undefined
+  for (const [name, data] of entries) {
+    if (/^word\/theme\/[^/]+\.xml$/i.test(name)) {
+      const text = data.toString('utf-8')
+      if (/<a:theme\b/.test(text)) {
+        themeXml = text
+        break
+      }
+    }
+  }
+  let headerXml: string | undefined
+  let footerXmlRaw: string | undefined
+  for (const match of relsXml.matchAll(/<Relationship\b[^>]*\/?>/g)) {
+    const tag = match[0]
+    const type = tag.match(/Type="([^"]+)"/)?.[1] || ''
+    if (!/\/(header|footer)$/i.test(type)) continue
+    const target = tag.match(/Target="([^"]+)"/)?.[1]
+    if (!target) continue
+    const normalized = decodeXml(target).replace(/^\.\//, '').replace(/^\//, '')
+    const entryName = /^word\//i.test(normalized) ? normalized : `word/${normalized}`
+    const xml = entries.get(entryName)?.toString('utf-8')
+    if (!xml) continue
+    if (/\/header$/i.test(type) && !headerXml) headerXml = xml
+    if (/\/footer$/i.test(type) && !footerXmlRaw) footerXmlRaw = xml
+  }
+  const headerText = headerXml ? plainXmlText(headerXml).replace(/\s+/g, ' ').trim().slice(0, 1000) : ''
+  const footerText = footerXmlRaw ? plainXmlText(footerXmlRaw).replace(/\s+/g, ' ').trim().slice(0, 1000) : ''
+  const hasPageNumbers = Boolean(
+    footerXmlRaw && (/<w:instrText\b[^>]*>\s*PAGE\b/i.test(footerXmlRaw) || /w:instr="\s*PAGE\b/i.test(footerXmlRaw))
+  )
+  const safeStyles = hasStyles ? stylesXml : undefined
+  const bodyFont = safeStyles
+    ? firstStyleFont(safeStyles, 'Normal') || firstStyleFont(safeStyles)
+    : undefined
+  const headingFont = safeStyles ? firstStyleFont(safeStyles, 'Heading1') || firstStyleFont(safeStyles, 'Title') : undefined
+  const fontSizePt = safeStyles ? firstStyleSize(safeStyles) || firstStyleSize(safeStyles, 'Normal') : undefined
+  const textColor = safeStyles ? styleColorFromXml(safeStyles, 'Normal') : undefined
+  const headingColor = safeStyles
+    ? styleColorFromXml(safeStyles, 'Heading1') || styleColorFromXml(safeStyles, 'Title')
+    : undefined
+  const accentColor = safeStyles
+    ? styleColorFromXml(safeStyles, 'Quote') || styleColorFromXml(safeStyles, 'Hyperlink')
+    : undefined
+  const pgSz = xmlTagAttributes(documentXml, 'pgSz')
+  const pageWidth = Number(pgSz.w)
+  const pageHeight = Number(pgSz.h)
+  const pgMar = xmlTagAttributes(documentXml, 'pgMar')
+  const margins = {
+    top: Number(pgMar.top),
+    right: Number(pgMar.right),
+    bottom: Number(pgMar.bottom),
+    left: Number(pgMar.left),
+  }
+  const hasMargins = Object.values(margins).every((value) => Number.isFinite(value) && value >= 0)
+  let marginPreset: DocTemplate['marginPreset']
+  if (hasMargins) {
+    const average = (margins.top + margins.right + margins.bottom + margins.left) / 4
+    marginPreset = average <= 950 ? 'narrow' : average >= 1580 ? 'wide' : 'normal'
+  }
+  let pageSize: DocTemplate['pageSize']
+  if (Number.isFinite(pageWidth) && pageWidth > 0) {
+    pageSize = Math.abs(pageWidth - 11906) < Math.abs(pageWidth - 12240) ? 'a4' : 'letter'
+  }
+  const template = normalizeDocTemplate({
+    name: path.basename(filePath, path.extname(filePath)) || 'Word template',
+    sourcePath: filePath,
+    uploadedAt: Date.now(),
+    stylesXml: safeStyles,
+    themeXml,
+    headerXml,
+    footerXml: footerXmlRaw,
+    fontFamily: bodyFont,
+    headingFontFamily: headingFont,
+    fontSizePt,
+    textColor,
+    headingColor,
+    accentColor,
+    pageWidth: Number.isFinite(pageWidth) && pageWidth > 0 ? pageWidth : undefined,
+    pageHeight: Number.isFinite(pageHeight) && pageHeight > 0 ? pageHeight : undefined,
+    margins: hasMargins ? margins : undefined,
+    pageSize,
+    marginPreset,
+    headerText: headerText || undefined,
+    footerText: footerText || undefined,
+    hasPageNumbers: hasPageNumbers || undefined,
+  })
+  return template
+}
+
+/** Extract formatting (styles, theme, fonts, page setup, header/footer) from a DOCX file. */
+export function extractDocxTemplate(filePath: string): DocTemplate {
+  const entries = readZip(fs.readFileSync(filePath))
+  const documentXml = entries.get('word/document.xml')?.toString('utf-8') || ''
+  const relsXml = entries.get('word/_rels/document.xml.rels')?.toString('utf-8') || ''
+  return (
+    extractTemplateFromParts(filePath, entries, documentXml, relsXml) ||
+    normalizeDocTemplate({ name: path.basename(filePath, path.extname(filePath)) || 'Word template', sourcePath: filePath })!
+  )
+}
+
 export function readDocx(filePath: string): DocDocument {
   const buffer = fs.readFileSync(filePath)
   const entries = readZip(buffer)
@@ -751,13 +1074,15 @@ export function readDocx(filePath: string): DocDocument {
     blocks.push(createDocBlock({ type: 'title', html: escapeDocHtml(path.basename(filePath, '.docx')) }))
     blocks.push(createDocBlock({ type: 'paragraph', html: '' }))
   }
+  const template = extractTemplateFromParts(filePath, entries, documentXml, relsXml)
   const document = createDocDocument(titleFromBlocks(blocks), {
     blocks,
     source: 'docx',
     originalPath: filePath,
+    template: template || undefined,
   })
-  const pgSz = documentXml.match(/<w:pgSz\b[^>]*w:w="(\d+)"[^>]*w:h="(\d+)"/)
-  if (pgSz && Number(pgSz[1]) < 13000) document.page.size = 'a4'
+  if (template?.pageSize) document.page.size = template.pageSize
+  if (template?.marginPreset) document.page.margins = template.marginPreset
   return document
 }
 

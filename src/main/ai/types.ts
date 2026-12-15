@@ -59,6 +59,11 @@ export interface ProviderConfig {
   fallbackPriority?: number; // lower = higher priority for fallback
   maxRetries?: number; // retries before fallback
   healthCheckInterval?: number; // ms
+  /** Epoch ms of the last failed capability probe; persisted so a dead
+   *  endpoint is not re-probed (and re-logged) on every launch. */
+  capabilityFailedAt?: number;
+  /** Epoch ms of the last successful capability probe (TTL cache). */
+  capabilityCheckedAt?: number;
 }
 
 export interface ChatMessage {

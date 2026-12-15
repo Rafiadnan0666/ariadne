@@ -5,20 +5,26 @@ import * as os from 'os'
 import * as path from 'path'
 import {
   applyDesignOperations,
+  breakdownToNodes,
   createDesignDocument,
+  extractJsonValue,
 } from '../src/shared/design'
 import { htmlToDesign } from '../src/shared/design'
 import {
   applyDocOperations,
   createDocBlock,
   createDocDocument,
+  docBlockToMarkdown,
   docOutline,
   docWordCount,
+  formatDocCitation,
   htmlToPlainText,
   markdownToDocBlocks,
+  removeCitationMarker,
+  sanitizeDocDocument,
   sanitizeDocHtml,
 } from '../src/shared/docs'
-import { readDocx, writeDocModel } from '../src/main/docs/docx-io'
+import { extractDocxTemplate, readDocx, writeDocModel } from '../src/main/docs/docx-io'
 
 /* ------------------------------------------------------------------ design -- */
 
@@ -260,4 +266,244 @@ test('DOCX writer and reader round-trip headings, tables and paragraphs', () => 
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true })
   }
+})
+
+/* --------------------------------------------------------- docs: citations -- */
+
+test('doc citations add, update, delete and renumber inline markers', () => {
+  const document = createDocDocument('Citations', {
+    blocks: [
+      { type: 'title', html: 'Citations' },
+      { type: 'paragraph', html: 'Claim one<sup>[1]</sup> and claim two<sup>[2]</sup>.' },
+    ],
+  })
+  const added = applyDocOperations(document, [
+    { op: 'add-citation', citation: { title: 'First source', author: 'Ada', year: '2024', url: 'https://example.com/1' } },
+    { op: 'add-citation', citation: { title: 'Second source', author: 'Grace', year: '2025' } },
+  ])
+  assert.equal(added.citations?.length, 2)
+  assert.match(formatDocCitation(added.citations![0], 0), /^\[1\] Ada\. \(2024\)\. First source\. https:\/\/example\.com\/1/)
+  assert.match(formatDocCitation({ ...added.citations![1], text: 'A custom reference' }, 1), /^\[2\] A custom reference/)
+
+  const updated = applyDocOperations(added, [
+    { op: 'update-citation', id: added.citations![1].id, patch: { title: 'Second source revised' } },
+  ])
+  assert.equal(updated.citations![1].title, 'Second source revised')
+
+  const deleted = applyDocOperations(updated, [{ op: 'delete-citation', id: added.citations![0].id }])
+  assert.equal(deleted.citations?.length, 1)
+  assert.equal(deleted.blocks[1].html, 'Claim one and claim two<sup>[1]</sup>.')
+  assert.equal(removeCitationMarker('A<sup>[2]</sup> B<sup>[3]</sup>', 1), 'A B<sup>[2]</sup>')
+})
+
+test('doc sanitizer keeps superscript and subscript while dropping unsafe markup', () => {
+  const html = sanitizeDocHtml('Text<sup onclick="x()">[1]</sup> H<sub>2</sub>O<script>bad()</script>')
+  assert.equal(html, 'Text<sup>[1]</sup> H<sub>2</sub>O')
+})
+
+test('sanitizeDocDocument preserves citations and template metadata', () => {
+  const doc = createDocDocument('Preserved', {
+    template: {
+      name: 'Thesis template',
+      fontFamily: 'Georgia',
+      headingColor: '#1F3A5F',
+      margins: { top: 1440, right: 1440, bottom: 1440, left: 1440 },
+      marginPreset: 'normal',
+      pageSize: 'a4',
+      pageWidth: 11906,
+      pageHeight: 16838,
+    },
+    citations: [{ title: 'Source A', url: 'https://example.com' }],
+  })
+  const restored = sanitizeDocDocument(JSON.parse(JSON.stringify(doc)))!
+  assert.equal(restored.template?.name, 'Thesis template')
+  assert.equal(restored.template?.fontFamily, 'Georgia')
+  assert.equal(restored.page.size, 'a4')
+  assert.equal(restored.citations?.length, 1)
+  assert.equal(restored.citations?.[0].title, 'Source A')
+})
+
+/* ---------------------------------------------------- docx: template/v1 ---- */
+
+test('DOCX preserves template styles, theme, header/footer, custom page setup and citations', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ariadne-template-'))
+  const file = path.join(tempDir, 'templated.docx')
+  try {
+    const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Georgia" w:hAnsi="Georgia" w:cs="Georgia"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault>
+  <w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="480" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/><w:color w:val="222222"/></w:rPr></w:style>
+  <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:rFonts w:ascii="Montserrat" w:hAnsi="Montserrat"/><w:color w:val="1F3A5F"/></w:rPr></w:style>
+  <w:style w:type="paragraph" w:styleId="Bibliography"><w:name w:val="Bibliography"/></w:style>
+</w:styles>`
+    const themeXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Custom Theme"><a:themeElements/></a:theme>`
+    const document = createDocDocument('Templated report', {
+      blocks: [
+        createDocBlock({ type: 'title', html: 'Templated report' }),
+        createDocBlock({ type: 'paragraph', html: 'Cited claim<sup>[1]</sup> and formula H<sub>2</sub>O.' }),
+      ],
+      citations: [{ title: 'A great paper', author: 'Ada Lovelace', year: '1843', url: 'https://example.com/paper' }],
+      template: {
+        name: 'Thesis',
+        stylesXml,
+        themeXml,
+        headerXml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Department of Computing</w:t></w:r></w:p></w:hdr>`,
+        footerXml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Confidential</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r></w:p></w:ftr>`,
+        fontFamily: 'Georgia',
+        headingFontFamily: 'Montserrat',
+        textColor: '#222222',
+        headingColor: '#1F3A5F',
+        pageWidth: 11906,
+        pageHeight: 16838,
+        margins: { top: 1134, right: 1134, bottom: 1134, left: 1701 },
+        pageSize: 'a4',
+        marginPreset: 'normal',
+      },
+    })
+    writeDocModel(file, document)
+    const read = readDocx(file)
+    assert.equal(read.template?.name, 'templated')
+    assert.equal(read.template?.fontFamily, 'Georgia')
+    assert.equal(read.template?.headingFontFamily, 'Montserrat')
+    assert.equal(read.template?.fontSizePt, 11)
+    assert.equal(read.template?.textColor, '#222222')
+    assert.equal(read.template?.headingColor, '#1f3a5f')
+    assert.equal(read.template?.pageWidth, 11906)
+    assert.equal(read.template?.pageHeight, 16838)
+    assert.deepEqual(read.template?.margins, { top: 1134, right: 1134, bottom: 1134, left: 1701 })
+    assert.equal(read.template?.pageSize, 'a4')
+    assert.ok(read.template?.stylesXml?.includes('Georgia'))
+    assert.ok(read.template?.themeXml?.includes('Custom Theme'))
+    assert.equal(read.template?.headerText, 'Department of Computing')
+    assert.ok(read.template?.footerText?.includes('Confidential'))
+    assert.equal(read.template?.hasPageNumbers, true)
+    assert.equal(read.page.size, 'a4')
+    assert.ok(read.blocks.some((block) => block.html.includes('<sup>[1]</sup>')))
+    assert.ok(read.blocks.some((block) => block.html.includes('H<sub>2</sub>O')))
+    assert.ok(read.blocks.some((block) => htmlToPlainText(block.html).includes('[1] Ada Lovelace')))
+    assert.ok(read.blocks.some((block) => htmlToPlainText(block.html).includes('A great paper')))
+
+    const extracted = extractDocxTemplate(file)
+    assert.equal(extracted.fontFamily, 'Georgia')
+    assert.ok(extracted.stylesXml?.includes('Montserrat'))
+    assert.equal(extracted.hasPageNumbers, true)
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('applying a template updates page setup and keeps citations intact', () => {
+  const document = createDocDocument('Thesis draft', {
+    blocks: [{ type: 'paragraph', html: 'Body' }],
+    citations: [{ title: 'Source' }],
+  })
+  const applied = applyDocOperations(document, [
+    {
+      op: 'template',
+      template: {
+        name: 'Journal template',
+        pageSize: 'a4',
+        marginPreset: 'wide',
+        margins: { top: 1800, right: 1800, bottom: 1800, left: 1800 },
+        fontFamily: 'Cambria',
+        stylesXml: '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:styleId="Normal"/></w:styles>',
+      },
+    },
+  ])
+  assert.equal(applied.template?.name, 'Journal template')
+  assert.equal(applied.page.size, 'a4')
+  assert.equal(applied.page.margins, 'wide')
+  assert.equal(applied.citations?.length, 1)
+
+  const reset = applyDocOperations(applied, [{ op: 'template', template: null }])
+  assert.equal(reset.template, undefined)
+  assert.equal(reset.citations?.length, 1)
+})
+
+/* ------------------------------------------------- block AI + breakdown -- */
+
+test('docBlockToMarkdown renders every block kind for the block-AI round trip', () => {
+  assert.equal(docBlockToMarkdown(createDocBlock({ type: 'paragraph', html: 'Hello <strong>world</strong>' })), 'Hello world')
+  assert.equal(docBlockToMarkdown(createDocBlock({ type: 'heading2', html: 'Section' })), '### Section')
+  assert.equal(docBlockToMarkdown(createDocBlock({ type: 'bullet', html: 'One' })), '- One')
+  assert.equal(docBlockToMarkdown(createDocBlock({ type: 'divider', html: '' })), '')
+  assert.equal(
+    docBlockToMarkdown(createDocBlock({ type: 'image', image: { src: 'x.png', alt: 'A chart', width: 10, height: 10, caption: 'Figure 1' } })),
+    'Figure 1'
+  )
+  const table = docBlockToMarkdown(
+    createDocBlock({ type: 'table', table: { header: true, rows: [['Name', 'A|B'], ['x', 'y']] } })
+  )
+  assert.match(table, /^\| Name \| A\\\|B \|$/m)
+  assert.match(table, /^\| --- \| --- \|$/m)
+  assert.match(table, /^\| x \| y \|$/m)
+})
+
+test('converting a block type drops stale table/image payloads', () => {
+  const document = createDocDocument('Convert', {
+    blocks: [
+      { type: 'table', table: { header: true, rows: [['a']] } },
+      { type: 'image', image: { src: 'data:image/png;base64,AA', alt: '', width: 10, height: 10, caption: '' } },
+    ],
+  })
+  const converted = applyDocOperations(document, [
+    { op: 'update', id: document.blocks[0].id, patch: { type: 'paragraph' } },
+    { op: 'update', id: document.blocks[1].id, patch: { type: 'paragraph' } },
+  ])
+  assert.equal(converted.blocks[0].type, 'paragraph')
+  assert.equal(converted.blocks[0].table, undefined)
+  assert.equal(converted.blocks[1].type, 'paragraph')
+  assert.equal(converted.blocks[1].image, undefined)
+})
+
+test('breakdownToNodes scales normalized vision output into editable layers', () => {
+  const nodes = breakdownToNodes(
+    {
+      background: '#101116',
+      elements: [
+        { kind: 'rect', name: 'Whole image', x: 0, y: 0, width: 1, height: 1, fill: '#222222' },
+        { kind: 'text', text: 'Big title', x: 0.1, y: 0.2, width: 0.5, height: 0.1, fontSize: 0.08, color: '#ffffff', align: 'center', weight: 700 },
+        { kind: 'rect', name: 'Card', x: 0.05, y: 0.4, width: 0.9, height: 0.3, fill: '#1c1f27', radius: 99999 },
+        { kind: 'ellipse', name: 'Dot', x: 0.5, y: 0.8, width: 0.05, height: 0.05, fill: '#7aa2f7' },
+        { kind: 'mystery', name: 'Thing', x: 0.2, y: 0.9, width: 0.2, height: 0.05, fill: 'not-a-color' },
+        'garbage',
+        { kind: 'text', x: 0, y: 0, width: 0.2, height: 0.1 },
+      ],
+    },
+    { x: 100, y: 50, width: 800, height: 400 }
+  )
+  // Background rect first; the whole-image rect is deduped against it;
+  // the text-less element and the garbage entry are dropped.
+  assert.equal(nodes[0]?.name, 'Background')
+  assert.equal(nodes[0]?.fill, '#101116')
+  assert.equal(nodes.length, 5)
+  const text = nodes.find((node) => node.type === 'text')!
+  assert.equal(text.x, 180)
+  assert.equal(text.y, 130)
+  assert.equal(text.width, 400)
+  assert.equal(text.fontSize, 32, 'fraction-of-height font size becomes px')
+  assert.equal(text.fontWeight, 700)
+  assert.equal(text.textAlign, 'center')
+  const card = nodes.find((node) => node.name === 'Card')!
+  assert.ok((card.radius || 0) <= 1000, 'radius is clamped')
+  const fallback = nodes.find((node) => node.name === 'Thing')!
+  assert.equal(fallback.type, 'rect')
+  assert.equal(fallback.fill, '#2a2f3a', 'invalid colours fall back instead of leaking through')
+})
+
+test('breakdownToNodes tolerates empty and malformed payloads', () => {
+  assert.deepEqual(breakdownToNodes(null, { x: 0, y: 0, width: 10, height: 10 }), [])
+  assert.deepEqual(breakdownToNodes({ elements: 'nope' }, { x: 0, y: 0, width: 10, height: 10 }), [])
+  const noBg = breakdownToNodes({ background: null, elements: [{ kind: 'text', text: 'Hi', x: 0, y: 0, width: 0.5, height: 0.2 }] }, { x: 0, y: 0, width: 100, height: 50 })
+  assert.equal(noBg.length, 1)
+  assert.equal(noBg[0]?.type, 'text')
+})
+
+test('extractJsonValue finds JSON inside fences and prose', () => {
+  assert.deepEqual(extractJsonValue('```json\n{"a":1}\n```'), { a: 1 })
+  assert.deepEqual(extractJsonValue('Here you go: [{"op":"update"}] done'), [{ op: 'update' }])
+  assert.equal(extractJsonValue('no json here'), null)
+  assert.equal(extractJsonValue(''), null)
 })

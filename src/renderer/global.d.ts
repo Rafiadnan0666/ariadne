@@ -220,6 +220,18 @@ declare global {
             result: { success: boolean; result?: unknown; error?: string }
           }) => void
         ) => () => void
+        onAgentHandoff: (
+          callback: (payload: {
+            kind: string
+            label?: string
+            reason: string
+            selector?: string
+            rect?: { x: number; y: number; width: number; height: number }
+            tabId?: string
+            url?: string
+          }) => void
+        ) => () => void
+        onAgentSwarm: (callback: (event: any) => void) => () => void
         approveTool: (
           toolCallId: string,
           approved: boolean,
@@ -372,13 +384,47 @@ declare global {
           engine: 'ai' | 'local'
           note?: string
         }>
+        generatePage: (payload: {
+          documentId: string
+          prompt: string
+          width?: number
+          height?: number
+          pageName?: string
+        }) => Promise<{
+          document: import('../shared/design').DesignDocument
+          engine: 'ai' | 'local'
+          pageId: string
+        }>
+        revise: (payload: {
+          documentId: string
+          instruction: string
+          targetNodeIds?: string[]
+          pageId?: string
+        }) => Promise<{
+          document: import('../shared/design').DesignDocument
+          engine: 'ai'
+          applied: number
+        }>
+        breakdown: (payload: { documentId: string; nodeId: string }) => Promise<{
+          document: import('../shared/design').DesignDocument
+          engine: 'ai'
+          created: number
+        }>
         saveImage: (payload: { dataUrl: string; title?: string }) => Promise<{ canceled: boolean; path?: string }>
         onUpdated: (callback: (state: import('../shared/design').DesignState) => void) => () => void
       }
       docs: {
         state: () => Promise<import('../shared/docs').DocsState>
         get: (documentId?: string) => Promise<import('../shared/docs').DocDocument | null>
-        create: (input?: { title?: string; markdown?: string }) => Promise<import('../shared/docs').DocDocument>
+        create: (input?: {
+          title?: string
+          markdown?: string
+          blocks?: Array<Partial<import('../shared/docs').DocBlock>>
+          citations?: Array<Partial<import('../shared/docs').DocCitation>>
+          page?: Partial<import('../shared/docs').DocPageSetup>
+          template?: Partial<import('../shared/docs').DocTemplate> | null
+          source?: 'blank' | 'docx' | 'ai' | 'template'
+        }) => Promise<import('../shared/docs').DocDocument>
         apply: (
           documentId: string,
           operations: import('../shared/docs').DocOperation[]
@@ -391,17 +437,32 @@ declare global {
           canceled: boolean
           document?: import('../shared/docs').DocDocument
         }>
+        importTemplate: (documentId?: string) => Promise<{
+          canceled: boolean
+          template?: import('../shared/docs').DocTemplate
+          document?: import('../shared/docs').DocDocument
+        }>
         export: (payload: { documentId?: string; title?: string }) => Promise<{ canceled: boolean; path?: string }>
         mirrorPath: (documentId: string) => Promise<string | null>
         openFolder: () => Promise<string>
         generate: (
           prompt: string,
-          options?: { title?: string }
+          options?: { title?: string; documentId?: string; mode?: 'new' | 'edit' }
         ) => Promise<{
           document: import('../shared/docs').DocDocument
           engine: 'ai' | 'local'
           note?: string
         }>
+        improveBlock: (payload: {
+          documentId: string
+          blockId: string
+          instruction: string
+        }) => Promise<{
+          document: import('../shared/docs').DocDocument
+          engine: 'ai'
+          blockId: string
+        }>
+        saveOriginal: (documentId: string) => Promise<{ canceled: boolean; path?: string }>
         onUpdated: (callback: (state: import('../shared/docs').DocsState) => void) => () => void
       }
       collab: {

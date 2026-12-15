@@ -285,16 +285,23 @@ export class AnthropicProvider extends BaseProvider {
 
   async healthCheck(): Promise<ProviderHealth> {
     const start = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
     try {
-      await this.client.messages.create({
-        model: this.config.defaultModel || this.config.models?.[0]?.id || 'claude-3-5-haiku-20241022',
-        max_tokens: 1,
-        messages: [{ role: 'user', content: 'hi' }],
-      });
+      await this.client.messages.create(
+        {
+          model: this.config.defaultModel || this.config.models?.[0]?.id || 'claude-3-5-haiku-20241022',
+          max_tokens: 1,
+          messages: [{ role: 'user', content: 'hi' }],
+        },
+        { signal: controller.signal, timeout: 5000 }
+      );
       const latency = Date.now() - start;
       return { healthy: true, latencyMs: latency, lastChecked: Date.now() };
     } catch (error) {
       return { healthy: false, error: String(error), lastChecked: Date.now() };
+    } finally {
+      clearTimeout(timer);
     }
   }
 

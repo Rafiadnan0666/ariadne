@@ -12,6 +12,7 @@ import { designOutline } from '../../shared/design';
 import { docOutline, docWordCount } from '../../shared/docs';
 import { writeDocModel } from '../docs/docx-io';
 import { personalityVault } from '../personality/vault';
+import type { SwarmEvent } from './swarm';
 
 export interface AgentTabInfo {
   id: string;
@@ -19,6 +20,25 @@ export interface AgentTabInfo {
   url: string;
   active: boolean;
   isPrivate?: boolean;
+}
+
+/** A human verification step that stopped the agent on a page. */
+export interface PageChallenge {
+  kind: 'recaptcha' | 'hcaptcha' | 'turnstile' | 'cloudflare' | 'captcha' | 'otp' | 'verification';
+  label: string;
+  message: string;
+  selector?: string;
+  rect?: { x: number; y: number; width: number; height: number };
+}
+
+export interface AgentHandoffInfo {
+  kind: string;
+  reason: string;
+  label?: string;
+  url?: string;
+  tabId?: string;
+  selector?: string;
+  rect?: { x: number; y: number; width: number; height: number };
 }
 
 export interface AgentToolContext {
@@ -51,7 +71,19 @@ export interface AgentToolContext {
     target: 'paper' | 'summary';
     paperId?: string;
     format: 'docx' | 'html' | 'pdf';
+    templateDocumentId?: string;
+    templatePath?: string;
   }) => Promise<{ path: string; format: 'docx' | 'html' | 'pdf'; title: string }>;
+  /** Active model for the current run (used by swarm sub-agents). */
+  activeModelId?: string;
+  /** Restrict tools available inside a swarm sub-agent. */
+  allowedTools?: string[];
+  /** Nesting depth of swarm sub-agents. */
+  swarmDepth?: number;
+  /** Progress callback for parallel swarm subtasks. */
+  onSwarm?: (event: SwarmEvent) => void;
+  /** Bring the user's window forward and highlight a blocking verification step. */
+  onHandoff?: (info: AgentHandoffInfo) => void | Promise<void>;
 }
 
 export interface ToolResult {
@@ -88,7 +120,9 @@ const LOCAL_TOOLS = new Set([
   'docs_read',
   'docs_create',
   'docs_edit',
+  'docs_apply_template',
   'docs_export',
+  'swarm',
   'read_personality',
   'request_user_action',
   'retrieve',
@@ -142,11 +176,260 @@ function tabInfo(context: AgentToolContext, tabId: string): AgentTabInfo | null 
   return context.listTabs?.().find((tab) => tab.id === tabId) ?? null;
 }
 
+function pageUrl(wc: Electron.WebContents): string | undefined {
+  try {
+    return wc.getURL() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const CHALLENGE_SCRIPT = `
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const rectOf = (el) => {
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+  };
+  const cssEscape = (value) => (window.CSS && typeof CSS.escape === 'function') ? CSS.escape(String(value)) : String(value).replace(/[^a-zA-Z0-9_-]/g, '\\\\$&');
+  const selectorOf = (el) => {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) return '#' + cssEscape(el.id);
+    const name = el.getAttribute('name');
+    if (name) return el.tagName.toLowerCase() + '[name="' + String(name).replace(/"/g, '\\\\"') + '"]';
+    const classes = Array.from(el.classList || []).filter((c) => c.length < 40 && !/^(ng-|css-|sc-|jsx-|svelte-)/.test(c)).slice(0, 2);
+    if (classes.length) return el.tagName.toLowerCase() + '.' + classes.map(cssEscape).join('.');
+    const path = [];
+    let node = el;
+    for (let i = 0; i < 4 && node && node.nodeType === 1; i++) {
+      let part = node.tagName.toLowerCase();
+      const parent = node.parentElement;
+      if (parent) {
+        const sibs = Array.from(parent.children).filter((child) => child.tagName === node.tagName);
+        if (sibs.length > 1) part += ':nth-of-type(' + (sibs.indexOf(node) + 1) + ')';
+      }
+      path.unshift(part);
+      node = parent;
+    }
+    return path.join(' > ');
+  };
+  const findVisible = (selectors, minWidth, minHeight) => {
+    for (const selector of selectors) {
+      let list = [];
+      try { list = Array.from(document.querySelectorAll(selector)); } catch (e) { list = []; }
+      for (const el of list) {
+        if (!isVisible(el)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < (minWidth || 1) || rect.height < (minHeight || 1)) continue;
+        return el;
+      }
+    }
+    return null;
+  };
+  const widget = (kind, label, message, el, container) => {
+    const target = container && isVisible(container) ? container : el;
+    return { kind, label, message, selector: selectorOf(target), rect: rectOf(target) };
+  };
+
+  // Cloudflare Turnstile widget on a normal form.
+  const turnstile = findVisible(['iframe[src*="challenges.cloudflare.com"]'], 70, 30);
+  if (turnstile) {
+    return widget('turnstile', 'Cloudflare Turnstile', 'Complete the Cloudflare Turnstile human verification in the browser window.', turnstile, turnstile.closest('.cf-turnstile, [data-turnstile], form'));
+  }
+
+  // Google reCAPTCHA (skip the invisible badge that sits in a page corner).
+  const recaptchaIframes = Array.from(document.querySelectorAll('iframe[src*="recaptcha"]')).filter((el) => {
+    if (!isVisible(el) || el.closest('.grecaptcha-badge')) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width >= 60 && rect.height >= 30;
+  });
+  if (recaptchaIframes.length > 0) {
+    const el = recaptchaIframes[0];
+    return widget('recaptcha', 'Google reCAPTCHA', 'Complete the Google reCAPTCHA verification in the browser window.', el, el.closest('.g-recaptcha, form'));
+  }
+  const recaptchaBox = findVisible(['.g-recaptcha:not([data-size="invisible"]), [data-sitekey].g-recaptcha'], 40, 30);
+  if (recaptchaBox) {
+    return widget('recaptcha', 'Google reCAPTCHA', 'Complete the Google reCAPTCHA verification in the browser window.', recaptchaBox, recaptchaBox);
+  }
+
+  // hCaptcha.
+  const hcaptcha = findVisible(['iframe[src*="hcaptcha.com"]', '.h-captcha', '[data-hcaptcha-widget-id]'], 40, 30);
+  if (hcaptcha) {
+    return widget('hcaptcha', 'hCaptcha verification', 'Complete the hCaptcha human verification in the browser window.', hcaptcha, hcaptcha.closest('.h-captcha, form'));
+  }
+
+  // Generic image/text CAPTCHA fields or widgets.
+  const generic = findVisible(['input[name*="captcha" i]', 'input[id*="captcha" i]', 'img[src*="captcha" i]', '[class*="captcha" i]:not(body):not(html)', '[id*="captcha" i]:not(body):not(html)'], 30, 18);
+  if (generic) {
+    return widget('captcha', 'CAPTCHA verification', 'Solve the CAPTCHA / human verification in the browser window.', generic, generic.closest('form, [role="dialog"]') || generic);
+  }
+
+  const title = (document.title || '').trim();
+  const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').slice(0, 5000);
+
+  // Cloudflare interstitial / browser check page.
+  const cfMarker = findVisible(['#challenge-running', '#challenge-stage', '#challenge-form', '#cf-challenge-running', '.cf-browser-verification'], 20, 12);
+  const cfText = /just a moment|attention required|checking your browser|verify you are human|enable javascript and cookies to continue/i.test(title + '\\n' + bodyText) &&
+    /cloudflare|checking your browser|just a moment|ray id/i.test(title + '\\n' + bodyText + '\\n' + location.hostname);
+  if (cfMarker || cfText) {
+    const el = cfMarker || document.body || document.documentElement;
+    return { kind: 'cloudflare', label: 'Cloudflare security check', message: 'Cloudflare is checking this browser. Complete the security check in the browser window.', selector: selectorOf(el), rect: rectOf(el) };
+  }
+
+  // One-time verification codes.
+  const otpCandidates = Array.from(document.querySelectorAll('input')).filter(isVisible).filter((el) => {
+    const type = (el.getAttribute('type') || 'text').toLowerCase();
+    if (['password', 'email', 'checkbox', 'radio', 'submit', 'button', 'file', 'hidden'].includes(type)) return false;
+    const direct = ((el.getAttribute('autocomplete') || '') + ' ' + (el.getAttribute('name') || '') + ' ' + (el.id || '')).toLowerCase();
+    if (/one-time-code|otp|verification[_-]?code|two[_-]?factor|2fa|mfa|passcode|security[_-]?code/.test(direct)) return true;
+    const labels = el.labels ? Array.from(el.labels).map((label) => label.innerText || '').join(' ') : '';
+    const hint = [labels, el.getAttribute('aria-label') || '', el.getAttribute('placeholder') || '', (el.closest('form') ? el.closest('form').innerText || '' : '').slice(0, 800)].join(' ');
+    return /verification code|one[- ]time|two[- ]factor|2fa|security code|enter (the )?code|verify your/i.test(hint) && /numeric|tel|text/.test(type + ' ' + (el.getAttribute('inputmode') || '') + ' ' + (el.getAttribute('maxlength') || ''));
+  });
+  if (otpCandidates.length > 0) {
+    const el = otpCandidates[0];
+    return widget('otp', 'Verification code', 'This page is asking for a one-time verification code. Enter the code in the browser window.', el, el.closest('form') || el);
+  }
+
+  // Identity / human verification interstitials without a known widget.
+  const heading = (() => {
+    const el = document.querySelector('h1, h2, [role="heading"]');
+    return el ? (el.innerText || '').trim() : '';
+  })();
+  if (/verify (you are|your identity|it's you)|human verification|security check|are you a robot|bot check|two-factor authentication|confirm your identity/i.test(title + ' ' + heading)) {
+    const el = document.querySelector('h1, h2, [role="heading"]') || document.body;
+    return { kind: 'verification', label: 'Identity verification', message: 'This page requires human verification before continuing.', selector: selectorOf(el), rect: rectOf(el) };
+  }
+  return null;
+`;
+
+/** Detect CAPTCHA, Cloudflare, OTP or human-verification blocks on the page. */
+async function detectChallenge(wc: Electron.WebContents): Promise<PageChallenge | null> {
+  try {
+    const output = (await runScript(wc, CHALLENGE_SCRIPT)) as (PageChallenge & { __error?: string }) | null;
+    if (!output || output.__error || !output.kind) return null;
+    return output;
+  } catch {
+    return null;
+  }
+}
+
+/** Visually flag the blocking element inside the page until the user interacts. */
+async function highlightChallenge(wc: Electron.WebContents, selector: string | undefined, label: string): Promise<void> {
+  if (!selector) return;
+  try {
+    await runScript(
+      wc,
+      `
+      const selector = ${JSON.stringify(selector)};
+      const label = ${JSON.stringify(label)};
+      let target = null;
+      try { target = document.querySelector(selector); } catch (e) { target = null; }
+      if (!target) {
+        const candidates = Array.from(document.querySelectorAll('iframe, input, .g-recaptcha, .h-captcha, .cf-turnstile, #challenge-running, [class*="captcha" i], h1, h2'));
+        target = candidates.find((el) => {
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        }) || null;
+      }
+      document.querySelectorAll('[data-ariadne-handoff-banner], [data-ariadne-handoff-style]').forEach((node) => node.remove());
+      document.querySelectorAll('[data-ariadne-handoff-target]').forEach((node) => {
+        node.removeAttribute('data-ariadne-handoff-target');
+      });
+      if (target) {
+        target.scrollIntoView({ block: 'center', inline: 'center' });
+        target.setAttribute('data-ariadne-handoff-target', '1');
+      }
+      const style = document.createElement('style');
+      style.setAttribute('data-ariadne-handoff-style', '1');
+      style.textContent = '@keyframes ariadneHandoffPulse { 0%,100% { box-shadow: 0 0 0 5px rgba(245,158,11,.38), 0 0 0 14px rgba(245,158,11,.16); } 50% { box-shadow: 0 0 0 9px rgba(245,158,11,.5), 0 0 0 22px rgba(245,158,11,.08); } } [data-ariadne-handoff-target="1"] { outline: 4px solid #f59e0b !important; outline-offset: 4px !important; animation: ariadneHandoffPulse 1.3s ease-in-out infinite !important; border-radius: 6px !important; }';
+      document.documentElement.appendChild(style);
+      const banner = document.createElement('div');
+      banner.setAttribute('data-ariadne-handoff-banner', '1');
+      banner.textContent = 'Ariadne needs you: ' + label;
+      banner.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;padding:10px 16px;border-radius:999px;background:#b45309;color:#fff;font:600 13px/1.4 system-ui,-apple-system,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.3);pointer-events:none;max-width:90vw;text-align:center;';
+      document.documentElement.appendChild(banner);
+      const cleanup = () => {
+        document.querySelectorAll('[data-ariadne-handoff-banner], [data-ariadne-handoff-style]').forEach((node) => node.remove());
+        document.querySelectorAll('[data-ariadne-handoff-target="1"]').forEach((node) => {
+          try { node.removeAttribute('data-ariadne-handoff-target'); } catch (e) {}
+        });
+      };
+      setTimeout(cleanup, 180000);
+      document.addEventListener('pointerdown', () => {
+        document.querySelectorAll('[data-ariadne-handoff-banner]').forEach((node) => node.remove());
+      }, { once: true, capture: true });
+      return { highlighted: Boolean(target) };
+      `
+    );
+  } catch {
+    // Highlighting is cosmetic; the handoff still works when the page has navigated.
+  }
+}
+
+/** Hand control to the user, notify the window and highlight the blocker. */
+async function handoffToUser(
+  context: AgentToolContext,
+  wc: Electron.WebContents,
+  info: AgentHandoffInfo
+): Promise<ToolResult> {
+  try {
+    await context.onHandoff?.(info);
+  } catch {
+    // Window attention/notifications are best-effort.
+  }
+  return {
+    success: true,
+    result: {
+      handoff: true,
+      reason: info.reason,
+      challenge: {
+        kind: info.kind,
+        label: info.label,
+        selector: info.selector,
+        rect: info.rect,
+      },
+      url: info.url || pageUrl(wc),
+      tabId: info.tabId,
+      note: 'The user has been notified and the blocking element is highlighted. Stop the plan and wait for the user to resume.',
+    },
+  };
+}
+
+/** If a CAPTCHA/Cloudflare/OTP/verification block is visible, hand off. */
+async function challengeGuard(
+  context: AgentToolContext,
+  wc: Electron.WebContents,
+  tabId?: string
+): Promise<ToolResult | null> {
+  const challenge = await detectChallenge(wc);
+  if (!challenge) return null;
+  await highlightChallenge(wc, challenge.selector, challenge.label);
+  const reason = `${challenge.label}: ${challenge.message} Ariadne paused and highlighted the blocking element. Complete it in the browser window, then click Resume (or tell Ariadne to continue).`;
+  return handoffToUser(context, wc, {
+    kind: challenge.kind,
+    label: challenge.label,
+    reason,
+    selector: challenge.selector,
+    rect: challenge.rect,
+    tabId: tabId || currentTabId(context),
+    url: pageUrl(wc),
+  });
+}
+
 /** Login forms are user-only. The guard returns details so tools can refuse. */
 async function loginGuard(wc: Electron.WebContents, selector: string): Promise<{
   blocked: boolean;
   reason?: string;
   kind?: string;
+  label?: string;
+  selector?: string;
+  rect?: { x: number; y: number; width: number; height: number };
 } | null> {
   try {
     const output = (await runScript(
@@ -175,22 +458,44 @@ async function loginGuard(wc: Electron.WebContents, selector: string): Promise<{
       const submitLike = /sign\\s*in|log\\s*in|login|authenticate|continue with|sign up|register/i.test(text);
       const path = location.pathname.toLowerCase();
       const authPage = /\\/(login|signin|sign-in|auth|account|session)/.test(path);
+      const rect = el.getBoundingClientRect();
+      const selectorOf = (node) => {
+        if (node.id) return '#' + (window.CSS && CSS.escape ? CSS.escape(node.id) : node.id);
+        const name = node.getAttribute('name');
+        if (name) return node.tagName.toLowerCase() + '[name="' + String(name).replace(/"/g, '\\\\"') + '"]';
+        return ${JSON.stringify(selector)};
+      };
       return {
         blocked: passwordField || Boolean(accountField) || (submitLike && (passwordInForm || authPage)) || (passwordInPage && submitLike),
         kind: passwordField ? 'password' : accountField ? 'account' : submitLike ? 'submit' : undefined,
+        label: passwordField ? 'Password field' : accountField ? 'Account sign-in field' : 'Sign-in control',
+        selector: selectorOf(el),
+        rect: { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) },
         passwordInForm,
         passwordInPage,
         text
       };
       `
-    )) as { blocked?: boolean; kind?: string; passwordInPage?: boolean; passwordInForm?: boolean; text?: string } | null;
+    )) as {
+      blocked?: boolean;
+      kind?: string;
+      label?: string;
+      selector?: string;
+      rect?: { x: number; y: number; width: number; height: number };
+      passwordInPage?: boolean;
+      passwordInForm?: boolean;
+      text?: string;
+    } | null;
     if (!output) return null;
     if (output.blocked) {
       return {
         blocked: true,
         kind: output.kind,
+        label: output.label,
+        selector: output.selector,
+        rect: output.rect,
         reason:
-          'This is a login or account form. Logins are user-only: Ariadne never types credentials or submits authentication forms. Stop and ask the user to sign in, then resume.',
+          'This is a login or account form. Logins are user-only: Ariadne never types credentials or submits authentication forms. Sign in directly in the browser window, then resume.',
       };
     }
     return { blocked: false };
@@ -199,20 +504,46 @@ async function loginGuard(wc: Electron.WebContents, selector: string): Promise<{
   }
 }
 
-async function loginPageGuard(wc: Electron.WebContents, actionText: string): Promise<string | null> {
+async function loginPageGuard(
+  wc: Electron.WebContents,
+  actionText: string
+): Promise<{ reason: string; label: string; selector?: string; rect?: { x: number; y: number; width: number; height: number } } | null> {
   try {
     const output = (await runScript(
       wc,
       `
       const text = ${JSON.stringify(actionText)}.toLowerCase();
-      const hasPassword = Boolean(document.querySelector('input[type="password"]'));
+      const passwords = Array.from(document.querySelectorAll('input[type="password"]')).filter((el) => {
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      });
+      const hasPassword = passwords.length > 0;
       const authPath = /\\/(login|signin|sign-in|auth|account|session|checkpoint)/.test(location.pathname.toLowerCase());
       const action = /sign\\s*in|log\\s*in|login|submit|continue|next|verify|authenticate/.test(text);
-      return { blocked: hasPassword && (action || !text), authPath, hasPassword };
+      const first = passwords[0];
+      const rect = first ? first.getBoundingClientRect() : null;
+      return {
+        blocked: hasPassword && (action || !text),
+        authPath,
+        hasPassword,
+        selector: first ? (first.id ? '#' + (window.CSS && CSS.escape ? CSS.escape(first.id) : first.id) : 'input[type="password"]') : undefined,
+        rect: rect ? { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) } : undefined
+      };
       `
-    )) as { blocked?: boolean } | null;
+    )) as {
+      blocked?: boolean;
+      selector?: string;
+      rect?: { x: number; y: number; width: number; height: number };
+    } | null;
     if (output?.blocked) {
-      return 'This page contains a login form and the action would authenticate or advance it. Logins are user-only: ask the user to sign in, then resume.';
+      return {
+        reason:
+          'This page contains a login form and the action would authenticate or advance it. Logins are user-only: sign in directly in the browser window, then resume.',
+        label: 'Sign-in form',
+        selector: output.selector,
+        rect: output.rect,
+      };
     }
     return null;
   } catch {
@@ -235,6 +566,83 @@ function asSourceInput(raw: Record<string, unknown>): NewSourceInput {
     url: raw.url ? String(raw.url) : '',
     doi: raw.doi ? String(raw.doi) : '',
     notes: raw.notes ? String(raw.notes) : '',
+  };
+}
+
+/** Resolve a citation entry, pulling metadata from a research source when sourceId is given. */
+function resolveCitationInput(context: AgentToolContext, raw: unknown): Record<string, unknown> {
+  const record: Record<string, unknown> =
+    typeof raw === 'string' ? { sourceId: raw } : raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {};
+  const sourceId = record.sourceId ? String(record.sourceId) : '';
+  if (!sourceId) return record;
+  try {
+    const session = researchStore.getSession(context.sessionId);
+    const source = session.sources.find((entry) => entry.id === sourceId);
+    if (source) {
+      if (!record.title) record.title = source.title;
+      if (!record.url && source.url) record.url = source.url;
+      if (!record.author && source.authors) record.author = source.authors;
+      if (!record.year && source.year) record.year = source.year;
+      if (!record.publisher && source.publisher) record.publisher = source.publisher;
+      if (!record.text) {
+        const details = [
+          source.authors ? `${source.authors.replace(/[.]+$/, '')}.` : '',
+          source.year ? `(${source.year}).` : '',
+          source.title ? `${source.title.replace(/[.]+$/, '')}.` : '',
+          source.container ? `${source.container}.` : '',
+          source.url || '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        if (details) record.text = details;
+      }
+    }
+  } catch {
+    // Keep the supplied citation when no research session is available.
+  }
+  return record;
+}
+
+/** Normalize doc operations so citation entries can reference session sources by id. */
+function resolveDocOperations(context: AgentToolContext, rawOperations: unknown[]): Array<Record<string, unknown>> {
+  return rawOperations.map((entry) => {
+    if (!entry || typeof entry !== 'object') return entry as Record<string, unknown>;
+    const operation = { ...(entry as Record<string, unknown>) };
+    if (operation.op === 'add-citation') {
+      operation.citation = resolveCitationInput(context, operation.citation);
+    } else if (operation.op === 'update-citation' && operation.patch && typeof operation.patch === 'object') {
+      operation.patch = resolveCitationInput(context, operation.patch);
+    } else if (operation.op === 'citations' && Array.isArray(operation.citations)) {
+      operation.citations = operation.citations.map((citation) => resolveCitationInput(context, citation));
+    }
+    return operation;
+  });
+}
+
+/** Compact template metadata for tool results (raw OOXML parts are omitted to save tokens). */
+function templateSummary(template: import('../../shared/docs').DocTemplate | undefined): Record<string, unknown> | undefined {
+  if (!template) return undefined;
+  return {
+    name: template.name,
+    sourcePath: template.sourcePath,
+    fontFamily: template.fontFamily,
+    headingFontFamily: template.headingFontFamily,
+    fontSizePt: template.fontSizePt,
+    textColor: template.textColor,
+    headingColor: template.headingColor,
+    accentColor: template.accentColor,
+    pageSize: template.pageSize,
+    marginPreset: template.marginPreset,
+    margins: template.margins,
+    headerText: template.headerText,
+    footerText: template.footerText,
+    hasPageNumbers: template.hasPageNumbers,
+    rawParts: [
+      template.stylesXml ? 'styles' : '',
+      template.themeXml ? 'theme' : '',
+      template.headerXml ? 'header' : '',
+      template.footerXml ? 'footer' : '',
+    ].filter(Boolean),
   };
 }
 
@@ -361,6 +769,13 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
       return `Search ${String(args.engine ?? 'google')} for "${String(args.query ?? '')}"`;
     case 'research':
       return `Research "${String(args.query ?? '')}" across up to ${Number(args.maxSources) || 4} sources`;
+    case 'swarm': {
+      const tasks = Array.isArray(args.tasks) ? args.tasks : [];
+      return `Run ${tasks.length} sub-agent task${tasks.length === 1 ? '' : 's'} in parallel: ${tasks
+        .slice(0, 3)
+        .map((task) => (task && typeof task === 'object' ? String((task as Record<string, unknown>).title || 'task') : String(task)))
+        .join(', ')}${tasks.length > 3 ? '…' : ''}`;
+    }
     case 'open_tabs': {
       const urls = Array.isArray(args.urls) ? args.urls : [];
       return `Open ${urls.length} research tab${urls.length === 1 ? '' : 's'}: ${urls.slice(0, 4).join(', ')}${urls.length > 4 ? '…' : ''}`;
@@ -394,7 +809,9 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
     case 'append_paper_section':
       return `Add paper section "${String(args.heading ?? 'Section')}"`;
     case 'export_document':
-      return `Export ${String(args.target ?? 'paper')} as ${String(args.format ?? 'docx').toUpperCase()}`;
+      return `Export ${String(args.target ?? 'paper')} as ${String(args.format ?? 'docx').toUpperCase()}${
+        args.templateDocumentId ? ` using template ${String(args.templateDocumentId)}` : ''
+      }`;
     case 'design_create':
       return `Create design "${String(args.title ?? 'Untitled design')}"`;
     case 'design_apply':
@@ -405,6 +822,8 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
       return `Create document "${String(args.title ?? 'Untitled document')}"`;
     case 'docs_edit':
       return `Edit document ${String(args.documentId ?? 'active')} (${Array.isArray(args.operations) ? args.operations.length : 0} operations)`;
+    case 'docs_apply_template':
+      return `Apply Word template ${String(args.filePath ?? '')} to document ${String(args.documentId ?? 'active')}`;
     case 'docs_export':
       return `Export document "${String(args.title ?? args.documentId ?? 'active')}" as DOCX`;
     default:
@@ -473,6 +892,35 @@ export const AGENT_TOOLS: ToolDefinition[] = [
           },
         },
         required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'swarm',
+      description:
+        'Run several independent subtasks in parallel with focused sub-agents that have their own small context and share research/workspace tools. Each sub-agent returns only a concise result, saving tokens and wall-clock time. Use for broad multi-part requests (e.g. compare 3 products, research separate sections, or draft a document while designing a matching page). Never pass overlapping tasks or call it for a simple lookup. Safe to call; sub-tools keep their own permissions and approvals.',
+      parameters: {
+        type: 'object',
+        properties: {
+          tasks: {
+            type: 'array',
+            description: '2-6 independent subtasks (each self-contained)',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string', description: 'Short label shown in progress UI' },
+                prompt: { type: 'string', description: 'Complete, self-contained instruction for this sub-agent' },
+              },
+              required: ['title', 'prompt'],
+            },
+          },
+          maxConcurrency: { type: 'number', description: 'How many sub-agents run at once (1-4, default 3)' },
+          tokenBudget: { type: 'number', description: 'Optional shared token budget before queued subtasks are skipped' },
+          maxStepsPerTask: { type: 'number', description: 'Tool steps per sub-agent (1-8, default 4)' },
+        },
+        required: ['tasks'],
       },
     },
   },
@@ -911,6 +1359,8 @@ export const AGENT_TOOLS: ToolDefinition[] = [
           target: { type: 'string', enum: ['paper', 'summary'], description: 'What to export', default: 'paper' },
           paperId: { type: 'string', description: 'Paper id when target=paper; defaults to the active paper' },
           format: { type: 'string', enum: ['docx', 'pdf', 'html'], description: 'File format', default: 'docx' },
+          templateDocumentId: { type: 'string', description: 'Use the uploaded Word template applied to this Studio document id' },
+          templatePath: { type: 'string', description: 'Path to an uploaded .docx/.dotx template to format the export' },
         },
         required: [],
       },
@@ -1025,12 +1475,18 @@ export const AGENT_TOOLS: ToolDefinition[] = [
     function: {
       name: 'docs_create',
       description:
-        'Create a real editable Word document from Markdown. Use headings, lists, tables and finished prose. The user can keep editing it and export it as .docx. Workspace edit.',
+        'Create a real editable Word document from Markdown. Use headings, lists, tables and finished prose. Optional citations become a numbered References list and markers can be inserted as <sup>[1]</sup>. Pass templateDocumentId to write in the same Word template as an existing Studio document. Workspace edit.',
       parameters: {
         type: 'object',
         properties: {
           title: { type: 'string' },
           markdown: { type: 'string', description: 'Full document body in Markdown' },
+          citations: {
+            type: 'array',
+            description: 'Reference list entries; each may reference a research sourceId or provide title/author/year/url/text',
+            items: { type: 'object' },
+          },
+          templateDocumentId: { type: 'string', description: 'Reuse the Word template from this existing Studio document' },
         },
         required: ['title', 'markdown'],
       },
@@ -1041,7 +1497,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
     function: {
       name: 'docs_edit',
       description:
-        'Edit an existing Word document as ordered block operations. Operations: {"op":"insert","index":2,"block":{"type":"paragraph","html":"..."}}, {"op":"update","id":"...","patch":{"html":"..."}}, {"op":"delete","id":"..."}, {"op":"move","id":"...","index":1}, {"op":"replace-blocks","blocks":[...]}, {"op":"title","title":"..."}, {"op":"page","page":{"size":"a4","margins":"normal"}}. HTML supports strong, em, u, s, code, a and br. Workspace edit.',
+        'Edit an existing Word document as ordered block operations. Operations: {"op":"insert","index":2,"block":{"type":"paragraph","html":"..."}}, {"op":"update","id":"...","patch":{"html":"..."}}, {"op":"delete","id":"..."}, {"op":"move","id":"...","index":1}, {"op":"replace-blocks","blocks":[...]}, {"op":"title","title":"..."}, {"op":"page","page":{"size":"a4","margins":"normal"}}, {"op":"add-citation","citation":{"title":"...","url":"...","sourceId":"..."}}, {"op":"update-citation","id":"...","patch":{...}}, {"op":"delete-citation","id":"..."} (also renumbers/removes matching <sup>[n]</sup> markers), {"op":"citations","citations":[...]}, {"op":"template","template":null} (remove template). HTML supports strong, em, u, s, code, sup, sub, a and br. Workspace edit.',
       parameters: {
         type: 'object',
         properties: {
@@ -1049,6 +1505,22 @@ export const AGENT_TOOLS: ToolDefinition[] = [
           operations: { type: 'array', items: { type: 'object' }, description: 'Ordered edit operations (max 80)' },
         },
         required: ['operations'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'docs_apply_template',
+      description:
+        'Import an uploaded Word template (.docx or .dotx) and apply its styles, theme, header/footer, page size and margins to a Studio document. Use when the user wants a document in an uploaded format/template. Workspace edit.',
+      parameters: {
+        type: 'object',
+        properties: {
+          filePath: { type: 'string', description: 'Absolute path to the .docx or .dotx template file' },
+          documentId: { type: 'string', description: 'Document to format; defaults to the active document (creates one if none exists)' },
+        },
+        required: ['filePath'],
       },
     },
   },
@@ -1669,6 +2141,8 @@ export async function executeAgentTool(
             target,
             paperId: args.paperId ? String(args.paperId) : undefined,
             format,
+            templateDocumentId: args.templateDocumentId ? String(args.templateDocumentId) : undefined,
+            templatePath: args.templatePath ? String(args.templatePath) : undefined,
           });
           return {
             success: true,
@@ -1790,6 +2264,8 @@ export async function executeAgentTool(
               title: document.title,
               words: docWordCount(document),
               blocks: document.blocks.length,
+              citations: document.citations?.length || 0,
+              template: document.template?.name || undefined,
               revision: document.revision,
               page: document.page,
               updatedAt: document.updatedAt,
@@ -1807,12 +2283,20 @@ export async function executeAgentTool(
           result: {
             document: {
               ...document,
+              template: templateSummary(document.template),
               blocks: document.blocks.map((block) =>
                 block.type === 'image' && block.image
                   ? { ...block, image: { ...block.image, src: block.image.src.slice(0, 60) + (block.image.src.length > 60 ? '…' : '') } }
                   : block
               ),
             },
+            citations: (document.citations || []).map((citation) => ({
+              id: citation.id,
+              title: citation.title,
+              url: citation.url,
+              sourceId: citation.sourceId,
+              text: citation.text,
+            })),
             outline: docOutline(document),
             words: docWordCount(document),
             link: '//ariadne/docs',
@@ -1824,12 +2308,35 @@ export async function executeAgentTool(
         const title = String(args.title ?? '').trim() || 'Untitled document';
         const markdown = String(args.markdown ?? '');
         if (!markdown.trim()) return { success: false, error: 'Document Markdown is required' };
-        const document = docsStore.createDocument({ title, markdown, source: 'ai' });
+        let template: import('../../shared/docs').DocTemplate | undefined;
+        if (args.templateDocumentId) {
+          const source = docsStore.getDocument(String(args.templateDocumentId));
+          if (!source) return { success: false, error: `Template source document not found: ${String(args.templateDocumentId)}` };
+          template = source.template;
+          if (!template) {
+            return { success: false, error: `Document ${source.id} has no uploaded Word template to reuse.` };
+          }
+        }
+        const citations = Array.isArray(args.citations)
+          ? args.citations.map((citation) => resolveCitationInput(context, citation))
+          : [];
+        const document = docsStore.createDocument({
+          title,
+          markdown,
+          source: 'ai',
+          template,
+          citations: citations.length > 0 ? citations : undefined,
+        });
         return {
           success: true,
           result: {
             documentId: document.id,
-            document: { ...document, blocks: document.blocks.map((block) => ({ ...block, html: block.html.slice(0, 400) })) },
+            document: {
+              ...document,
+              template: templateSummary(document.template),
+              blocks: document.blocks.map((block) => ({ ...block, html: block.html.slice(0, 400) })),
+            },
+            citations: (document.citations || []).map((citation) => ({ id: citation.id, title: citation.title, url: citation.url })),
             outline: docOutline(document),
             words: docWordCount(document),
             link: '//ariadne/docs',
@@ -1842,7 +2349,7 @@ export async function executeAgentTool(
         if (!document) return { success: false, error: 'No document exists. Use docs_create first.' };
         const operations = Array.isArray(args.operations) ? args.operations.slice(0, 80) : [];
         if (operations.length === 0) return { success: false, error: 'At least one operation is required' };
-        const updated = docsStore.applyOperations(document.id, operations as any);
+        const updated = docsStore.applyOperations(document.id, resolveDocOperations(context, operations) as any);
         if (!updated) return { success: false, error: `Document ${document.id} not found` };
         return {
           success: true,
@@ -1850,7 +2357,44 @@ export async function executeAgentTool(
             documentId: updated.id,
             revision: updated.revision,
             words: docWordCount(updated),
+            citations: (updated.citations || []).map((citation) => ({
+              id: citation.id,
+              title: citation.title,
+              url: citation.url,
+              marker: `<sup>[${(updated.citations || []).findIndex((entry) => entry.id === citation.id) + 1}]</sup>`,
+            })),
+            template: templateSummary(updated.template),
             outline: docOutline(updated),
+            link: '//ariadne/docs',
+          },
+        };
+      }
+
+      case 'docs_apply_template': {
+        const filePath = String(args.filePath ?? '').trim();
+        if (!filePath) return { success: false, error: 'Template file path is required' };
+        const resolved = path.resolve(filePath);
+        if (!fs.existsSync(resolved)) return { success: false, error: `Template file not found: ${resolved}` };
+        if (!/\.(docx|dotx)$/i.test(resolved)) {
+          return { success: false, error: 'Template must be a Word .docx or .dotx file' };
+        }
+        try {
+          if (fs.statSync(resolved).size > 40 * 1024 * 1024) {
+            return { success: false, error: 'Template file is too large (max 40 MB)' };
+          }
+        } catch {
+          return { success: false, error: 'Could not read the template file' };
+        }
+        const applied = docsStore.importTemplate(resolved, args.documentId ? String(args.documentId) : undefined);
+        return {
+          success: true,
+          result: {
+            documentId: applied.document.id,
+            title: applied.document.title,
+            revision: applied.document.revision,
+            template: templateSummary(applied.template),
+            page: applied.document.page,
+            note: 'Template applied. Export with docs_export to write a DOCX in this format.',
             link: '//ariadne/docs',
           },
         };
@@ -1878,13 +2422,28 @@ export async function executeAgentTool(
       }
 
       case 'request_user_action': {
+        const reason = String(args.reason ?? 'The user needs to complete this step.');
+        const url = args.url ? String(args.url) : pageUrl(wc);
+        try {
+          await context.onHandoff?.({
+            kind: 'user_action',
+            reason,
+            label: 'User action needed',
+            url,
+            tabId: currentTabId(context),
+          });
+        } catch {
+          // Window attention is best-effort.
+        }
         return {
           success: true,
           result: {
             handoff: true,
-            reason: String(args.reason ?? 'The user needs to complete this step.'),
-            url: args.url ? String(args.url) : undefined,
-            instruction: 'Stop the current plan. Tell the user exactly what to do, and wait for them to ask you to continue.',
+            reason,
+            challenge: { kind: 'user_action', label: 'User action needed' },
+            url,
+            instruction:
+              'Stop the current plan. The user has been notified; wait for them to say continue or click Resume.',
           },
         };
       }
@@ -1892,13 +2451,21 @@ export async function executeAgentTool(
       case 'navigate': {
         const raw = String(args.url ?? '').trim();
         if (!raw) return { success: false, error: 'URL required' };
-        return navigateTo(wc, resolveTargetUrl(raw, String(args.engine ?? 'google')));
+        const outcome = await navigateTo(wc, resolveTargetUrl(raw, String(args.engine ?? 'google')));
+        if (!outcome.success) return outcome;
+        await sleep(250);
+        const blocked = await challengeGuard(context, wc);
+        return blocked || outcome;
       }
 
       case 'search': {
         const query = String(args.query ?? '').trim();
         if (!query) return { success: false, error: 'Query required' };
-        return performSearch(wc, query, String(args.engine ?? 'google'));
+        const outcome = await performSearch(wc, query, String(args.engine ?? 'google'));
+        if (!outcome.success) return outcome;
+        await sleep(250);
+        const blocked = await challengeGuard(context, wc);
+        return blocked || outcome;
       }
 
       case 'research': {
@@ -1951,6 +2518,11 @@ export async function executeAgentTool(
           if (!searchResult.success) return searchResult;
           searchPayload = (searchResult.result || {}) as typeof searchPayload;
         }
+
+        // Search engines often answer automated queries with a CAPTCHA. Hand
+        // that to the user instead of silently returning zero results.
+        const searchChallenge = await challengeGuard(context, searchWc || wc, searchTab?.id);
+        if (searchChallenge) return searchChallenge;
 
         const candidates = Array.isArray(searchPayload.results) ? searchPayload.results : [];
         const picked: ScrapedSearchResult[] = [];
@@ -2039,12 +2611,21 @@ export async function executeAgentTool(
           truncated: boolean;
         }> = [];
         const sources: Array<{ id: string; title: string; url: string; citationToken: string }> = [];
+        let firstSourceChallenge: { challenge: PageChallenge; tab: AgentTabInfo; wc: Electron.WebContents } | null = null;
         await Promise.all(
           opened.map(async (tab) => {
             try {
               // Give client-rendered pages a beat after first load before
               // reading, otherwise SPAs return only their shell.
               await sleep(400);
+              const tabWc = context.getTabContents?.(tab.id) || null;
+              if (tabWc) {
+                const challenge = await detectChallenge(tabWc);
+                if (challenge) {
+                  if (!firstSourceChallenge) firstSourceChallenge = { challenge, tab, wc: tabWc };
+                  return;
+                }
+              }
               const extraction = await extractPage(context, undefined, 1800, tab.id);
               if (!extraction.success) return;
               const data = (extraction.result || {}) as {
@@ -2084,6 +2665,23 @@ export async function executeAgentTool(
           return aIndex - bIndex;
         });
 
+        if (firstSourceChallenge) {
+          const blocked = firstSourceChallenge as { challenge: PageChallenge; tab: AgentTabInfo; wc: Electron.WebContents };
+          await highlightChallenge(blocked.wc, blocked.challenge.selector, blocked.challenge.label);
+          const partialNote = pages.length > 0
+            ? `Ariadne read ${pages.length} other source${pages.length === 1 ? '' : 's'} before reaching this blocked page. `
+            : 'Ariadne could not read any source because the result page is blocked. '
+          return handoffToUser(context, blocked.wc, {
+            kind: blocked.challenge.kind,
+            label: blocked.challenge.label,
+            reason: `${blocked.challenge.label}: ${blocked.challenge.message} ${partialNote}Complete the human verification in the browser window, then click Resume (or tell Ariadne to continue).`,
+            selector: blocked.challenge.selector,
+            rect: blocked.challenge.rect,
+            tabId: blocked.tab.id,
+            url: blocked.tab.url,
+          });
+        }
+
         return {
           success: true,
           result: {
@@ -2106,43 +2704,145 @@ export async function executeAgentTool(
         const index = Number(args.index) || 0;
         if (!selector && !text) return { success: false, error: 'Either selector or text required' };
 
+        const preChallenge = await challengeGuard(context, wc);
+        if (preChallenge) return preChallenge;
+
         const guard = selector ? await loginGuard(wc, selector) : null;
-        const loginMessage = guard?.blocked ? guard.reason : text ? await loginPageGuard(wc, text) : null;
-        if (loginMessage) return { success: false, error: loginMessage };
+        const loginDetails = guard?.blocked
+          ? {
+              reason: guard.reason || 'This is a login or account form. Sign in directly in the browser window, then resume.',
+              label: guard.label || 'Sign-in control',
+              kind: guard.kind || 'login',
+              selector: guard.selector || selector,
+              rect: guard.rect,
+            }
+          : text
+            ? await loginPageGuard(wc, text).then((blocked) =>
+                blocked
+                  ? {
+                      reason: blocked.reason,
+                      label: blocked.label,
+                      kind: 'login',
+                      selector: blocked.selector,
+                      rect: blocked.rect,
+                    }
+                  : null
+              )
+            : null;
+        if (loginDetails) {
+          await highlightChallenge(wc, loginDetails.selector, loginDetails.label);
+          return handoffToUser(context, wc, {
+            kind: loginDetails.kind,
+            label: loginDetails.label,
+            reason: loginDetails.reason,
+            selector: loginDetails.selector,
+            rect: loginDetails.rect,
+            tabId: currentTabId(context),
+            url: pageUrl(wc),
+          });
+        }
 
         const output = await runScript(
           wc,
           `
           const selector = ${JSON.stringify(selector)};
           const needle = ${JSON.stringify(text)}.trim().toLowerCase();
-          const wantedIndex = ${index};
+          const wantedIndex = ${Math.max(0, Math.floor(index))};
           const isVisible = (el) => {
+            if (!el || el.nodeType !== 1) return false;
             const style = getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
             const rect = el.getBoundingClientRect();
-            return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0;
+            return rect.width > 0 && rect.height > 0;
           };
-          const labelOf = (el) => [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('alt'), el.value].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();
+          const labelOf = (el) => [
+            el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('aria-labelledby') ? (el.getAttribute('aria-labelledby').split(/\\s+/).map((id) => document.getElementById(id)?.innerText || '').join(' ')) : '', el.getAttribute('title'), el.getAttribute('alt'), el.getAttribute('value'), el.value
+          ].filter((value) => typeof value === 'string' && value.trim()).join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();
           const safeSelector = (value) => {
-            try { return document.querySelectorAll(value); } catch { return []; }
+            try { return Array.from(document.querySelectorAll(value)); } catch { return null; }
           };
-          const candidates = Array.from(document.querySelectorAll('a[href], button, [role="button"], [role="link"], [role="tab"], summary, input[type="submit"], input[type="button"], [onclick], [tabindex]:not([tabindex="-1"])'))
-            .filter(isVisible)
-            .filter((el) => !el.matches(':disabled, [aria-disabled="true"]'));
-          let matches = selector ? Array.from(safeSelector(selector)).filter(isVisible) : [];
-          if (!matches.length && needle) matches = candidates.filter((el) => labelOf(el) === needle);
-          if (!matches.length && needle) matches = candidates.filter((el) => labelOf(el).includes(needle));
-          const el = matches[wantedIndex];
-          if (!el) return { __error: selector && safeSelector(selector).length ? 'Element is not visible or enabled: ' + selector : 'No visible clickable element found for: ' + (${JSON.stringify(selector)} || ${JSON.stringify(text)}), candidateCount: candidates.length };
+          const isEnabled = (el) => {
+            if (el.matches(':disabled, [aria-disabled="true"]')) return false;
+            const fieldset = el.closest('fieldset[disabled]');
+            return !fieldset;
+          };
+          const clickableSelector = 'a[href], area[href], button, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], summary, input[type="submit"], input[type="button"], input[type="reset"], input[type="checkbox"], input[type="radio"], input[type="image"], label[for], [onclick], [tabindex]:not([tabindex="-1"])';
+          const candidates = Array.from(document.querySelectorAll(clickableSelector)).filter(isVisible).filter(isEnabled);
+          let selected = [];
+          let matchedBy = 'selector';
+          if (selector) {
+            const found = safeSelector(selector);
+            if (found === null) return { __error: 'Invalid selector: ' + selector };
+            if (found.length > 0) selected = found.filter(isVisible).filter(isEnabled);
+            if (!selected.length && !needle) {
+              return { __error: found.length ? 'Element is not visible or enabled: ' + selector : 'Element not found: ' + selector, candidateCount: candidates.length };
+            }
+          }
+          if (!selected.length && needle) {
+            const exact = candidates.filter((el) => labelOf(el) === needle);
+            const prefix = exact.length ? [] : candidates.filter((el) => labelOf(el).startsWith(needle));
+            const includes = exact.length || prefix.length ? [] : candidates.filter((el) => labelOf(el).includes(needle));
+            if (exact.length) { selected = exact; matchedBy = 'exact'; }
+            else if (prefix.length) { selected = prefix; matchedBy = 'prefix'; }
+            else if (includes.length) { selected = includes; matchedBy = 'includes'; }
+          }
+          if (!selected.length) {
+            return {
+              __error: 'No visible clickable element found for: ' + (selector || ${JSON.stringify(text)}),
+              candidateCount: candidates.length,
+              sample: candidates.slice(0, 12).map((el) => ({ tag: el.tagName.toLowerCase(), text: labelOf(el).slice(0, 80) })),
+            };
+          }
+          const el = selected[wantedIndex];
+          if (!el) {
+            return { __error: 'Only ' + selected.length + ' matching clickable element(s) found (wanted index ' + wantedIndex + ')', matchCount: selected.length };
+          }
           const beforeUrl = location.href;
-          el.scrollIntoView({ block: 'center', inline: 'center' });
-          el.focus?.({ preventScroll: true });
+          try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch {}
+          try { el.focus({ preventScroll: true }); } catch {}
+          const label = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+          const href = el.href || el.closest('a[href]')?.href || null;
+          const selectorOf = (node) => {
+            if (!node) return null;
+            if (node.id) return '#' + (window.CSS && CSS.escape ? CSS.escape(node.id) : node.id);
+            const name = node.getAttribute('name');
+            if (name) return node.tagName.toLowerCase() + '[name="' + String(name).replace(/"/g, '\\\\"') + '"]';
+            return node.tagName.toLowerCase();
+          };
+          const targetSelector = selectorOf(el);
           el.click();
-          return { clicked: true, tag: el.tagName, text: (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().slice(0, 120), href: el.href || el.closest('a[href]')?.href || null, beforeUrl, selector: el.id ? '#' + el.id : el.tagName.toLowerCase(), candidateCount: candidates.length };
+          return {
+            clicked: true,
+            tag: el.tagName.toLowerCase(),
+            text: label,
+            href,
+            beforeUrl,
+            selector: targetSelector,
+            matchedBy,
+            matchCount: selected.length,
+            candidateCount: candidates.length
+          };
           `
         );
-        const data = output as { __error?: string; clicked?: boolean; tag?: string; text?: string; href?: string | null; beforeUrl?: string; selector?: string; candidateCount?: number };
-        if (data && data.__error) return { success: false, error: data.__error, result: { candidateCount: data.candidateCount } };
+        const data = output as {
+          __error?: string;
+          clicked?: boolean;
+          tag?: string;
+          text?: string;
+          href?: string | null;
+          beforeUrl?: string;
+          selector?: string;
+          matchedBy?: string;
+          matchCount?: number;
+          candidateCount?: number;
+          sample?: unknown;
+        };
+        if (data && data.__error) {
+          return { success: false, error: data.__error, result: { candidateCount: data.candidateCount, matchCount: data.matchCount, sample: data.sample } };
+        }
         await sleep(400);
+        const postChallenge = await challengeGuard(context, wc);
+        if (postChallenge) return postChallenge;
         return { success: true, result: { ...data, url: wc.getURL() } };
       }
 
@@ -2153,41 +2853,132 @@ export async function executeAgentTool(
         const pressEnter = args.pressEnter === true;
         if (!selector || !text) return { success: false, error: 'Selector and text required' };
 
+        const preChallenge = await challengeGuard(context, wc);
+        if (preChallenge) return preChallenge;
+
         // Runtime login barrier: even if a model ignores the prompt, a password
         // or account field on an authentication form is never filled by AI.
         const guard = await loginGuard(wc, selector);
-        if (guard?.blocked) return { success: false, error: guard.reason };
+        if (guard?.blocked) {
+          const label = guard.label || 'Sign-in field';
+          await highlightChallenge(wc, guard.selector || selector, label);
+          return handoffToUser(context, wc, {
+            kind: guard.kind || 'password',
+            label,
+            reason: guard.reason || 'This is a login or account form. Logins are user-only: sign in directly in the browser window, then resume.',
+            selector: guard.selector || selector,
+            rect: guard.rect,
+            tabId: currentTabId(context),
+            url: pageUrl(wc),
+          });
+        }
 
         const output = await runScript(
           wc,
           `
-          const el = document.querySelector(${JSON.stringify(selector)});
-          if (!el) return { __error: 'Element not found: ' + ${JSON.stringify(selector)} };
-          el.focus();
-          if (el.isContentEditable) {
-            if (${clearFirst}) el.textContent = '';
-            el.textContent += ${JSON.stringify(text)};
+          const selector = ${JSON.stringify(selector)};
+          const text = ${JSON.stringify(text)};
+          const clearFirst = ${clearFirst};
+          let el = null;
+          try { el = document.querySelector(selector); } catch (e) { return { __error: 'Invalid selector: ' + selector }; }
+          if (!el) return { __error: 'Element not found: ' + selector };
+          const tag = el.tagName;
+          const inputType = (el.getAttribute('type') || 'text').toLowerCase();
+          const editable = Boolean(el.isContentEditable);
+          const textControl = tag === 'TEXTAREA' || (tag === 'INPUT' && !['checkbox', 'radio', 'submit', 'button', 'reset', 'file', 'hidden', 'range', 'color', 'image'].includes(inputType));
+          if (!editable && !textControl) {
+            return { __error: 'Element is not an editable input, textarea or contenteditable: ' + selector };
+          }
+          try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch {}
+          try { el.focus({ preventScroll: true }); } catch {}
+          let value = '';
+          let inputEventFired = false;
+          if (editable) {
+            const before = el.textContent || '';
+            if (clearFirst) {
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              const selection = window.getSelection();
+              selection.removeAllRanges();
+              selection.addRange(range);
+              try { document.execCommand('delete', false); } catch (e) {}
+              if ((el.textContent || '').length > 0) el.textContent = '';
+              const end = document.createRange();
+              end.selectNodeContents(el);
+              end.collapse(false);
+              selection.removeAllRanges();
+              selection.addRange(end);
+            } else {
+              const selection = window.getSelection();
+              if (!selection.rangeCount || !el.contains(selection.anchorNode)) {
+                const end = document.createRange();
+                end.selectNodeContents(el);
+                end.collapse(false);
+                selection.removeAllRanges();
+                selection.addRange(end);
+              }
+            }
+            let inserted = false;
+            try { inserted = document.execCommand('insertText', false, text); } catch (e) {}
+            if (!inserted) {
+              el.textContent = (clearFirst ? '' : before) + text;
+              const end = document.createRange();
+              end.selectNodeContents(el);
+              end.collapse(false);
+              const selection = window.getSelection();
+              selection.removeAllRanges();
+              selection.addRange(end);
+            }
+            if (!inserted) {
+              el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+              inputEventFired = true;
+            }
+            value = el.textContent || '';
           } else {
-            const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
             const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-            const next = (${clearFirst} ? '' : (el.value || '')) + ${JSON.stringify(text)};
+            const next = (clearFirst ? '' : (el.value || '')) + text;
             if (setter) setter.call(el, next); else el.value = next;
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+            inputEventFired = true;
+            value = el.value || '';
           }
-          el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
-          ${
-            pressEnter
-              ? `el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-                 el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-                 if (el.form && typeof el.form.requestSubmit === 'function') el.form.requestSubmit();`
-              : ''
+          if (${pressEnter}) {
+            const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+            el.dispatchEvent(new KeyboardEvent('keydown', init));
+            el.dispatchEvent(new KeyboardEvent('keypress', init));
+            el.dispatchEvent(new KeyboardEvent('keyup', init));
+            const form = el.form || el.closest('form');
+            if (form && typeof form.requestSubmit === 'function') {
+              try { form.requestSubmit(); } catch (e) {}
+            }
           }
-          return { typed: true, tag: el.tagName };
+          return { typed: true, tag: tag.toLowerCase(), value: String(value).slice(0, 300), inputEventFired };
           `
         );
-        const data = output as { __error?: string; typed?: boolean; tag?: string };
+        const data = output as { __error?: string; typed?: boolean; tag?: string; value?: string; inputEventFired?: boolean };
         if (data && data.__error) return { success: false, error: data.__error };
-        await sleep(pressEnter ? 800 : 200);
+        if (pressEnter) {
+          await sleep(800);
+          const postChallenge = await challengeGuard(context, wc);
+          if (postChallenge) return postChallenge;
+          const login = await loginPageGuard(wc, '');
+          if (login) {
+            await highlightChallenge(wc, login.selector, login.label);
+            return handoffToUser(context, wc, {
+              kind: 'login',
+              label: login.label,
+              reason: login.reason,
+              selector: login.selector,
+              rect: login.rect,
+              tabId: currentTabId(context),
+              url: pageUrl(wc),
+            });
+          }
+        } else {
+          await sleep(200);
+        }
         return { success: true, result: { ...data, url: wc.getURL() } };
       }
 
@@ -2220,14 +3011,26 @@ export async function executeAgentTool(
       case 'find': {
         const text = String(args.text ?? '');
         if (!text) return { success: false, error: 'Text required' };
-        const highlight = args.highlight !== false;
+        const shouldHighlight = args.highlight !== false;
         const output = await runScript(
           wc,
           `
           const needle = ${JSON.stringify(text)}.toLowerCase();
-          if (!needle) return { count: 0, matches: [] };
+          if (!needle) return { count: 0, highlighted: 0, matches: [] };
 
-          // First pass: collect all text nodes (no cap)
+          if (window.__ariadneFindTimer) {
+            clearTimeout(window.__ariadneFindTimer);
+            window.__ariadneFindTimer = 0;
+          }
+          // Undo any marks from the previous search so repeated finds don't nest.
+          document.querySelectorAll('mark[data-ariadne-find]').forEach((mark) => {
+            const parent = mark.parentNode;
+            if (!parent) return;
+            while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+            parent.removeChild(mark);
+            if (parent.normalize) parent.normalize();
+          });
+
           const textNodes = [];
           const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
             acceptNode(node) {
@@ -2235,75 +3038,80 @@ export async function executeAgentTool(
               const parent = node.parentElement;
               if (!parent) return NodeFilter.FILTER_REJECT;
               const tag = parent.tagName.toLowerCase();
-              // Skip script, style, noscript, textarea, input, and existing marks
-              if (['script', 'style', 'noscript', 'textarea', 'input', 'mark'].includes(tag)) {
+              if (['script', 'style', 'noscript', 'textarea', 'input', 'select', 'option', 'template', 'svg', 'canvas'].includes(tag)) {
+                return NodeFilter.FILTER_REJECT;
+              }
+              const style = getComputedStyle(parent);
+              if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
                 return NodeFilter.FILTER_REJECT;
               }
               return NodeFilter.FILTER_ACCEPT;
             }
           });
           let node;
-          while ((node = walker.nextNode())) {
-            textNodes.push(node);
-          }
+          while ((node = walker.nextNode())) textNodes.push(node);
 
           const matches = [];
-          let firstMark = null;
-
-          if (${highlight}) {
-            // Highlight ALL occurrences in each text node
-            for (const textNode of textNodes) {
-              const content = textNode.textContent;
-              if (!content) continue;
-              const lower = content.toLowerCase();
-              let searchIdx = 0;
-              while (true) {
-                const idx = lower.indexOf(needle, searchIdx);
-                if (idx === -1) break;
-                try {
-                  const range = document.createRange();
-                  range.setStart(textNode, idx);
-                  range.setEnd(textNode, idx + needle.length);
-                  const mark = document.createElement('mark');
-                  mark.style.background = 'rgba(250, 204, 21, 0.5)';
-                  mark.style.color = 'inherit';
-                  range.surroundContents(mark);
-                  if (!firstMark) firstMark = mark;
-                } catch (e) {
-                  // Range may be invalid if node was already split; skip
-                }
-                searchIdx = idx + needle.length;
-              }
+          let total = 0;
+          for (const textNode of textNodes) {
+            const content = textNode.textContent || '';
+            const lower = content.toLowerCase();
+            const indices = [];
+            let searchFrom = 0;
+            while (true) {
+              const idx = lower.indexOf(needle, searchFrom);
+              if (idx === -1) break;
+              indices.push(idx);
+              searchFrom = idx + needle.length;
             }
-          } else {
-            // No highlight: just collect match snippets
-            for (const textNode of textNodes) {
-              const content = textNode.textContent || '';
-              const lower = content.toLowerCase();
-              let searchIdx = 0;
-              while (true) {
-                const idx = lower.indexOf(needle, searchIdx);
-                if (idx === -1) break;
-                const parent = textNode.parentElement;
-                if (parent) {
-                  matches.push({ tag: parent.tagName, text: content.trim().slice(0, 160) });
-                  if (matches.length >= 50) break;
-                }
-                searchIdx = idx + needle.length;
+            if (indices.length === 0) continue;
+            total += indices.length;
+            if (matches.length < 50) {
+              const snippetStart = Math.max(0, indices[0] - 40);
+              matches.push({
+                tag: textNode.parentElement ? textNode.parentElement.tagName.toLowerCase() : '',
+                text: content.trim().slice(0, 160),
+                snippet: content.slice(snippetStart, snippetStart + 120).trim(),
+                occurrences: indices.length
+              });
+            }
+            if (!${shouldHighlight}) continue;
+            // Wrap from the end so earlier offsets stay valid in this text node.
+            for (let i = indices.length - 1; i >= 0; i--) {
+              try {
+                const range = document.createRange();
+                range.setStart(textNode, indices[i]);
+                range.setEnd(textNode, indices[i] + needle.length);
+                const mark = document.createElement('mark');
+                mark.setAttribute('data-ariadne-find', '1');
+                mark.style.cssText = 'background: rgba(250, 204, 21, 0.55); color: inherit; padding: 0; border-radius: 2px;';
+                range.surroundContents(mark);
+              } catch (e) {
+                // Node may have been altered by a page script between passes.
               }
-              if (matches.length >= 50) break;
             }
           }
 
-          // Scroll first highlight into view
+          const firstMark = document.querySelector('mark[data-ariadne-find]');
           if (firstMark) {
-            firstMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            try { firstMark.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) {}
+            window.__ariadneFindTimer = setTimeout(() => {
+              document.querySelectorAll('mark[data-ariadne-find]').forEach((mark) => {
+                const parent = mark.parentNode;
+                if (!parent) return;
+                while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+                parent.removeChild(mark);
+                if (parent.normalize) parent.normalize();
+              });
+              window.__ariadneFindTimer = 0;
+            }, 15000);
           }
-
-          return { count: matches.length || (firstMark ? 'highlighted' : 0), matches: matches.slice(0, 50) };
+          return { count: total, highlighted: ${shouldHighlight} ? total : 0, matches: matches.slice(0, 50) };
           `
         );
-        return { success: true, result: output };
+        const data = output as { __error?: string; count?: number; highlighted?: number; matches?: unknown[] };
+        if (data && data.__error) return { success: false, error: data.__error };
+        return { success: true, result: data };
       }
 
       case 'highlight': {
@@ -2311,39 +3119,122 @@ export async function executeAgentTool(
         if (!selector) return { success: false, error: 'Selector required' };
         const color = String(args.color ?? 'rgba(66,133,244,0.3)');
         const label = args.label ? String(args.label) : '';
-        const duration = Number(args.duration) || 0;
+        const duration = args.duration === undefined ? 5000 : Math.max(0, Number(args.duration) || 0);
         const output = await runScript(
           wc,
           `
-          const els = Array.from(document.querySelectorAll(${JSON.stringify(selector)})).slice(0, 50);
-          els.forEach((el, i) => {
-            const rect = el.getBoundingClientRect();
+          const selector = ${JSON.stringify(selector)};
+          const color = ${JSON.stringify(color)};
+          const label = ${JSON.stringify(label)};
+          const duration = ${duration};
+          if (window.__ariadneHighlightCleanup) {
+            try { window.__ariadneHighlightCleanup(); } catch (e) {}
+            window.__ariadneHighlightCleanup = null;
+          }
+          document.querySelectorAll('[data-ariadne-highlight], [data-ariadne-highlight-layer]').forEach((node) => node.remove());
+          let found = [];
+          try { found = Array.from(document.querySelectorAll(selector)); } catch (e) { return { __error: 'Invalid selector: ' + selector }; }
+          if (found.length === 0) return { highlighted: 0, note: 'No elements matched selector' };
+          const els = found.slice(0, 50);
+          const firstRect = els[0].getBoundingClientRect();
+          if (firstRect.top < 0 || firstRect.bottom > innerHeight || firstRect.left < 0 || firstRect.right > innerWidth) {
+            try { els[0].scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) {}
+          }
+          const root = document.createElement('div');
+          root.setAttribute('data-ariadne-highlight-layer', '1');
+          root.style.cssText = 'position:fixed;left:0;top:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483646;overflow:hidden;';
+          document.documentElement.appendChild(root);
+          const boxes = els.map((el) => {
             const box = document.createElement('div');
             box.setAttribute('data-ariadne-highlight', '1');
             box.style.cssText = [
               'position:fixed',
               'pointer-events:none',
+              'box-sizing:border-box',
+              'display:none',
               'z-index:2147483647',
-              'background:' + ${JSON.stringify(color)},
+              'background:' + color,
               'outline:2px solid rgba(66,133,244,0.9)',
-              'left:' + rect.left + 'px',
-              'top:' + rect.top + 'px',
-              'width:' + rect.width + 'px',
-              'height:' + rect.height + 'px',
               'border-radius:4px'
             ].join(';');
-            if (${JSON.stringify(label)}) {
-              box.title = ${JSON.stringify(label)};
-            }
-            document.body.appendChild(box);
+            if (label) box.title = label;
+            root.appendChild(box);
+            return box;
           });
-          if (${duration} > 0) {
-            setTimeout(() => document.querySelectorAll('[data-ariadne-highlight]').forEach((n) => n.remove()), ${duration});
+          let badge = null;
+          if (label) {
+            badge = document.createElement('div');
+            badge.setAttribute('data-ariadne-highlight', '1');
+            badge.textContent = label;
+            badge.style.cssText = [
+              'position:fixed',
+              'pointer-events:none',
+              'display:none',
+              'z-index:2147483647',
+              'background:#1d4ed8',
+              'color:#fff',
+              'font:600 11px/1.4 system-ui,-apple-system,sans-serif',
+              'padding:2px 7px',
+              'border-radius:4px',
+              'white-space:nowrap',
+              'box-shadow:0 2px 8px rgba(0,0,0,.25)'
+            ].join(';');
+            root.appendChild(badge);
           }
-          return { highlighted: els.length };
+          let raf = 0;
+          let timer = 0;
+          const place = () => {
+            raf = 0;
+            els.forEach((el, i) => {
+              const box = boxes[i];
+              if (!box) return;
+              if (!el.isConnected) { box.style.display = 'none'; return; }
+              const r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0 || r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) {
+                box.style.display = 'none';
+                if (badge && i === 0) badge.style.display = 'none';
+                return;
+              }
+              box.style.display = 'block';
+              box.style.left = r.left + 'px';
+              box.style.top = r.top + 'px';
+              box.style.width = r.width + 'px';
+              box.style.height = r.height + 'px';
+              if (badge && i === 0) {
+                badge.style.display = 'block';
+                const left = Math.max(4, Math.min(r.left, innerWidth - 160));
+                badge.style.left = left + 'px';
+                badge.style.top = (r.top > 24 ? r.top - 22 : r.bottom + 4) + 'px';
+              }
+            });
+          };
+          const schedule = () => { if (!raf) raf = requestAnimationFrame(place); };
+          const cleanup = () => {
+            window.removeEventListener('scroll', schedule, true);
+            window.removeEventListener('resize', schedule);
+            try { resizeObserver.disconnect(); } catch (e) {}
+            if (raf) cancelAnimationFrame(raf);
+            if (timer) clearTimeout(timer);
+            try { root.remove(); } catch (e) {}
+            if (window.__ariadneHighlightCleanup === cleanup) window.__ariadneHighlightCleanup = null;
+          };
+          window.addEventListener('scroll', schedule, true);
+          window.addEventListener('resize', schedule);
+          const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : { observe() {}, disconnect() {} };
+          els.forEach((el) => { try { resizeObserver.observe(el); } catch (e) {} });
+          window.__ariadneHighlightCleanup = cleanup;
+          place();
+          if (duration > 0) timer = setTimeout(cleanup, duration);
+          return {
+            highlighted: els.length,
+            duration,
+            targets: els.slice(0, 5).map((el) => el.id ? '#' + el.id : el.tagName.toLowerCase())
+          };
           `
         );
-        return { success: true, result: output };
+        const data = output as { __error?: string; highlighted?: number; note?: string };
+        if (data && data.__error) return { success: false, error: data.__error };
+        return { success: true, result: data };
       }
 
       case 'retrieve': {
@@ -2372,6 +3263,12 @@ export async function executeAgentTool(
       }
 
       case 'extract': {
+        const targetTabId = args.tabId ? String(args.tabId) : currentTabId(context);
+        const targetWc = getContents(context, targetTabId);
+        if (targetWc) {
+          const blocked = await challengeGuard(context, targetWc, targetTabId);
+          if (blocked) return blocked;
+        }
         const result = await extractPage(
           context,
           args.selector ? String(args.selector) : undefined,
@@ -2381,9 +3278,8 @@ export async function executeAgentTool(
         // Keep the agent's RAG store in sync with the pages it actually reads.
         // Full-page extractions are indexed; selector-only reads are not.
         if (result.success && !args.selector && context.ingestTab) {
-          const tabId = args.tabId ? String(args.tabId) : currentTabId(context);
           try {
-            await context.ingestTab(tabId);
+            await context.ingestTab(targetTabId);
           } catch {
             // Retrieval will retry ingestion on its next cold-cache query.
           }
@@ -2432,66 +3328,98 @@ export async function executeAgentTool(
         if (args.value === undefined && args.label === undefined && args.index === undefined) {
           return { success: false, error: 'Provide a value, label or index to choose an option' };
         }
-        
+        const preChallenge = await challengeGuard(context, wc);
+        if (preChallenge) return preChallenge;
+
         const output = await runScript(
           wc,
           `
-          const el = document.querySelector(${JSON.stringify(selector)});
+          let el = null;
+          try { el = document.querySelector(${JSON.stringify(selector)}); } catch (e) { return { __error: 'Invalid selector: ' + ${JSON.stringify(selector)} }; }
           if (!el || el.tagName !== 'SELECT') return { __error: 'Select element not found: ' + ${JSON.stringify(selector)} };
+          const options = Array.from(el.options);
           let targetIndex = -1;
-          if (${JSON.stringify(args.value)} !== undefined) {
-            targetIndex = Array.from(el.options).findIndex(o => o.value === ${JSON.stringify(args.value)});
-          } else if (${JSON.stringify(args.label)} !== undefined) {
-            targetIndex = Array.from(el.options).findIndex(o => o.text.trim().toLowerCase() === ${JSON.stringify(String(args.label)).toLowerCase()});
-          } else if (${JSON.stringify(args.index)} !== undefined) {
-            targetIndex = Number(${JSON.stringify(args.index)});
+          const wantedValue = ${JSON.stringify(args.value)};
+          const wantedLabel = ${JSON.stringify(args.label)};
+          const wantedIndex = ${args.index === undefined ? 'undefined' : Number(args.index)};
+          if (wantedValue !== undefined) {
+            targetIndex = options.findIndex((o) => o.value === String(wantedValue));
+          } else if (wantedLabel !== undefined) {
+            const needle = String(wantedLabel).trim().toLowerCase();
+            targetIndex = options.findIndex((o) => (o.text || '').trim().toLowerCase() === needle);
+            if (targetIndex < 0) targetIndex = options.findIndex((o) => (o.text || '').trim().toLowerCase().includes(needle));
+            if (targetIndex < 0) targetIndex = options.findIndex((o) => o.value.trim().toLowerCase() === needle || o.value.trim().toLowerCase().includes(needle));
+          } else if (wantedIndex !== undefined) {
+            targetIndex = Number(wantedIndex);
           }
-          if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= el.options.length) {
-            return { __error: 'No matching option found' };
+          if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= options.length) {
+            return { __error: 'No matching option found. Available options: ' + options.slice(0, 20).map((o) => o.text.trim()).join(' | ').slice(0, 500) };
           }
-          el.selectedIndex = targetIndex;
+          el.focus();
+          if (el.selectedIndex !== targetIndex) el.selectedIndex = targetIndex;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
-          const selected = el.options[targetIndex];
+          const selected = options[targetIndex];
           return { selected: true, value: selected.value, label: selected.text, index: targetIndex };
           `
         );
         const data = output as { __error?: string; selected?: boolean; value?: string; label?: string; index?: number };
         if (data && data.__error) return { success: false, error: data.__error };
         await sleep(300);
+        const postChallenge = await challengeGuard(context, wc);
+        if (postChallenge) return postChallenge;
         return { success: true, result: { ...data, url: wc.getURL() } };
       }
 
       case 'check': {
         const selector = String(args.selector ?? '');
         if (!selector) return { success: false, error: 'Selector required' };
-        
+        const preChallenge = await challengeGuard(context, wc);
+        if (preChallenge) return preChallenge;
+
         const output = await runScript(
           wc,
           `
-          const el = document.querySelector(${JSON.stringify(selector)});
+          let el = null;
+          try { el = document.querySelector(${JSON.stringify(selector)}); } catch (e) { return { __error: 'Invalid selector: ' + ${JSON.stringify(selector)} }; }
+          if (!el) {
+            const label = Array.from(document.querySelectorAll('label')).find((node) => node.innerText.trim().toLowerCase() === ${JSON.stringify(selector)}.trim().toLowerCase());
+            if (label && label.control) el = label.control;
+          }
           if (!el) return { __error: 'Element not found: ' + ${JSON.stringify(selector)} };
-          if (el.tagName !== 'INPUT' || !['checkbox', 'radio'].includes(el.type)) return { __error: 'Element is not a checkbox or radio' };
-          el.click();
+          if (el.tagName !== 'INPUT' || !['checkbox', 'radio'].includes((el.type || '').toLowerCase())) {
+            return { __error: 'Element is not a checkbox or radio' };
+          }
+          if (el.disabled) return { __error: 'Element is disabled' };
+          el.scrollIntoView({ block: 'center' });
+          if (!el.checked) el.click();
           el.dispatchEvent(new Event('change', { bubbles: true }));
-          return { checked: el.checked, tag: el.tagName, type: el.type };
+          return { checked: el.checked, tag: el.tagName, type: el.type, name: el.name || undefined, value: el.value || undefined };
           `
         );
         const data = output as { __error?: string; checked?: boolean; tag?: string; type?: string };
         if (data && data.__error) return { success: false, error: data.__error };
         await sleep(300);
+        const postChallenge = await challengeGuard(context, wc);
+        if (postChallenge) return postChallenge;
         return { success: true, result: { ...data, url: wc.getURL() } };
       }
 
       case 'uncheck': {
         const selector = String(args.selector ?? '');
         if (!selector) return { success: false, error: 'Selector required' };
-        
+        const preChallenge = await challengeGuard(context, wc);
+        if (preChallenge) return preChallenge;
+
         const output = await runScript(
           wc,
           `
-          const el = document.querySelector(${JSON.stringify(selector)});
+          let el = null;
+          try { el = document.querySelector(${JSON.stringify(selector)}); } catch (e) { return { __error: 'Invalid selector: ' + ${JSON.stringify(selector)} }; }
           if (!el) return { __error: 'Element not found: ' + ${JSON.stringify(selector)} };
-          if (el.tagName !== 'INPUT' || el.type !== 'checkbox') return { __error: 'Element is not a checkbox' };
+          if (el.tagName !== 'INPUT' || (el.type || '').toLowerCase() !== 'checkbox') return { __error: 'Element is not a checkbox' };
+          if (el.disabled) return { __error: 'Element is disabled' };
+          el.scrollIntoView({ block: 'center' });
           if (el.checked) el.click();
           el.dispatchEvent(new Event('change', { bubbles: true }));
           return { unchecked: true, checked: el.checked };
@@ -2500,31 +3428,67 @@ export async function executeAgentTool(
         const data = output as { __error?: string; unchecked?: boolean; checked?: boolean };
         if (data && data.__error) return { success: false, error: data.__error };
         await sleep(300);
+        const postChallenge = await challengeGuard(context, wc);
+        if (postChallenge) return postChallenge;
         return { success: true, result: { ...data, url: wc.getURL() } };
       }
 
       case 'submit': {
         const selector = String(args.selector ?? '');
         if (!selector) return { success: false, error: 'Selector required' };
+        const preChallenge = await challengeGuard(context, wc);
+        if (preChallenge) return preChallenge;
 
         const guard = await loginGuard(wc, selector);
-        const loginMessage = guard?.blocked ? guard.reason : await loginPageGuard(wc, 'submit');
-        if (loginMessage) return { success: false, error: loginMessage };
-        
+        const loginDetails = guard?.blocked
+          ? {
+              reason: guard.reason || 'This is a login or account form. Sign in directly in the browser window, then resume.',
+              label: guard.label || 'Sign-in form',
+              kind: guard.kind || 'login',
+              selector: guard.selector || selector,
+              rect: guard.rect,
+            }
+          : await loginPageGuard(wc, 'submit').then((blocked) =>
+              blocked
+                ? { reason: blocked.reason, label: blocked.label, kind: 'login', selector: blocked.selector, rect: blocked.rect }
+                : null
+            );
+        if (loginDetails) {
+          await highlightChallenge(wc, loginDetails.selector, loginDetails.label);
+          return handoffToUser(context, wc, {
+            kind: loginDetails.kind,
+            label: loginDetails.label,
+            reason: loginDetails.reason,
+            selector: loginDetails.selector,
+            rect: loginDetails.rect,
+            tabId: currentTabId(context),
+            url: pageUrl(wc),
+          });
+        }
+
         const output = await runScript(
           wc,
           `
-          let el = document.querySelector(${JSON.stringify(selector)});
+          let el = null;
+          try { el = document.querySelector(${JSON.stringify(selector)}); } catch (e) { return { __error: 'Invalid selector: ' + ${JSON.stringify(selector)} }; }
           if (!el) return { __error: 'Element not found: ' + ${JSON.stringify(selector)} };
           const form = el.tagName === 'FORM' ? el : el.closest('form');
           if (!form) return { __error: 'No form found for element' };
-          form.requestSubmit();
+          if (typeof form.requestSubmit === 'function') {
+            form.requestSubmit();
+          } else if (typeof form.submit === 'function') {
+            form.submit();
+          } else {
+            return { __error: 'Form cannot be submitted' };
+          }
           return { submitted: true, formAction: form.action, formMethod: form.method };
           `
         );
         const data = output as { __error?: string; submitted?: boolean; formAction?: string; formMethod?: string };
         if (data && data.__error) return { success: false, error: data.__error };
         await sleep(800);
+        const postChallenge = await challengeGuard(context, wc);
+        if (postChallenge) return postChallenge;
         return { success: true, result: { ...data, url: wc.getURL() } };
       }
 
@@ -2537,6 +3501,8 @@ export async function executeAgentTool(
         if (missing.length > 0) {
           return { success: false, error: `File not found: ${missing.join(', ')}` };
         }
+        const preChallenge = await challengeGuard(context, wc);
+        if (preChallenge) return preChallenge;
 
         const probe = await runScript(
           wc,
@@ -2592,6 +3558,8 @@ export async function executeAgentTool(
         );
         const data = verified as { count?: number; names?: string[] };
         await sleep(500);
+        const postChallenge = await challengeGuard(context, wc);
+        if (postChallenge) return postChallenge;
         return {
           success: true,
           result: {

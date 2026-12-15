@@ -53,11 +53,54 @@ export interface DocPageSetup {
   margins: 'normal' | 'narrow' | 'wide'
 }
 
+export interface DocCitation {
+  id: string
+  title: string
+  url?: string
+  author?: string
+  year?: string
+  publisher?: string
+  accessed?: string
+  /** Pre-formatted reference text (for example from a research session). */
+  text?: string
+  sourceId?: string
+  addedAt: number
+}
+
+/** Formatting extracted from an uploaded Word template or imported DOCX. */
+export interface DocTemplate {
+  name: string
+  sourcePath?: string
+  uploadedAt: number
+  /** Raw OOXML parts kept for high-fidelity re-export when available. */
+  stylesXml?: string
+  themeXml?: string
+  headerXml?: string
+  footerXml?: string
+  fontFamily?: string
+  headingFontFamily?: string
+  fontSizePt?: number
+  textColor?: string
+  headingColor?: string
+  accentColor?: string
+  /** Page dimensions and margins in twentieths of a point (twips). */
+  pageWidth?: number
+  pageHeight?: number
+  margins?: { top: number; right: number; bottom: number; left: number }
+  pageSize?: 'letter' | 'a4'
+  marginPreset?: 'normal' | 'narrow' | 'wide'
+  headerText?: string
+  footerText?: string
+  hasPageNumbers?: boolean
+}
+
 export interface DocDocument {
   id: string
   title: string
   blocks: DocBlock[]
   page: DocPageSetup
+  citations?: DocCitation[]
+  template?: DocTemplate
   createdAt: number
   updatedAt: number
   revision: number
@@ -78,11 +121,137 @@ export type DocOperation =
   | { op: 'title'; title: string }
   | { op: 'replace-blocks'; blocks: Array<Partial<DocBlock>> }
   | { op: 'page'; page: Partial<DocPageSetup> }
+  | { op: 'add-citation'; citation: Partial<DocCitation> }
+  | { op: 'update-citation'; id: string; patch: Partial<DocCitation> }
+  | { op: 'delete-citation'; id: string }
+  | { op: 'citations'; citations: Array<Partial<DocCitation>> }
+  | { op: 'template'; template: Partial<DocTemplate> | null }
 
 const ALIGNMENTS = new Set<DocAlign>(['left', 'center', 'right', 'justify'])
 
 export function docUid(prefix = 'blk'): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+const clipText = (value: unknown, max: number): string =>
+  String(value ?? '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '')
+    .trim()
+    .slice(0, max)
+
+export function createDocCitation(input: Partial<DocCitation> = {}): DocCitation {
+  const safeUrl = (() => {
+    const url = clipText(input.url, 2000)
+    return /^https?:\/\//i.test(url) || /^mailto:/i.test(url) ? url : undefined
+  })()
+  return {
+    id: clipText(input.id, 80) || docUid('cite'),
+    title: clipText(input.title || input.text, 300) || 'Untitled source',
+    url: safeUrl,
+    author: clipText(input.author, 200) || undefined,
+    year: clipText(input.year, 20) || undefined,
+    publisher: clipText(input.publisher, 200) || undefined,
+    accessed: clipText(input.accessed, 40) || undefined,
+    text: clipText(input.text, 1200) || undefined,
+    sourceId: clipText(input.sourceId, 120) || undefined,
+    addedAt: Number(input.addedAt) || Date.now(),
+  }
+}
+
+/** Human-readable reference line for a document citation. */
+export function formatDocCitation(citation: DocCitation, index = 0): string {
+  const prefix = `[${index + 1}] `
+  if (citation.text) {
+    const text = citation.text.trim()
+    return /^\[\d+\]/.test(text) ? text : `${prefix}${text}`
+  }
+  const parts: string[] = []
+  if (citation.author) parts.push(/[.!?]$/.test(citation.author) ? citation.author : `${citation.author}.`)
+  if (citation.year) parts.push(`(${citation.year}).`)
+  parts.push(/[.!?]$/.test(citation.title) ? citation.title : `${citation.title}.`)
+  if (citation.publisher) parts.push(/[.!?]$/.test(citation.publisher) ? citation.publisher : `${citation.publisher}.`)
+  if (citation.url) parts.push(citation.url)
+  if (citation.accessed) parts.push(`Accessed ${citation.accessed}.`)
+  return `${prefix}${parts.join(' ')}`
+}
+
+export function citationMarker(index: number): string {
+  return `<sup>[${index + 1}]</sup>`
+}
+
+/**
+ * Remove a citation marker and renumber any higher numeric `<sup>[n]</sup>`
+ * markers after a citation is deleted. Used by `delete-citation`.
+ */
+export function removeCitationMarker(html: string, removedIndex: number): string {
+  const removedNumber = removedIndex + 1
+  return String(html || '').replace(/<sup>\s*\[\s*(\d+)\s*\]\s*<\/sup>/gi, (match, raw: string) => {
+    const value = Number(raw)
+    if (!Number.isFinite(value)) return match
+    if (value === removedNumber) return ''
+    if (value > removedNumber) return `<sup>[${value - 1}]</sup>`
+    return `<sup>[${value}]</sup>`
+  }).replace(/[ \t]{2,}/g, ' ').replace(/\s+([.,;:!?])/g, '$1')
+}
+
+export function normalizeDocTemplate(input: unknown): DocTemplate | null {
+  if (!input || typeof input !== 'object') return null
+  const raw = input as Partial<DocTemplate>
+  const clampTwips = (value: unknown, min: number, max: number): number | undefined => {
+    const number = Number(value)
+    return Number.isFinite(number) && number > 0 ? Math.min(max, Math.max(min, Math.round(number))) : undefined
+  }
+  const rawMargins = raw.margins
+  const margins =
+    rawMargins && typeof rawMargins === 'object'
+      ? {
+          top: clampTwips(rawMargins.top, 0, 6000) || 1440,
+          right: clampTwips(rawMargins.right, 0, 6000) || 1440,
+          bottom: clampTwips(rawMargins.bottom, 0, 6000) || 1440,
+          left: clampTwips(rawMargins.left, 0, 6000) || 1440,
+        }
+      : undefined
+  const color = (value: unknown): string | undefined => {
+    const text = clipText(value, 20)
+    return /^#[0-9a-f]{6}$/i.test(text) ? text.toLowerCase() : undefined
+  }
+  const xmlPart = (value: unknown, max: number): string | undefined => {
+    const text = typeof value === 'string' ? value : ''
+    return text.trim() ? text.slice(0, max) : undefined
+  }
+  const template: DocTemplate = {
+    name: clipText(raw.name, 160) || 'Word template',
+    sourcePath: clipText(raw.sourcePath, 600) || undefined,
+    uploadedAt: Number(raw.uploadedAt) || Date.now(),
+    stylesXml: xmlPart(raw.stylesXml, 500000),
+    themeXml: xmlPart(raw.themeXml, 300000),
+    headerXml: xmlPart(raw.headerXml, 300000),
+    footerXml: xmlPart(raw.footerXml, 300000),
+    fontFamily: clipText(raw.fontFamily, 120) || undefined,
+    headingFontFamily: clipText(raw.headingFontFamily, 120) || undefined,
+    fontSizePt: Number.isFinite(Number(raw.fontSizePt))
+      ? Math.min(96, Math.max(5, Number(raw.fontSizePt)))
+      : undefined,
+    textColor: color(raw.textColor),
+    headingColor: color(raw.headingColor),
+    accentColor: color(raw.accentColor),
+    pageWidth: clampTwips(raw.pageWidth, 5000, 30000),
+    pageHeight: clampTwips(raw.pageHeight, 5000, 40000),
+    margins,
+    pageSize: raw.pageSize === 'a4' || raw.pageSize === 'letter' ? raw.pageSize : undefined,
+    marginPreset:
+      raw.marginPreset === 'narrow' || raw.marginPreset === 'wide' || raw.marginPreset === 'normal'
+        ? raw.marginPreset
+        : undefined,
+    headerText: clipText(raw.headerText, 1000) || undefined,
+    footerText: clipText(raw.footerText, 1000) || undefined,
+    hasPageNumbers: raw.hasPageNumbers === true ? true : undefined,
+  }
+  if (!template.stylesXml && !template.themeXml && !template.fontFamily && !template.margins && !template.pageWidth) {
+    // Still valid as an empty named template, but avoid persisting meaningless shells.
+    if (!raw.name) return null
+  }
+  return template
 }
 
 export function createDocBlock(input: Partial<DocBlock> = {}): DocBlock {
@@ -92,13 +261,16 @@ export function createDocBlock(input: Partial<DocBlock> = {}): DocBlock {
     type,
     html: sanitizeDocHtml(input.html || ''),
     align: ALIGNMENTS.has(input.align as DocAlign) ? (input.align as DocAlign) : 'left',
-    table: input.table
-      ? {
-          rows: normalizeRows(input.table.rows),
-          header: input.table.header !== false,
-          widths: Array.isArray(input.table.widths) ? input.table.widths.map((width) => Number(width) || 1) : undefined,
-        }
-      : type === 'table'
+    // Payloads are gated on the block type so converting image -> paragraph
+    // (or table -> text) cannot resurrect stale image/table data later.
+    table:
+      type === 'table' && input.table
+        ? {
+            rows: normalizeRows(input.table.rows),
+            header: input.table.header !== false,
+            widths: Array.isArray(input.table.widths) ? input.table.widths.map((width) => Number(width) || 1) : undefined,
+          }
+        : type === 'table'
         ? {
             rows: [
               ['Column 1', 'Column 2', 'Column 3'],
@@ -108,15 +280,16 @@ export function createDocBlock(input: Partial<DocBlock> = {}): DocBlock {
             header: true,
           }
         : undefined,
-    image: input.image
-      ? {
-          src: String(input.image.src || ''),
-          alt: String(input.image.alt || ''),
-          width: Number(input.image.width) || 640,
-          height: Number(input.image.height) || 360,
-          caption: String(input.image.caption || ''),
-        }
-      : type === 'image'
+    image:
+      type === 'image' && input.image
+        ? {
+            src: String(input.image.src || ''),
+            alt: String(input.image.alt || ''),
+            width: Number(input.image.width) || 640,
+            height: Number(input.image.height) || 360,
+            caption: String(input.image.caption || ''),
+          }
+        : type === 'image'
         ? { src: '', alt: '', width: 640, height: 360, caption: '' }
         : undefined,
     updatedAt: input.updatedAt || Date.now(),
@@ -144,6 +317,8 @@ export function createDocDocument(
   options: {
     blocks?: Array<Partial<DocBlock>>
     page?: Partial<DocPageSetup>
+    citations?: Array<Partial<DocCitation>>
+    template?: Partial<DocTemplate> | null
     source?: DocDocument['source']
     originalPath?: string
   } = {}
@@ -159,14 +334,25 @@ export function createDocDocument(
             html: 'Start writing. Use the toolbar for headings, lists, tables and images — or ask the AI agent to draft this document.',
           }),
         ]
+  const template = normalizeDocTemplate(options.template)
+  const citations = Array.isArray(options.citations)
+    ? options.citations.slice(0, 500).map((citation) => createDocCitation(citation))
+    : []
   return {
     id: docUid('doc'),
     title: String(title || 'Untitled document').slice(0, 200),
     blocks,
     page: {
-      size: options.page?.size === 'a4' ? 'a4' : 'letter',
-      margins: options.page?.margins === 'narrow' ? 'narrow' : options.page?.margins === 'wide' ? 'wide' : 'normal',
+      size: options.page?.size === 'a4' || template?.pageSize === 'a4' ? 'a4' : 'letter',
+      margins:
+        options.page?.margins === 'narrow' || template?.marginPreset === 'narrow'
+          ? 'narrow'
+          : options.page?.margins === 'wide' || template?.marginPreset === 'wide'
+            ? 'wide'
+            : 'normal',
     },
+    citations: citations.length > 0 ? citations : undefined,
+    template: template || undefined,
     createdAt: now,
     updatedAt: now,
     revision: 1,
@@ -180,6 +366,8 @@ export function applyDocOperations(document: DocDocument, operations: DocOperati
     ...document,
     blocks: document.blocks.map((block) => ({ ...block })),
     page: { ...document.page },
+    citations: document.citations ? document.citations.map((citation) => ({ ...citation })) : undefined,
+    template: document.template ? { ...document.template } : undefined,
   }
   let changed = false
 
@@ -230,13 +418,83 @@ export function applyDocOperations(document: DocDocument, operations: DocOperati
         break
       }
       case 'page': {
-        if (operation.page?.size === 'a4' || operation.page?.size === 'letter') next.page.size = operation.page.size
+        if (operation.page?.size === 'a4' || operation.page?.size === 'letter') {
+          next.page.size = operation.page.size
+          if (next.template?.pageSize) next.template = { ...next.template, pageSize: operation.page.size }
+        }
         if (
           operation.page?.margins === 'normal' ||
           operation.page?.margins === 'narrow' ||
           operation.page?.margins === 'wide'
         ) {
           next.page.margins = operation.page.margins
+          if (next.template) {
+            const preset = DOC_MARGINS[operation.page.margins].value * 15
+            next.template = {
+              ...next.template,
+              marginPreset: operation.page.margins,
+              margins: { top: preset, right: preset, bottom: preset, left: preset },
+            }
+          }
+        }
+        changed = true
+        break
+      }
+      case 'add-citation': {
+        const list = [...(next.citations || [])]
+        const citation = createDocCitation(operation.citation || {})
+        // Reassign duplicate ids so markers remain deterministic.
+        if (list.some((entry) => entry.id === citation.id)) citation.id = docUid('cite')
+        list.push(citation)
+        next.citations = list.slice(0, 500)
+        changed = true
+        break
+      }
+      case 'update-citation': {
+        const index = (next.citations || []).findIndex((citation) => citation.id === operation.id)
+        if (index === -1) break
+        const merged = createDocCitation({
+          ...next.citations![index],
+          ...(operation.patch || {}),
+          id: next.citations![index].id,
+          addedAt: next.citations![index].addedAt,
+        })
+        next.citations = next.citations!.map((citation, at) => (at === index ? merged : citation))
+        changed = true
+        break
+      }
+      case 'delete-citation': {
+        const list = next.citations || []
+        const index = list.findIndex((citation) => citation.id === operation.id)
+        if (index === -1) break
+        next.citations = list.filter((citation) => citation.id !== operation.id)
+        next.blocks = next.blocks.map((block) => {
+          if (!block.html.includes('<sup')) return block
+          const html = sanitizeDocHtml(removeCitationMarker(block.html, index))
+          return html === block.html ? block : { ...block, html, updatedAt: Date.now() }
+        })
+        changed = true
+        break
+      }
+      case 'citations': {
+        const seen = new Set<string>()
+        next.citations = (operation.citations || []).slice(0, 500).map((entry) => {
+          const citation = createDocCitation(entry)
+          if (seen.has(citation.id)) citation.id = docUid('cite')
+          seen.add(citation.id)
+          return citation
+        })
+        changed = true
+        break
+      }
+      case 'template': {
+        if (operation.template === null) {
+          next.template = undefined
+        } else {
+          const template = normalizeDocTemplate(operation.template)
+          next.template = template || undefined
+          if (template?.pageSize) next.page.size = template.pageSize
+          if (template?.marginPreset) next.page.margins = template.marginPreset
         }
         changed = true
         break
@@ -282,6 +540,10 @@ export function sanitizeDocHtml(input: string): string {
     .replace(/<\s*\/\s*(s|strike|del)\s*>/gi, '</s>')
     .replace(/<\s*code\b[^>]*>/gi, '<code>')
     .replace(/<\s*\/\s*code\s*>/gi, '</code>')
+    .replace(/<\s*sup\b[^>]*>/gi, '<sup>')
+    .replace(/<\s*\/\s*sup\s*>/gi, '</sup>')
+    .replace(/<\s*sub\b[^>]*>/gi, '<sub>')
+    .replace(/<\s*\/\s*sub\s*>/gi, '</sub>')
     .replace(/<\s*br\s*\/?\s*>/gi, '<br>')
     .replace(/<\s*div\b[^>]*>/gi, '<br>')
     .replace(/<\s*\/\s*div\s*>/gi, '')
@@ -300,7 +562,7 @@ export function sanitizeDocHtml(input: string): string {
   // formatting as soon as it entered the block model.
   const preserved: string[] = []
   html = html.replace(
-    /<\/?(?:strong|em|u|s|code|br)\s*>|<a\s+href="[^"]*"\s*>|<\/a>/gi,
+    /<\/?(?:strong|em|u|s|code|sup|sub|br)\s*>|<a\s+href="[^"]*"\s*>|<\/a>/gi,
     (tag) => {
       preserved.push(tag)
       return `\u0000${preserved.length - 1}\u0000`
@@ -364,6 +626,58 @@ export function docOutline(document: DocDocument): Array<{ id: string; label: st
       label: htmlToPlainText(block.html).trim() || 'Untitled section',
       level: block.type === 'title' ? 0 : block.type === 'heading1' ? 1 : block.type === 'heading2' ? 2 : 3,
     }))
+}
+
+const escapePipeCell = (value: string): string => value.replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim()
+
+/** One block as Markdown — the exact form the block-AI sends to / receives from the model. */
+export function docBlockToMarkdown(block: DocBlock): string {
+  if (block.type === 'table' && block.table) {
+    const rows = block.table.rows.map((row) => row.map((cell) => escapePipeCell(htmlToPlainText(cell))))
+    if (rows.length === 0) return ''
+    const width = Math.max(...rows.map((row) => row.length))
+    const padded = rows.map((row) => [...row, ...Array(Math.max(0, width - row.length)).fill('')])
+    const [head, ...rest] = padded
+    return [
+      `| ${head.join(' | ')} |`,
+      `| ${head.map(() => '---').join(' | ')} |`,
+      ...rest.map((row) => `| ${row.join(' | ')} |`),
+    ].join('\n')
+  }
+  if (block.type === 'image') {
+    return block.image?.caption?.trim() || block.image?.alt?.trim() || '[image]'
+  }
+  if (block.type === 'divider' || block.type === 'page-break') return ''
+  const text = htmlToPlainText(block.html).trim()
+  if (!text) return ''
+  switch (block.type) {
+    case 'title':
+      return `# ${text}`
+    case 'heading1':
+      return `## ${text}`
+    case 'heading2':
+      return `### ${text}`
+    case 'heading3':
+      return `#### ${text}`
+    case 'quote':
+      return `> ${text}`
+    case 'bullet':
+      return `- ${text}`
+    case 'number':
+      return `1. ${text}`
+    case 'code':
+      return '```\n' + text + '\n```'
+    default:
+      return text
+  }
+}
+
+/** Whole document as Markdown (context for whole-document AI rewrites). */
+export function docDocumentToMarkdown(document: DocDocument): string {
+  return document.blocks
+    .map(docBlockToMarkdown)
+    .filter(Boolean)
+    .join('\n\n')
 }
 
 /** Markdown -> blocks, used by the AI document writer. */
@@ -471,14 +785,25 @@ export function sanitizeDocDocument(input: unknown): DocDocument | null {
   const raw = input as Partial<DocDocument>
   if (!raw.title || !Array.isArray(raw.blocks)) return null
   const blocks = raw.blocks.slice(0, 1000).map((block) => createDocBlock(block as Partial<DocBlock>))
+  const template = normalizeDocTemplate(raw.template)
+  const citations = Array.isArray(raw.citations)
+    ? raw.citations.slice(0, 500).map((citation) => createDocCitation(citation as Partial<DocCitation>))
+    : []
   return {
     id: String(raw.id || docUid('doc')),
     title: String(raw.title || 'Untitled document').slice(0, 200),
     blocks: blocks.length > 0 ? blocks : [createDocBlock({ type: 'paragraph', html: '' })],
     page: {
-      size: raw.page?.size === 'a4' ? 'a4' : 'letter',
-      margins: raw.page?.margins === 'narrow' ? 'narrow' : raw.page?.margins === 'wide' ? 'wide' : 'normal',
+      size: raw.page?.size === 'a4' || template?.pageSize === 'a4' ? 'a4' : 'letter',
+      margins:
+        raw.page?.margins === 'narrow' || template?.marginPreset === 'narrow'
+          ? 'narrow'
+          : raw.page?.margins === 'wide' || template?.marginPreset === 'wide'
+            ? 'wide'
+            : 'normal',
     },
+    citations: citations.length > 0 ? citations : undefined,
+    template: template || undefined,
     createdAt: Number(raw.createdAt) || Date.now(),
     updatedAt: Number(raw.updatedAt) || Date.now(),
     revision: Number(raw.revision) || 1,

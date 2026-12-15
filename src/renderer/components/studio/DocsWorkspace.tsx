@@ -8,6 +8,7 @@ import React, {
 import type {
   DocBlock,
   DocBlockType,
+  DocCitation,
   DocDocument,
   DocOperation,
   DocsState,
@@ -16,10 +17,13 @@ import type {
 import {
   DOC_MARGINS,
   DOC_PAGE_SIZES,
+  citationMarker,
   docOutline,
   docWordCount,
   escapeDocHtml,
+  formatDocCitation,
   htmlToPlainText,
+  sanitizeDocHtml,
 } from '../../../shared/docs'
 import { Icon } from '../Icon'
 import { ShareDialog } from './ShareDialog'
@@ -132,19 +136,114 @@ function caretAtStart(element: HTMLDivElement): boolean {
   return before.toString().length === 0
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** Replace text inside an HTML string without disturbing formatting tags. */
+function replaceHtmlText(
+  html: string,
+  find: string,
+  replacement: string,
+  caseSensitive: boolean
+): { html: string; count: number } {
+  if (!find) return { html, count: 0 }
+  const holder = document.createElement('div')
+  holder.innerHTML = html
+  const walker = document.createTreeWalker(holder, NodeFilter.SHOW_TEXT)
+  const nodes: Text[] = []
+  while (walker.nextNode()) nodes.push(walker.currentNode as Text)
+  const needle = caseSensitive ? find : find.toLowerCase()
+  let count = 0
+  for (const node of nodes) {
+    const text = node.nodeValue || ''
+    const haystack = caseSensitive ? text : text.toLowerCase()
+    if (!haystack.includes(needle)) continue
+    let result = ''
+    let cursor = 0
+    while (cursor <= haystack.length) {
+      const at = haystack.indexOf(needle, cursor)
+      if (at === -1) break
+      result += text.slice(cursor, at) + replacement
+      cursor = at + needle.length
+      count += 1
+    }
+    result += text.slice(cursor)
+    node.nodeValue = result
+  }
+  return { html: holder.innerHTML, count }
+}
+
+function replacePlainText(
+  text: string,
+  find: string,
+  replacement: string,
+  caseSensitive: boolean
+): { text: string; count: number } {
+  if (!find) return { text, count: 0 }
+  const regex = new RegExp(escapeRegExp(find), caseSensitive ? 'g' : 'gi')
+  let count = 0
+  const next = text.replace(regex, () => {
+    count += 1
+    return replacement
+  })
+  return { text: next, count }
+}
+
+function countPlainMatches(text: string, find: string, caseSensitive: boolean): number {
+  if (!find) return 0
+  const regex = new RegExp(escapeRegExp(find), caseSensitive ? 'g' : 'gi')
+  return text.match(regex)?.length || 0
+}
+
+function readImageFile(file: File): Promise<{ src: string; width: number; height: number; alt: string } | null> {
+  return new Promise((resolve) => {
+    if (!/^image\//i.test(file.type)) {
+      resolve(null)
+      return
+    }
+    const reader = new FileReader()
+    reader.onerror = () => resolve(null)
+    reader.onload = () => {
+      const src = String(reader.result || '')
+      if (!/^data:image\//i.test(src)) {
+        resolve(null)
+        return
+      }
+      const probe = new Image()
+      probe.onerror = () => resolve(null)
+      probe.onload = () => {
+        const naturalWidth = probe.naturalWidth || 640
+        const naturalHeight = probe.naturalHeight || 360
+        const maxWidth = 640
+        const scale = Math.min(1, maxWidth / Math.max(1, naturalWidth))
+        resolve({
+          src,
+          width: Math.round(naturalWidth * scale),
+          height: Math.round(naturalHeight * scale),
+          alt: file.name.replace(/\.[^.]+$/, ''),
+        })
+      }
+      probe.src = src
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
 interface EditableProps {
   block: DocBlock
   className: string
   placeholder: string
   focus?: FocusTarget
   onFocus: (block: DocBlock, element: HTMLDivElement) => void
-  onBlur: () => void
+  onBlur: (block: DocBlock) => void
   onChange: (block: DocBlock, html: string) => void
   onSplit: (block: DocBlock, before: string, after: string) => void
   onMerge: (block: DocBlock) => void
+  onSlash?: (block: DocBlock, rect: DOMRect) => void
 }
 
-const Editable: React.FC<EditableProps> = ({
+const Editable: React.FC<EditableProps> = React.memo(function Editable({
   block,
   className,
   placeholder,
@@ -154,7 +253,8 @@ const Editable: React.FC<EditableProps> = ({
   onChange,
   onSplit,
   onMerge,
-}) => {
+  onSlash,
+}) {
   const ref = useRef<HTMLDivElement | null>(null)
   const focusedRef = useRef(false)
 
@@ -204,12 +304,17 @@ const Editable: React.FC<EditableProps> = ({
       onBlur={() => {
         focusedRef.current = false
         if (ref.current) onChange(block, ref.current.innerHTML)
-        onBlur()
+        onBlur(block)
       }}
       onInput={() => {
         if (ref.current) onChange(block, ref.current.innerHTML)
       }}
       onKeyDown={(event) => {
+        if (event.key === '/' && ref.current && (ref.current.textContent || '').trim() === '' && onSlash) {
+          event.preventDefault()
+          onSlash(block, ref.current.getBoundingClientRect())
+          return
+        }
         if (event.key === 'Enter' && !event.shiftKey) {
           event.preventDefault()
           if (ref.current) {
@@ -223,11 +328,13 @@ const Editable: React.FC<EditableProps> = ({
           onMerge(block)
           return
         }
-        event.stopPropagation()
+        // Let Cmd/Ctrl shortcuts reach the document-level handler; only block
+        // editor-specific keys after handling Enter/Backspace/slash locally.
+        if (event.ctrlKey || event.metaKey) return
       }}
     />
   )
-}
+})
 
 interface TableCellProps {
   value: string
@@ -235,9 +342,10 @@ interface TableCellProps {
   onChange: (value: string) => void
 }
 
-const TableCell: React.FC<TableCellProps> = ({ value, placeholder, onChange }) => {
+const TableCell: React.FC<TableCellProps> = React.memo(function TableCell({ value, placeholder, onChange }) {
   const ref = useRef<HTMLDivElement | null>(null)
   const focusedRef = useRef(false)
+  const emittedRef = useRef(value)
   const setElement = useCallback(
     (element: HTMLDivElement | null) => {
       ref.current = element
@@ -265,9 +373,18 @@ const TableCell: React.FC<TableCellProps> = ({ value, placeholder, onChange }) =
       }}
       onBlur={() => {
         focusedRef.current = false
-        onChange(ref.current?.textContent || '')
+        const current = ref.current?.textContent || ''
+        // Input already emitted this value (debounced upstream) — don't commit twice.
+        if (current !== emittedRef.current) {
+          emittedRef.current = current
+          onChange(current)
+        }
       }}
-      onInput={() => onChange(ref.current?.textContent || '')}
+      onInput={() => {
+        const current = ref.current?.textContent || ''
+        emittedRef.current = current
+        onChange(current)
+      }}
       onKeyDown={(event) => {
         if (event.key === 'Tab') {
           event.preventDefault()
@@ -288,11 +405,11 @@ const TableCell: React.FC<TableCellProps> = ({ value, placeholder, onChange }) =
           }
           return
         }
-        event.stopPropagation()
+        if (event.ctrlKey || event.metaKey) return
       }}
     />
   )
-}
+})
 
 export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   active,
@@ -318,6 +435,24 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   const [showLeft, setShowLeft] = useState(true)
   const [showRight, setShowRight] = useState(true)
   const [titleDraft, setTitleDraft] = useState('')
+  const [dragBlockId, setDragBlockId] = useState<string | null>(null)
+  const [dropTarget, setDropTarget] = useState<{ id: string; position: 'before' | 'after' } | null>(null)
+  const [docsMenu, setDocsMenu] = useState<{ x: number; y: number; blockId: string } | null>(null)
+  const [slashMenu, setSlashMenu] = useState<{ x: number; y: number; blockId: string } | null>(null)
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [replaceQuery, setReplaceQuery] = useState('')
+  const [findCase, setFindCase] = useState(false)
+  const [findCursor, setFindCursor] = useState(0)
+  const [citationOpen, setCitationOpen] = useState(false)
+  const [citationDraft, setCitationDraft] = useState({ title: '', author: '', year: '', url: '' })
+  // AI: 'block' improves the selected block in place, 'edit' rewrites this
+  // document, 'new' drafts a fresh document. Editing is the default — a
+  // prompt must never silently spawn a new file when a document is open.
+  const [aiMode, setAiMode] = useState<'block' | 'edit' | 'new'>('edit')
+  const [improveFor, setImproveFor] = useState<string | null>(null)
+  const [improveText, setImproveText] = useState('')
+  const [improveBusy, setImproveBusy] = useState(false)
 
   const docRef = useRef<DocDocument | null>(null)
   const selectedRef = useRef<string | null>(null)
@@ -332,6 +467,12 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   const autoJoinRef = useRef('')
   const focusTokenRef = useRef(0)
   const titleRef = useRef<HTMLInputElement | null>(null)
+  const dragStateRef = useRef<string | null>(null)
+  const dropTargetRef = useRef<{ id: string; position: 'before' | 'after' } | null>(null)
+  const imageInputRef = useRef<HTMLInputElement | null>(null)
+  const imageTargetRef = useRef<string | null>(null)
+  const patchQueueRef = useRef<Map<string, Partial<DocBlock>>>(new Map())
+  const patchTimerRef = useRef<number | null>(null)
 
   docRef.current = doc
   selectedRef.current = selectedId
@@ -339,9 +480,22 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   futureRef.current = future
 
   const applyState = useCallback((next: DocsState) => {
+    const activeId = next.activeDocumentId
+    const incoming = next.documents.find((entry) => entry.id === activeId) || next.documents[0] || null
+    const local = docRef.current
+    // docs:updated can arrive while a contentEditable debounce is pending.
+    // Preserve those in-flight block edits instead of replacing the editor DOM
+    // with the older persisted snapshot.
+    const dirtyHtml = new Map(typingRef.current)
+    const target = incoming && local?.id === incoming.id && dirtyHtml.size > 0
+      ? {
+          ...incoming,
+          blocks: incoming.blocks.map((block) =>
+            dirtyHtml.has(block.id) ? { ...block, html: dirtyHtml.get(block.id)! } : block
+          ),
+        }
+      : incoming
     setState(next)
-    const id = next.activeDocumentId
-    const target = next.documents.find((entry) => entry.id === id) || next.documents[0] || null
     setDoc(target)
   }, [])
 
@@ -365,8 +519,8 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
 
   const pageSize = doc ? DOC_PAGE_SIZES[doc.page.size] : DOC_PAGE_SIZES.letter
   const margin = doc ? DOC_MARGINS[doc.page.margins].value : DOC_MARGINS.normal.value
-  const words = doc ? docWordCount(doc) : 0
-  const outline = doc ? docOutline(doc) : []
+  const words = useMemo(() => (doc ? docWordCount(doc) : 0), [doc])
+  const outline = useMemo(() => (doc ? docOutline(doc) : []), [doc])
   const selectedBlock = doc && selectedId ? doc.blocks.find((block) => block.id === selectedId) || null : null
 
   useEffect(() => {
@@ -536,12 +690,69 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     [applyOps]
   )
 
+  /** Debounced patch queue for high-frequency edits (table cells, image
+   *  captions): local state updates instantly, one IPC write per pause —
+   *  instead of a docs:apply round-trip per keystroke. */
+  const flushPatches = useCallback(
+    async (onlyId?: string): Promise<DocDocument | null> => {
+      if (patchTimerRef.current) {
+        window.clearTimeout(patchTimerRef.current)
+        patchTimerRef.current = null
+      }
+      const entries = Array.from(patchQueueRef.current.entries()).filter(([id]) => !onlyId || id === onlyId)
+      if (entries.length === 0) return Promise.resolve(null)
+      for (const [id] of entries) patchQueueRef.current.delete(id)
+      const snapshot = typingSnapshotRef.current || undefined
+      typingSnapshotRef.current = null
+      return applyOps(
+        entries.map(([id, patch]) => ({ op: 'update', id, patch }) as DocOperation),
+        snapshot
+      )
+    },
+    [applyOps]
+  )
+
+  const queuePatch = useCallback(
+    (id: string, patch: Partial<DocBlock>) => {
+      if (!typingSnapshotRef.current) typingSnapshotRef.current = docRef.current
+      patchQueueRef.current.set(id, { ...patchQueueRef.current.get(id), ...patch })
+      setDoc((current) => {
+        if (!current) return current
+        return {
+          ...current,
+          blocks: current.blocks.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry)),
+        }
+      })
+      if (patchTimerRef.current) window.clearTimeout(patchTimerRef.current)
+      patchTimerRef.current = window.setTimeout(() => {
+        patchTimerRef.current = null
+        void flushPatches()
+      }, 320)
+    },
+    [flushPatches]
+  )
+
   const splitBlock = useCallback(
     async (block: DocBlock, before: string, after: string) => {
+      await flushTyping()
       const current = docRef.current
       if (!current) return
       const index = current.blocks.findIndex((entry) => entry.id === block.id)
       if (index === -1) return
+      // Enter on an empty list item exits the list instead of endlessly
+      // spawning empty bullets.
+      const isList = block.type === 'bullet' || block.type === 'number'
+      if (
+        isList &&
+        htmlToPlainText(before).trim() === '' &&
+        htmlToPlainText(after).trim() === '' &&
+        htmlToPlainText(block.html).trim() === ''
+      ) {
+        typingRef.current.delete(block.id)
+        await applyOps([{ op: 'update', id: block.id, patch: { type: 'paragraph', html: '' } }])
+        requestFocus(block.id, 'start')
+        return
+      }
       const nextType: DocBlockType =
         block.type === 'bullet' || block.type === 'number' || block.type === 'code' ? block.type : 'paragraph'
       typingRef.current.delete(block.id)
@@ -554,11 +765,12 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         if (inserted) requestFocus(inserted.id, 'start')
       }
     },
-    [applyOps, requestFocus]
+    [applyOps, flushTyping, requestFocus]
   )
 
   const mergeBlock = useCallback(
     async (block: DocBlock) => {
+      await flushTyping()
       const current = docRef.current
       if (!current) return
       const index = current.blocks.findIndex((entry) => entry.id === block.id)
@@ -572,11 +784,13 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         ])
         if (next) requestFocus(previous.id, 'end')
       } else {
-        const next = await applyOps([{ op: 'delete', id: block.id }])
-        if (next) requestFocus(previous.id, 'end')
+        // Previous block is a table/image/divider: Backspace at the start of
+        // this block must not silently delete the current block. Just select
+        // the object above so the user can delete it deliberately.
+        setSelectedId(previous.id)
       }
     },
-    [applyOps, requestFocus]
+    [applyOps, flushTyping, requestFocus]
   )
 
   const undo = useCallback(async () => {
@@ -750,13 +964,63 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     [applyOps, flushTyping, requestFocus]
   )
 
+  const pickImage = useCallback((targetBlockId?: string) => {
+    imageTargetRef.current = targetBlockId || null
+    const input = imageInputRef.current
+    if (input) {
+      input.value = ''
+      input.click()
+    }
+  }, [])
+
+  const handleImageFiles = useCallback(
+    async (files: File[] | FileList | null, targetBlockId?: string) => {
+      const images = Array.from(files || []).filter((file) => /^image\//i.test(file.type))
+      if (images.length === 0) return
+      let target = targetBlockId
+      for (const file of images.slice(0, 4)) {
+        const loaded = await readImageFile(file)
+        if (!loaded) {
+          notify(`Could not read image "${file.name}"`, 'error')
+          continue
+        }
+        if (target) {
+          const block = docRef.current?.blocks.find((entry) => entry.id === target)
+          if (block) {
+            await flushTyping()
+            const previous = block.image || { src: '', alt: '', width: 640, height: 360, caption: '' }
+            await applyOps([
+              {
+                op: 'update',
+                id: block.id,
+                patch: {
+                  image: {
+                    ...previous,
+                    src: loaded.src,
+                    width: loaded.width,
+                    height: loaded.height,
+                    alt: previous.alt || loaded.alt,
+                  },
+                },
+              },
+            ])
+            notify(`Updated image from ${file.name}`, 'success')
+          }
+          target = undefined
+        } else {
+          await insertBlock('image', undefined, {
+            image: { src: loaded.src, width: loaded.width, height: loaded.height, alt: loaded.alt, caption: '' },
+          })
+          notify(`Inserted image ${file.name}`, 'success')
+        }
+      }
+    },
+    [applyOps, flushTyping, insertBlock, notify]
+  )
+
   const insertImage = useCallback(async () => {
-    const src = window.prompt('Image URL (https://… or a data URL)')
-    if (src === null) return
-    await insertBlock('image', undefined, {
-      image: { src: src.trim(), alt: '', width: 640, height: 360, caption: '' },
-    })
-  }, [insertBlock])
+    pickImage()
+  }, [pickImage])
 
   const setImageSource = useCallback(
     async (block: DocBlock) => {
@@ -769,6 +1033,15 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     [commitPatch]
   )
 
+  const convertBlockById = useCallback(
+    async (id: string, type: DocBlockType) => {
+      await flushTyping()
+      setSelectedId(id)
+      await applyOps([{ op: 'update', id, patch: { type } }])
+    },
+    [applyOps, flushTyping]
+  )
+
   const convertBlock = useCallback(
     async (type: DocBlockType) => {
       const block = selectedRef.current ? docRef.current?.blocks.find((entry) => entry.id === selectedRef.current) : null
@@ -776,10 +1049,9 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         notify('Place the cursor in a block first.', 'warning')
         return
       }
-      await flushTyping()
-      await applyOps([{ op: 'update', id: block.id, patch: { type } }])
+      await convertBlockById(block.id, type)
     },
-    [applyOps, flushTyping, notify]
+    [convertBlockById, notify]
   )
 
   const moveBlock = useCallback(
@@ -792,6 +1064,33 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
       await applyOps([{ op: 'move', id: block.id, index: target }])
     },
     [applyOps]
+  )
+
+  const reorderBlock = useCallback(
+    async (dragId: string, targetId: string, position: 'before' | 'after') => {
+      const current = docRef.current
+      if (!current || dragId === targetId) return
+      const without = current.blocks.filter((block) => block.id !== dragId)
+      const targetIndex = without.findIndex((block) => block.id === targetId)
+      if (targetIndex === -1) return
+      const index = position === 'before' ? targetIndex : targetIndex + 1
+      const fromIndex = current.blocks.findIndex((block) => block.id === dragId)
+      if (fromIndex === index) return
+      await flushTyping()
+      await applyOps([{ op: 'move', id: dragId, index }])
+    },
+    [applyOps, flushTyping]
+  )
+
+  const insertRelative = useCallback(
+    async (blockId: string, type: DocBlockType, where: 'before' | 'after') => {
+      const current = docRef.current
+      if (!current) return
+      const index = current.blocks.findIndex((block) => block.id === blockId)
+      if (index === -1) return
+      await insertBlock(type, where === 'before' ? index : index + 1)
+    },
+    [insertBlock]
   )
 
   const duplicateBlock = useCallback(
@@ -824,6 +1123,9 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
 
   const updateTable = useCallback(
     (block: DocBlock, table: DocTableBlock) => {
+      // Structural edits (add/remove row) commit immediately; drop any queued
+      // cell typing for this block so a late flush can't rewind the table.
+      patchQueueRef.current.delete(block.id)
       commitPatch(block.id, { table })
     },
     [commitPatch]
@@ -916,17 +1218,106 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     handleEdit(current.block, current.element.innerHTML)
   }, [handleEdit])
 
+  const openImprove = useCallback((blockId: string) => {
+    setSelectedId(blockId)
+    setImproveFor(blockId)
+    setImproveText('')
+    setInspectorTab('document')
+  }, [])
+
+  /** Copilot-style: rewrite the anchored block in place; the document id never changes. */
+  const runImprove = useCallback(
+    async (blockId: string, instruction: string) => {
+      const current = docRef.current
+      if (!current || improveBusy) return
+      const clean = instruction.trim() || 'Improve this: clearer, tighter, more polished.'
+      try {
+        await flushTyping()
+        await flushPatches()
+        setImproveBusy(true)
+        const previous = docRef.current
+        const result = await window.electronAPI.docs.improveBlock({
+          documentId: current.id,
+          blockId,
+          instruction: clean,
+        })
+        if (result.document) {
+          if (previous) {
+            const entries = [...historyRef.current.slice(-79), previous]
+            historyRef.current = entries
+            setHistory(entries)
+            futureRef.current = []
+            setFuture([])
+          }
+          setDoc(result.document)
+          setSavedAt(Date.now())
+        }
+        setImproveFor(null)
+        setImproveText('')
+        notify('Block updated by AI — Undo is in the toolbar if you prefer the old version.', 'success')
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+      } finally {
+        setImproveBusy(false)
+      }
+    },
+    [flushPatches, flushTyping, improveBusy, notify]
+  )
+
+  const saveOriginal = useCallback(async () => {
+    const current = docRef.current
+    if (!current?.originalPath) return
+    try {
+      await flushTyping()
+      await flushPatches()
+      setBusy('save-original')
+      const result = await window.electronAPI.docs.saveOriginal(current.id)
+      if (result.path) notify(`Saved over ${result.path}`, 'success')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }, [flushPatches, flushTyping, notify])
+
   const generateDocument = useCallback(async () => {
     const cleanPrompt = prompt.trim()
     if (!cleanPrompt) {
-      notify('Describe the document you want Ariadne to write.', 'warning')
+      notify('Describe what Ariadne should do.', 'warning')
       return
     }
     try {
       await flushTyping()
+      await flushPatches()
       setBusy('ai')
+      if (aiMode === 'block') {
+        const block = selectedRef.current ? docRef.current?.blocks.find((entry) => entry.id === selectedRef.current) : null
+        if (!block) {
+          notify('Select a block first, then describe how AI should change it.', 'warning')
+          return
+        }
+        await runImprove(block.id, cleanPrompt)
+        setPrompt('')
+        return
+      }
+      const current = docRef.current
+      if (aiMode === 'edit') {
+        if (!current) {
+          notify('Open or create a document first — or switch to “New document”.', 'warning')
+          return
+        }
+        const result = await window.electronAPI.docs.generate(cleanPrompt, {
+          documentId: current.id,
+          mode: 'edit',
+        })
+        if (result.document) setDoc(result.document)
+        notify('This document was rewritten in place.', 'success')
+        setInspectorTab('document')
+        return
+      }
       const result = await window.electronAPI.docs.generate(cleanPrompt, {
         title: cleanPrompt.split(/[.\n]/)[0].slice(0, 80),
+        mode: 'new',
       })
       if (result.document) setDoc(result.document)
       notify(
@@ -942,7 +1333,215 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     } finally {
       setBusy(null)
     }
-  }, [prompt, flushTyping, notify])
+  }, [aiMode, prompt, flushPatches, flushTyping, notify, runImprove])
+
+  const applyTemplate = useCallback(async () => {
+    const current = docRef.current
+    if (!current) return
+    try {
+      await flushTyping()
+      setBusy('template')
+      const result = await window.electronAPI.docs.importTemplate(current.id)
+      if (!result.canceled && result.document) {
+        const nextState = await window.electronAPI.docs.state()
+        setState(nextState)
+        setDoc(result.document)
+        notify(`Applied template "${result.template?.name || 'Word template'}"`, 'success')
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }, [flushTyping, notify])
+
+  const removeTemplate = useCallback(async () => {
+    if (!window.confirm('Remove the template from this document? Its content stays, but exported files use Ariadne defaults.')) {
+      return
+    }
+    await flushTyping()
+    await applyOps([{ op: 'template', template: null }])
+    notify('Template removed', 'info')
+  }, [applyOps, flushTyping, notify])
+
+  const addCitation = useCallback(async () => {
+    const title = citationDraft.title.trim()
+    if (!title) {
+      notify('Add a citation title first.', 'warning')
+      return
+    }
+    await flushTyping()
+    const next = await applyOps([
+      {
+        op: 'add-citation',
+        citation: {
+          title,
+          author: citationDraft.author.trim() || undefined,
+          year: citationDraft.year.trim() || undefined,
+          url: citationDraft.url.trim() || undefined,
+        },
+      },
+    ])
+    if (next) {
+      setCitationDraft({ title: '', author: '', year: '', url: '' })
+      setCitationOpen(false)
+      notify(`Added citation [${next.citations?.length || 1}]`, 'success')
+    }
+  }, [applyOps, citationDraft, flushTyping, notify])
+
+  const insertCitationMarker = useCallback(
+    async (index: number) => {
+      const marker = citationMarker(index)
+      const active = activeEditorRef.current
+      if (active) {
+        active.element.focus()
+        const selection = window.getSelection()
+        if (selection && selection.rangeCount > 0 && active.element.contains(selection.anchorNode)) {
+          document.execCommand('insertHTML', false, marker)
+        } else {
+          active.element.insertAdjacentHTML('beforeend', marker)
+        }
+        handleEdit(active.block, active.element.innerHTML)
+        notify(`Inserted citation [${index + 1}]`, 'success')
+        return
+      }
+      const target = selectedRef.current
+        ? docRef.current?.blocks.find((block) => block.id === selectedRef.current)
+        : null
+      if (target && TEXT_BLOCK_TYPES.has(target.type)) {
+        await flushTyping()
+        const html = sanitizeDocHtml(`${target.html}${marker}`)
+        await applyOps([{ op: 'update', id: target.id, patch: { html } }])
+        notify(`Inserted citation [${index + 1}]`, 'success')
+        return
+      }
+      notify('Click into a text block where the citation marker should go.', 'warning')
+    },
+    [applyOps, flushTyping, handleEdit, notify]
+  )
+
+  const editCitation = useCallback(
+    async (citation: DocCitation) => {
+      const title = window.prompt('Citation title', citation.title)
+      if (title === null) return
+      const author = window.prompt('Author (optional)', citation.author || '')
+      if (author === null) return
+      const year = window.prompt('Year (optional)', citation.year || '')
+      if (year === null) return
+      const url = window.prompt('URL (optional)', citation.url || '')
+      if (url === null) return
+      await flushTyping()
+      await applyOps([
+        {
+          op: 'update-citation',
+          id: citation.id,
+          patch: {
+            title: title.trim() || citation.title,
+            author: author.trim() || undefined,
+            year: year.trim() || undefined,
+            url: url.trim() || undefined,
+          },
+        },
+      ])
+    },
+    [applyOps, flushTyping]
+  )
+
+  const deleteCitation = useCallback(
+    async (citation: DocCitation) => {
+      if (!window.confirm(`Remove citation "${citation.title}"? Its marker is removed and later citations renumber.`)) {
+        return
+      }
+      await flushTyping()
+      await applyOps([{ op: 'delete-citation', id: citation.id }])
+      notify('Citation removed and markers renumbered', 'info')
+    },
+    [applyOps, flushTyping, notify]
+  )
+
+  const findMatches = useMemo(() => {
+    const query = findQuery
+    if (!doc || !query) return [] as Array<{ blockId: string; count: number }>
+    const entries: Array<{ blockId: string; count: number }> = []
+    for (const block of doc.blocks) {
+      let count = 0
+      if (block.type === 'table' && block.table) {
+        count = block.table.rows.flat().reduce((total, cell) => total + countPlainMatches(cell, query, findCase), 0)
+      } else if (block.type === 'image') {
+        count = countPlainMatches(block.image?.caption || '', query, findCase)
+      } else {
+        count = countPlainMatches(htmlToPlainText(block.html), query, findCase)
+      }
+      if (count > 0) entries.push({ blockId: block.id, count })
+    }
+    return entries
+  }, [doc, findQuery, findCase])
+
+  const jumpToMatch = useCallback(
+    (step: number) => {
+      if (findMatches.length === 0) return
+      const next = (findCursor + step + findMatches.length) % findMatches.length
+      setFindCursor(next)
+      const target = findMatches[next]
+      setSelectedId(target.blockId)
+      document
+        .getElementById(`doc-block-${target.blockId}`)
+        ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      if (TEXT_BLOCK_TYPES.has(doc?.blocks.find((block) => block.id === target.blockId)?.type || 'paragraph')) {
+        requestFocus(target.blockId, 'end')
+      }
+    },
+    [doc, findCursor, findMatches, requestFocus]
+  )
+
+  const replaceAllMatches = useCallback(async () => {
+    const find = findQuery
+    if (!find) return
+    const current = docRef.current
+    if (!current) return
+    await flushTyping()
+    const operations: DocOperation[] = []
+    let total = 0
+    for (const block of current.blocks) {
+      if (block.type === 'table' && block.table) {
+        let blockCount = 0
+        const rows = block.table.rows.map((row) =>
+          row.map((cell) => {
+            const replaced = replacePlainText(cell, find, replaceQuery, findCase)
+            blockCount += replaced.count
+            return replaced.text
+          })
+        )
+        if (blockCount > 0) {
+          total += blockCount
+          operations.push({ op: 'update', id: block.id, patch: { table: { ...block.table, rows } } })
+        }
+      } else if (block.type === 'image') {
+        const caption = block.image?.caption || ''
+        const replaced = replacePlainText(caption, find, replaceQuery, findCase)
+        if (replaced.count > 0) {
+          total += replaced.count
+          operations.push({
+            op: 'update',
+            id: block.id,
+            patch: { image: { ...(block.image || { src: '', alt: '', width: 640, height: 360, caption: '' }), caption: replaced.text } },
+          })
+        }
+      } else {
+        const replaced = replaceHtmlText(block.html, find, escapeDocHtml(replaceQuery), findCase)
+        if (replaced.count > 0) {
+          total += replaced.count
+          operations.push({ op: 'update', id: block.id, patch: { html: replaced.html } })
+        }
+      }
+    }
+    if (operations.length === 0) {
+      notify('No matches to replace.', 'info')
+      return
+    }
+    await applyOps(operations)
+    notify(`Replaced ${total} ${total === 1 ? 'match' : 'matches'}`, 'success')
+  }, [applyOps, findCase, findQuery, flushTyping, notify, replaceQuery])
 
   useEffect(() => {
     if (!active || !liveInvite || autoJoinRef.current === liveInvite) return
@@ -961,6 +1560,11 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
           target.tagName === 'SELECT' ||
           target.isContentEditable)
       const meta = event.ctrlKey || event.metaKey
+      if (meta && event.key.toLowerCase() === 'f') {
+        event.preventDefault()
+        setFindOpen(true)
+        return
+      }
       if (meta && event.key.toLowerCase() === 's') {
         event.preventDefault()
         void flushTyping()
@@ -977,23 +1581,196 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         return
       }
       if (event.key === 'Escape') {
+        if (docsMenu || slashMenu || findOpen) {
+          setDocsMenu(null)
+          setSlashMenu(null)
+          if (findOpen) setFindOpen(false)
+          return
+        }
         setSelectedId(null)
         if (target instanceof HTMLElement) target.blur()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [active, flushTyping, undo, redo])
+  }, [active, docsMenu, findOpen, flushTyping, redo, slashMenu, undo])
 
-  // A document switch is a safe moment to flush pending typing.
+  // Unmount/flush: commit pending typing and table/caption patches instead
+  // of dropping the last ~300ms of edits when the workspace closes.
   useEffect(() => {
     return () => {
       if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current)
+      if (patchTimerRef.current) window.clearTimeout(patchTimerRef.current)
+      void flushTyping()
+      void flushPatches()
+    }
+  }, [flushPatches, flushTyping])
+
+  useEffect(() => {
+    if (!docsMenu && !slashMenu) return
+    const close = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null
+      if (target?.closest('.docs-context-menu, .docs-slash-menu')) return
+      setDocsMenu(null)
+      setSlashMenu(null)
+    }
+    window.addEventListener('pointerdown', close)
+    return () => window.removeEventListener('pointerdown', close)
+  }, [docsMenu, slashMenu])
+
+  useEffect(() => {
+    setFindCursor(0)
+  }, [findQuery, doc?.id])
+
+  const startBlockDrag = useCallback((event: React.DragEvent, blockId: string) => {
+    event.stopPropagation()
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', blockId)
+    dragStateRef.current = blockId
+    setDragBlockId(blockId)
+    setDocsMenu(null)
+  }, [])
+
+  const onBlockDragOver = useCallback((event: React.DragEvent, blockId: string) => {
+    if (!dragStateRef.current || dragStateRef.current === blockId) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
+    const rect = event.currentTarget.getBoundingClientRect()
+    const position: 'before' | 'after' = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+    const current = dropTargetRef.current
+    if (!current || current.id !== blockId || current.position !== position) {
+      const next = { id: blockId, position }
+      dropTargetRef.current = next
+      setDropTarget(next)
     }
   }, [])
 
+  const onBlockDrop = useCallback(
+    (event: React.DragEvent, blockId: string) => {
+      const dragId = dragStateRef.current
+      if (!dragId) return
+      event.preventDefault()
+      event.stopPropagation()
+      const current = dropTargetRef.current
+      const position = current?.id === blockId ? current.position : event.clientY < event.currentTarget.getBoundingClientRect().top + event.currentTarget.getBoundingClientRect().height / 2 ? 'before' : 'after'
+      dragStateRef.current = null
+      dropTargetRef.current = null
+      setDragBlockId(null)
+      setDropTarget(null)
+      if (dragId !== blockId) void reorderBlock(dragId, blockId, position)
+    },
+    [reorderBlock]
+  )
+
+  const endBlockDrag = useCallback(() => {
+    dragStateRef.current = null
+    dropTargetRef.current = null
+    setDragBlockId(null)
+    setDropTarget(null)
+  }, [])
+
+  const openBlockMenu = useCallback((event: React.MouseEvent, blockId: string) => {
+    event.preventDefault()
+    event.stopPropagation()
+    setSelectedId(blockId)
+    setSlashMenu(null)
+    const x = Math.min(event.clientX, window.innerWidth - 240)
+    const y = Math.min(event.clientY, window.innerHeight - 360)
+    setDocsMenu({ x: Math.max(8, x), y: Math.max(8, y), blockId })
+  }, [])
+
+  const closeMenus = useCallback(() => {
+    setDocsMenu(null)
+    setSlashMenu(null)
+  }, [])
+
+  /** Copilot-style prompt anchored to one block: type an instruction, AI rewrites that block in place. */
+  const renderImproveBar = (block: DocBlock) => {
+    if (improveFor !== block.id) return null
+    const chips =
+      block.type === 'table'
+        ? ['Add a totals row', 'Shorten the labels', 'Reorder columns logically', 'Make cells concise']
+        : block.type === 'image'
+          ? ['Write a precise caption', 'Make the caption shorter']
+          : ['Improve writing', 'Shorten it', 'Expand it', 'Fix grammar', 'Make it more direct', 'Turn into a heading']
+    return (
+      <div className="docs-ai-bar" onMouseDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
+        <Icon name="sparkle" size={14} />
+        <input
+          className="docs-ai-bar-input"
+          autoFocus
+          value={improveText}
+          placeholder={
+            block.type === 'table'
+              ? 'Tell AI how to change this table…'
+              : block.type === 'image'
+                ? 'Tell AI how to rewrite this caption…'
+                : 'Tell AI how to change this block…'
+          }
+          aria-label="Instruction for AI to change this block"
+          onChange={(event) => setImproveText(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              void runImprove(block.id, improveText)
+            }
+            if (event.key === 'Escape') {
+              setImproveFor(null)
+              setImproveText('')
+            }
+          }}
+        />
+        <button
+          className="docs-ai-bar-apply"
+          disabled={improveBusy}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => void runImprove(block.id, improveText)}
+        >
+          {improveBusy ? 'Improving…' : 'Improve'}
+        </button>
+        <button
+          className="docs-ai-bar-cancel"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => {
+            setImproveFor(null)
+            setImproveText('')
+          }}
+        >
+          Esc
+        </button>
+        <div className="docs-ai-bar-chips">
+          {chips.map((chip) => (
+            <button
+              key={chip}
+              disabled={improveBusy}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => void runImprove(block.id, chip)}
+            >
+              {chip}
+            </button>
+          ))}
+        </div>
+      </div>
+    )
+  }
+
   const wordLabel = words === 1 ? '1 word' : `${words.toLocaleString()} words`
   const savedLabel = saving ? 'Saving…' : savedAt ? 'Saved' : 'Autosave on'
+  const findTotal = findMatches.reduce((total, entry) => total + entry.count, 0)
+  const menuBlock = docsMenu && doc ? doc.blocks.find((block) => block.id === docsMenu.blockId) || null : null
+  const dragHandle = (blockId: string) => (
+    <span
+      className="doc-drag-handle"
+      draggable
+      title="Drag to reorder block"
+      onMouseDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      onDragStart={(event) => startBlockDrag(event, blockId)}
+      onDragEnd={endBlockDrag}
+    >
+      ⋮⋮
+    </span>
+  )
 
   const insertButtons: Array<{ type: DocBlockType; label: string; title: string }> = [
     { type: 'title', label: 'Title', title: 'Title block' },
@@ -1088,9 +1865,36 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         </div>
 
         <div className="studio-toolbar-group">
+          <button
+            className={`studio-tool ${findOpen ? 'active' : ''}`}
+            onClick={() => setFindOpen((value) => !value)}
+            title="Find & replace (Ctrl+F)"
+          >
+            <span className="docs-tool-glyph">⌕</span>
+          </button>
+          <button
+            className={`studio-tool ${doc?.template ? 'active' : ''}`}
+            onClick={() => void applyTemplate()}
+            disabled={!doc || busy === 'template'}
+            title={doc?.template ? `Template: ${doc.template.name} — click to replace` : 'Apply a Word template (.docx)'}
+          >
+            <span className="docs-tool-glyph">Aa</span>
+          </button>
+          <span className="studio-toolbar-divider" />
           <button className="studio-tool" onClick={() => void importDocument()} title="Import a .docx file" disabled={busy === 'import'}>
             <Icon name="download" size={15} />
           </button>
+          {doc?.originalPath && (
+            <button
+              className="studio-tool"
+              onClick={() => void saveOriginal()}
+              title={`Save over the original file (${doc.originalPath})`}
+              disabled={busy === 'save-original'}
+              aria-label="Save over original file"
+            >
+              <Icon name="check" size={15} />
+            </button>
+          )}
           <button className="studio-tool" onClick={() => void exportDocument()} title="Export as .docx" disabled={busy === 'export' || !doc}>
             <Icon name="external" size={15} />
           </button>
@@ -1225,6 +2029,73 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         )}
 
         <div className="docs-canvas-wrap">
+          {findOpen && (
+            <div className="docs-find-bar" role="search">
+              <input
+                autoFocus
+                className="docs-find-input"
+                value={findQuery}
+                onChange={(event) => setFindQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    jumpToMatch(event.shiftKey ? -1 : 1)
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    setFindOpen(false)
+                  }
+                }}
+                placeholder="Find in document"
+                aria-label="Find in document"
+              />
+              <span className="docs-find-count">
+                {findQuery ? (findTotal > 0 ? `${findTotal} ${findTotal === 1 ? 'match' : 'matches'}` : 'No matches') : ''}
+              </span>
+              <button onClick={() => jumpToMatch(-1)} disabled={findMatches.length === 0} title="Previous match">
+                ↑
+              </button>
+              <button onClick={() => jumpToMatch(1)} disabled={findMatches.length === 0} title="Next match">
+                ↓
+              </button>
+              <button
+                className={`docs-find-case ${findCase ? 'active' : ''}`}
+                onClick={() => setFindCase((value) => !value)}
+                title="Match case"
+                aria-pressed={findCase}
+              >
+                Aa
+              </button>
+              <input
+                className="docs-find-input"
+                value={replaceQuery}
+                onChange={(event) => setReplaceQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    void replaceAllMatches()
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    setFindOpen(false)
+                  }
+                }}
+                placeholder="Replace with"
+                aria-label="Replace with"
+              />
+              <button onClick={() => void replaceAllMatches()} disabled={!findQuery}>
+                Replace all
+              </button>
+              <button
+                onClick={() => {
+                  setFindOpen(false)
+                  setFindQuery('')
+                  setReplaceQuery('')
+                }}
+                title="Close find"
+              >
+                ×
+              </button>
+            </div>
+          )}
           <div className="docs-scroll">
             {doc ? (
               <div
@@ -1237,6 +2108,25 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                     zoom,
                   } as React.CSSProperties
                 }
+                onDragOver={(event) => {
+                  if (event.dataTransfer.types.includes('Files')) event.preventDefault()
+                }}
+                onDrop={(event) => {
+                  if (event.dataTransfer.files && event.dataTransfer.files.length > 0) {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    void handleImageFiles(Array.from(event.dataTransfer.files))
+                  }
+                }}
+                onPaste={(event) => {
+                  const files = Array.from(event.clipboardData?.files || []).filter((file) =>
+                    /^image\//i.test(file.type)
+                  )
+                  if (files.length > 0) {
+                    event.preventDefault()
+                    void handleImageFiles(files)
+                  }
+                }}
               >
                 {doc.blocks.map((block, index) => {
                   const isSelected = selectedId === block.id
@@ -1248,7 +2138,14 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                           .reverse()
                           .findIndex((entry) => entry.type !== 'number')
                       : 0
-                  const className = `doc-block doc-block-${block.type} ${isSelected ? 'is-selected' : ''} doc-align-${block.align}`
+                  const className = `doc-block doc-block-${block.type} ${isSelected ? 'is-selected' : ''} doc-align-${block.align} ${
+                    dragBlockId === block.id ? 'is-dragging' : ''
+                  } ${dropTarget?.id === block.id ? `drop-${dropTarget.position}` : ''}`
+                  const blockDropHandlers = {
+                    onContextMenu: (event: React.MouseEvent) => openBlockMenu(event, block.id),
+                    onDragOver: (event: React.DragEvent) => onBlockDragOver(event, block.id),
+                    onDrop: (event: React.DragEvent) => onBlockDrop(event, block.id),
+                  }
 
                   if (block.type === 'divider') {
                     return (
@@ -1258,11 +2155,13 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                         className={className}
                         onClick={() => setSelectedId(block.id)}
                         role="separator"
+                        {...blockDropHandlers}
                       >
                         <span className="doc-insert-handle" onClick={(event) => {
                           event.stopPropagation()
                           void insertBlock('paragraph', index + 1)
                         }}>+</span>
+                        {dragHandle(block.id)}
                         <hr />
                       </div>
                     )
@@ -1275,11 +2174,13 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                         id={`doc-block-${block.id}`}
                         className={className}
                         onClick={() => setSelectedId(block.id)}
+                        {...blockDropHandlers}
                       >
                         <span className="doc-insert-handle" onClick={(event) => {
                           event.stopPropagation()
                           void insertBlock('paragraph', index + 1)
                         }}>+</span>
+                        {dragHandle(block.id)}
                         <div className="doc-page-break"><span>Page break</span></div>
                       </div>
                     )
@@ -1293,11 +2194,13 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                         id={`doc-block-${block.id}`}
                         className={className}
                         onClick={() => setSelectedId(block.id)}
+                        {...blockDropHandlers}
                       >
                         <span className="doc-insert-handle" onClick={(event) => {
                           event.stopPropagation()
                           void insertBlock('paragraph', index + 1)
                         }}>+</span>
+                        {dragHandle(block.id)}
                         <table className="doc-table">
                           <tbody>
                             {table.rows.map((row, rowIndex) => (
@@ -1312,7 +2215,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                                         onChange={(value) => {
                                           const rows = table.rows.map((entry) => [...entry])
                                           rows[rowIndex][columnIndex] = value
-                                          updateTable(block, { ...table, rows })
+                                          queuePatch(block.id, { table: { ...table, rows } })
                                         }}
                                       />
                                     </CellTag>
@@ -1336,8 +2239,16 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                               />
                               Header row
                             </label>
+                            <button
+                              onMouseDown={(event) => event.preventDefault()}
+                              onClick={() => openImprove(block.id)}
+                              title="Ask AI to change this table in place"
+                            >
+                              ✦ Improve table
+                            </button>
                           </div>
                         )}
+                        {renderImproveBar(block)}
                       </div>
                     )
                   }
@@ -1350,11 +2261,13 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                         id={`doc-block-${block.id}`}
                         className={className}
                         onClick={() => setSelectedId(block.id)}
+                        {...blockDropHandlers}
                       >
                         <span className="doc-insert-handle" onClick={(event) => {
                           event.stopPropagation()
                           void insertBlock('paragraph', index + 1)
                         }}>+</span>
+                        {dragHandle(block.id)}
                         {image.src ? (
                           <img
                             className="doc-image"
@@ -1364,27 +2277,44 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                             draggable={false}
                           />
                         ) : (
-                          <button
-                            className="doc-image-empty"
-                            onClick={(event) => {
-                              event.stopPropagation()
-                              void setImageSource(block)
-                            }}
-                          >
+                          <div className="doc-image-empty">
                             <Icon name="layout" size={18} />
-                            Add an image URL
-                          </button>
+                            <div className="doc-image-empty-actions">
+                              <button
+                                onMouseDown={(event) => event.preventDefault()}
+                                onClick={(event) => {
+                                  event.stopPropagation()
+                                  pickImage(block.id)
+                                }}
+                              >
+                                Upload an image
+                              </button>
+                              <button
+                                onMouseDown={(event) => event.preventDefault()}
+                                onClick={(event) => {
+                                  event.stopPropagation()
+                                  void setImageSource(block)
+                                }}
+                              >
+                                Use an image URL
+                              </button>
+                            </div>
+                          </div>
                         )}
                         <input
                           className="doc-image-caption"
                           value={image.caption}
                           placeholder="Add a caption"
                           onChange={(event) =>
-                            commitPatch(block.id, { image: { ...image, caption: event.target.value } })
+                            queuePatch(block.id, { image: { ...image, caption: event.target.value } })
                           }
+                          onBlur={() => void flushPatches(block.id)}
                         />
                         {isSelected && (
                           <div className="doc-block-tools">
+                            <button onMouseDown={(event) => event.preventDefault()} onClick={() => pickImage(block.id)}>
+                              Upload image
+                            </button>
                             <button onMouseDown={(event) => event.preventDefault()} onClick={() => void setImageSource(block)}>
                               Set image URL
                             </button>
@@ -1397,8 +2327,16 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                             >
                               Alt text
                             </button>
+                            <button
+                              onMouseDown={(event) => event.preventDefault()}
+                              onClick={() => openImprove(block.id)}
+                              title="Ask AI to rewrite this caption"
+                            >
+                              ✦ Improve caption
+                            </button>
                           </div>
                         )}
+                        {renderImproveBar(block)}
                       </div>
                     )
                   }
@@ -1422,13 +2360,22 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                         setSelectedId(entry.id)
                         activeEditorRef.current = { block: entry, element }
                       }}
-                      onBlur={() => {
-                        activeEditorRef.current = null
+                      onBlur={(entry) => {
+                        if (activeEditorRef.current?.block.id === entry.id) activeEditorRef.current = null
                         void flushTyping()
                       }}
                       onChange={handleEdit}
                       onSplit={(entry, before, after) => void splitBlock(entry, before, after)}
                       onMerge={(entry) => void mergeBlock(entry)}
+                      onSlash={(entry, rect) => {
+                        setSelectedId(entry.id)
+                        setDocsMenu(null)
+                        setSlashMenu({
+                          x: Math.min(Math.max(8, rect.left), window.innerWidth - 260),
+                          y: Math.min(rect.bottom + 6, window.innerHeight - 320),
+                          blockId: entry.id,
+                        })
+                      }}
                     />
                   )
 
@@ -1438,6 +2385,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                       id={`doc-block-${block.id}`}
                       className={className}
                       onClick={() => setSelectedId(block.id)}
+                      {...blockDropHandlers}
                     >
                       <span
                         className="doc-insert-handle"
@@ -1449,16 +2397,51 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                       >
                         +
                       </span>
+                      {dragHandle(block.id)}
                       {block.type === 'bullet' && <span className="doc-list-marker">•</span>}
                       {block.type === 'number' && <span className="doc-list-marker">{numberIndex + 1}.</span>}
                       {content}
+                      {renderImproveBar(block)}
                     </div>
                   )
                 })}
 
+                {(doc.citations?.length || 0) > 0 && (
+                  <section className="doc-references" aria-label="References">
+                    <h2>References</h2>
+                    <ol>
+                      {(doc.citations || []).map((citation, index) => (
+                        <li key={citation.id}>
+                          <span className="doc-ref-number">[{index + 1}]</span>
+                          <span>{formatDocCitation(citation, index).replace(/^\[\d+\]\s*/, '')}</span>
+                        </li>
+                      ))}
+                    </ol>
+                    <small>Rendered automatically in DOCX exports from this citation list.</small>
+                  </section>
+                )}
+
                 <button
                   className="docs-add-block"
                   onClick={() => void insertBlock('paragraph', doc.blocks.length)}
+                  onDragOver={(event) => {
+                    if (!dragStateRef.current) return
+                    event.preventDefault()
+                    event.dataTransfer.dropEffect = 'move'
+                    dropTargetRef.current = { id: '__end__', position: 'after' }
+                  }}
+                  onDrop={(event) => {
+                    const dragId = dragStateRef.current
+                    if (!dragId) return
+                    event.preventDefault()
+                    event.stopPropagation()
+                    dragStateRef.current = null
+                    dropTargetRef.current = null
+                    setDragBlockId(null)
+                    setDropTarget(null)
+                    const last = doc.blocks[doc.blocks.length - 1]
+                    if (last && dragId !== last.id) void reorderBlock(dragId, last.id, 'after')
+                  }}
                 >
                   <Icon name="plus" size={13} /> Add block
                 </button>
@@ -1556,6 +2539,52 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
 
                 <div className="studio-inspector-divider" />
                 <div className="studio-panel-head">
+                  <span>Word template</span>
+                  <small>{doc?.template ? doc.template.name : 'None'}</small>
+                </div>
+                {doc?.template ? (
+                  <div className="docs-template-card">
+                    <strong>{doc.template.name}</strong>
+                    <span>
+                      {doc.template.fontFamily ? `Body: ${doc.template.fontFamily}` : 'Theme & styles preserved'}
+                      {doc.template.headingFontFamily ? ` · Headings: ${doc.template.headingFontFamily}` : ''}
+                    </span>
+                    <span>
+                      {doc.template.pageWidth && doc.template.pageHeight
+                        ? `Page ${Math.round((doc.template.pageWidth / 1440) * 10) / 10} × ${Math.round((doc.template.pageHeight / 1440) * 10) / 10} in`
+                        : `${pageSize.label} page`}
+                      {doc.template.headerText ? ' · header' : ''}
+                      {doc.template.footerText || doc.template.hasPageNumbers ? ' · footer' : ''}
+                    </span>
+                    <div className="studio-inspector-actions">
+                      <button
+                        className="secondary-btn small"
+                        onClick={() => void applyTemplate()}
+                        disabled={busy === 'template'}
+                      >
+                        <Icon name="folder" size={12} /> {busy === 'template' ? 'Reading…' : 'Replace'}
+                      </button>
+                      <button className="secondary-btn small danger" onClick={() => void removeTemplate()}>
+                        <Icon name="trash" size={12} /> Remove
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    className="secondary-btn small studio-wide-btn"
+                    onClick={() => void applyTemplate()}
+                    disabled={!doc || busy === 'template'}
+                  >
+                    <Icon name="folder" size={13} /> {busy === 'template' ? 'Reading template…' : 'Apply Word template'}
+                  </button>
+                )}
+                <p className="studio-hint">
+                  Upload a .docx to keep its fonts, styles, theme, header, footer and page setup in exports and
+                  agent-written documents.
+                </p>
+
+                <div className="studio-inspector-divider" />
+                <div className="studio-panel-head">
                   <span>Export</span>
                   <small>Word compatible</small>
                 </div>
@@ -1569,6 +2598,78 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                   Every edit also updates an automatic <code>.docx</code> mirror in the Ariadne documents folder.
                   Export writes a fresh copy wherever you choose.
                 </p>
+
+                <div className="studio-inspector-divider" />
+                <div className="studio-panel-head">
+                  <span>Citations</span>
+                  <small>{doc?.citations?.length || 0}</small>
+                  <button
+                    className="icon-btn"
+                    onClick={() => setCitationOpen((value) => !value)}
+                    title="Add a citation"
+                  >
+                    <Icon name="plus" size={12} />
+                  </button>
+                </div>
+                {citationOpen && (
+                  <div className="docs-citation-form">
+                    <input
+                      value={citationDraft.title}
+                      onChange={(event) => setCitationDraft({ ...citationDraft, title: event.target.value })}
+                      placeholder="Title (required)"
+                      aria-label="Citation title"
+                    />
+                    <div className="docs-citation-grid">
+                      <input
+                        value={citationDraft.author}
+                        onChange={(event) => setCitationDraft({ ...citationDraft, author: event.target.value })}
+                        placeholder="Author"
+                        aria-label="Citation author"
+                      />
+                      <input
+                        value={citationDraft.year}
+                        onChange={(event) => setCitationDraft({ ...citationDraft, year: event.target.value })}
+                        placeholder="Year"
+                        aria-label="Citation year"
+                      />
+                    </div>
+                    <input
+                      value={citationDraft.url}
+                      onChange={(event) => setCitationDraft({ ...citationDraft, url: event.target.value })}
+                      placeholder="URL (https://…)"
+                      aria-label="Citation URL"
+                    />
+                    <button className="primary-btn small studio-wide-btn" onClick={() => void addCitation()}>
+                      <Icon name="plus" size={12} /> Add citation
+                    </button>
+                  </div>
+                )}
+                <div className="docs-citation-list">
+                  {(doc?.citations || []).map((citation, index) => (
+                    <div key={citation.id} className="docs-citation-row">
+                      <p className="docs-citation-text">{formatDocCitation(citation, index)}</p>
+                      <div className="docs-citation-actions">
+                        <button
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => void insertCitationMarker(index)}
+                          title="Insert this numbered marker at the cursor"
+                        >
+                          Cite [{index + 1}]
+                        </button>
+                        <button onClick={() => void editCitation(citation)}>Edit</button>
+                        <button className="danger" onClick={() => void deleteCitation(citation)}>
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {(doc?.citations?.length || 0) === 0 && (
+                    <p className="studio-hint">
+                      No citations yet. Add one here, then place its numbered marker in the text — deleting a
+                      citation removes its marker and renumbers the rest.
+                    </p>
+                  )}
+                </div>
 
                 {selectedBlock && (
                   <>
@@ -1617,6 +2718,14 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                         <Icon name="trash" size={12} /> Delete
                       </button>
                     </div>
+                    {selectedBlock.type !== 'page-break' && selectedBlock.type !== 'divider' && (
+                      <button
+                        className="primary-btn small studio-wide-btn"
+                        onClick={() => openImprove(selectedBlock.id)}
+                      >
+                        <Icon name="sparkle" size={13} /> Improve this block with AI
+                      </button>
+                    )}
                   </>
                 )}
               </div>
@@ -1627,32 +2736,79 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                     <Icon name="sparkle" size={16} />
                   </span>
                   <div>
-                    <strong>Write a document</strong>
-                    <span>Ariadne drafts finished prose you can edit.</span>
+                    <strong>Write with AI</strong>
+                    <span>Applied where you point it — no surprise new files.</span>
                   </div>
                 </div>
-                <div className="docs-quick-prompts">
-                  {QUICK_PROMPTS.map((entry) => (
-                    <button key={entry} onClick={() => setPrompt(entry)} title={entry}>
-                      {entry.split(' ').slice(0, 4).join(' ')}
-                    </button>
-                  ))}
+                <div className="studio-segmented docs-ai-mode" role="group" aria-label="Where AI applies changes">
+                  <button
+                    className={aiMode === 'block' ? 'active' : ''}
+                    aria-pressed={aiMode === 'block'}
+                    disabled={!selectedBlock}
+                    onClick={() => setAiMode('block')}
+                    title="Rewrite only the selected block"
+                  >
+                    This block
+                  </button>
+                  <button
+                    className={aiMode === 'edit' ? 'active' : ''}
+                    aria-pressed={aiMode === 'edit'}
+                    disabled={!doc}
+                    onClick={() => setAiMode('edit')}
+                    title="Rewrite this document in place"
+                  >
+                    This document
+                  </button>
+                  <button
+                    className={aiMode === 'new' ? 'active' : ''}
+                    aria-pressed={aiMode === 'new'}
+                    onClick={() => setAiMode('new')}
+                    title="Create a brand-new document"
+                  >
+                    New document
+                  </button>
                 </div>
+                {aiMode === 'new' && (
+                  <div className="docs-quick-prompts">
+                    {QUICK_PROMPTS.map((entry) => (
+                      <button key={entry} onClick={() => setPrompt(entry)} title={entry}>
+                        {entry.split(' ').slice(0, 4).join(' ')}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <label className="studio-field">
-                  <span>Prompt</span>
+                  <span>{aiMode === 'block' ? 'How should AI change this block?' : aiMode === 'edit' ? 'How should AI change this document?' : 'Prompt'}</span>
                   <textarea
                     rows={6}
                     value={prompt}
                     onChange={(event) => setPrompt(event.target.value)}
-                    placeholder="Write a 1200-word report on…"
+                    placeholder={
+                      aiMode === 'block'
+                        ? 'e.g. Make it shorter and more direct…'
+                        : aiMode === 'edit'
+                          ? 'e.g. Add an executive summary and tighten the intro…'
+                          : 'Write a 1200-word report on…'
+                    }
                   />
                 </label>
                 <button className="primary-btn small studio-wide-btn" onClick={() => void generateDocument()} disabled={busy === 'ai'}>
-                  <Icon name="sparkle" size={13} /> {busy === 'ai' ? 'Writing…' : 'Draft a new document'}
+                  <Icon name="sparkle" size={13} />{' '}
+                  {busy === 'ai'
+                    ? 'Working…'
+                    : aiMode === 'block'
+                      ? 'Improve selected block'
+                      : aiMode === 'edit'
+                        ? 'Rewrite this document'
+                        : 'Draft a new document'}
                 </button>
                 <p className="studio-hint">
-                  The draft arrives as real blocks with headings, lists and tables where they help. With no model
-                  configured, a structured local draft is created instead.
+                  {aiMode === 'block'
+                    ? 'Only the selected block changes, in place. Undo (toolbar) restores it.'
+                    : aiMode === 'edit'
+                      ? 'Same document, new revision — id, page setup and citations are kept.'
+                      : 'Creates a separate document in the list.'}{' '}
+                  With no model configured, Ariadne says so instead of silently drafting around you.
                 </p>
                 <div className="studio-inspector-divider" />
                 <button className="secondary-btn small studio-wide-btn" onClick={() => onPageChange('ai')}>
@@ -1667,6 +2823,135 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
           </aside>
         )}
       </div>
+
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        style={{ display: 'none' }}
+        onChange={(event) => {
+          const files = Array.from(event.target.files || [])
+          const target = imageTargetRef.current || undefined
+          imageTargetRef.current = null
+          event.target.value = ''
+          void handleImageFiles(files, target)
+        }}
+      />
+
+      {docsMenu && menuBlock && (
+        <div
+          className="docs-context-menu"
+          style={{ left: docsMenu.x, top: docsMenu.y }}
+          role="menu"
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          <span className="docs-menu-label">{BLOCK_LABELS[menuBlock.type]} block</span>
+          <button onClick={() => { closeMenus(); void insertRelative(menuBlock.id, 'paragraph', 'before') }}>
+            Insert paragraph above
+          </button>
+          <button onClick={() => { closeMenus(); void insertRelative(menuBlock.id, 'paragraph', 'after') }}>
+            Insert paragraph below
+          </button>
+          {menuBlock.type !== 'page-break' && menuBlock.type !== 'divider' && (
+            <button onClick={() => { closeMenus(); openImprove(menuBlock.id) }}>✦ Improve with AI…</button>
+          )}
+          <button onClick={() => { closeMenus(); void duplicateBlock(menuBlock) }}>Duplicate block</button>
+          <button onClick={() => { closeMenus(); void moveBlock(menuBlock, -1) }}>Move up</button>
+          <button onClick={() => { closeMenus(); void moveBlock(menuBlock, 1) }}>Move down</button>
+          {TEXT_BLOCK_TYPES.has(menuBlock.type) && (
+            <>
+              <span className="docs-menu-label">Turn into</span>
+              <div className="docs-menu-grid">
+                {(
+                  [
+                    'paragraph',
+                    'title',
+                    'heading1',
+                    'heading2',
+                    'heading3',
+                    'bullet',
+                    'number',
+                    'quote',
+                    'code',
+                    'caption',
+                  ] as DocBlockType[]
+                ).map((type) => (
+                  <button
+                    key={type}
+                    className={menuBlock.type === type ? 'active' : ''}
+                    onClick={() => {
+                      closeMenus()
+                      void convertBlockById(menuBlock.id, type)
+                    }}
+                  >
+                    {BLOCK_LABELS[type]}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+          <button
+            className="danger"
+            onClick={() => {
+              closeMenus()
+              void deleteBlock(menuBlock)
+            }}
+          >
+            Delete block
+          </button>
+        </div>
+      )}
+
+      {slashMenu && (
+        <div
+          className="docs-slash-menu"
+          style={{ left: slashMenu.x, top: slashMenu.y }}
+          role="menu"
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          <span className="docs-menu-label">Turn into…</span>
+          <button
+            onClick={() => {
+              const id = slashMenu.blockId
+              closeMenus()
+              openImprove(id)
+            }}
+          >
+            ✦ Improve with AI…
+          </button>
+          <div className="docs-slash-grid">
+            {(
+              [
+                'paragraph',
+                'title',
+                'heading1',
+                'heading2',
+                'heading3',
+                'bullet',
+                'number',
+                'quote',
+                'code',
+                'caption',
+                'divider',
+                'table',
+                'image',
+              ] as DocBlockType[]
+            ).map((type) => (
+              <button
+                key={type}
+                onClick={() => {
+                  const id = slashMenu.blockId
+                  closeMenus()
+                  void convertBlockById(id, type)
+                }}
+              >
+                {BLOCK_LABELS[type]}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {shareOpen && (
         <ShareDialog controller={live} kind="docs" onClose={() => setShareOpen(false)} notify={notify} />

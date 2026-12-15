@@ -96,7 +96,9 @@ export const TOOL_PERMISSION: Record<string, AgentPermissionFlag | null> = {
   docs_read: null,
   docs_create: 'allowWorkspace',
   docs_edit: 'allowWorkspace',
+  docs_apply_template: 'allowWorkspace',
   docs_export: 'allowWorkspace',
+  swarm: null,
   read_personality: null,
   request_user_action: null,
 }

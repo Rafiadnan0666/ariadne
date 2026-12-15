@@ -10,6 +10,7 @@ import {
   ipcMain,
   IpcMainInvokeEvent,
   Menu,
+  Notification,
   session,
   Session,
   shell,
@@ -56,7 +57,7 @@ import {
   type TabState,
 } from './tabs'
 import { aiSystem } from './ai'
-import { type AgentTabInfo } from './ai/agent-tools'
+import { type AgentTabInfo, type AgentToolContext } from './ai/agent-tools'
 import { initToolApprovals, isToolAllowed, setToolAllowed, getToolApprovalDecisions, clearToolApprovals } from './ai/tool-approvals'
 import { storeCredential } from './ai/credentials'
 import { contextService } from './context/service'
@@ -109,7 +110,16 @@ import { AgentPermissions, normalizeAgentPermissions } from '../shared/agent'
 import { researchStore } from './research/store'
 import { designStore } from './design/store'
 import { docsStore } from './docs/store'
-import { generateDesign, generateDocument } from './studio/generate'
+import { createDocDocument, escapeDocHtml, markdownToDocBlocks, type DocBlock, type DocTemplate } from '../shared/docs'
+import { extractDocxTemplate, writeDocModel } from './docs/docx-io'
+import {
+  breakdownDesignImage,
+  generateDesign,
+  generateDesignPageInPlace,
+  generateDocument,
+  improveDocBlock,
+  reviseDesign,
+} from './studio/generate'
 import { collabHub } from './collab/hub'
 import { personalityVault } from './personality/vault'
 import { writeDocx, writeShareHtml, type DocumentExportInput } from './research/docx'
@@ -1575,6 +1585,47 @@ async function writePdfDocument(
   }
 }
 
+/** Convert a research export payload into editable Studio blocks for template export. */
+function exportInputToDocDocument(
+  input: DocumentExportInput,
+  template: DocTemplate,
+  fallbackTitle = 'Untitled document'
+): ReturnType<typeof createDocDocument> {
+  const title = input.title || fallbackTitle
+  const blocks: Array<Partial<DocBlock>> = [{ type: 'title', html: escapeDocHtml(title) }]
+  if (input.subtitle) blocks.push({ type: 'subtitle', html: escapeDocHtml(input.subtitle) })
+  const meta = [input.author, input.date].filter(Boolean).join(' · ')
+  if (meta) blocks.push({ type: 'paragraph', html: `<em>${escapeDocHtml(meta)}</em>` })
+  if (input.abstract) {
+    blocks.push({ type: 'heading2', html: 'Abstract' })
+    blocks.push(...markdownToDocBlocks(input.abstract))
+  }
+  for (const section of input.sections) {
+    if (section.heading) blocks.push({ type: 'heading1', html: escapeDocHtml(section.heading) })
+    if (section.body) blocks.push(...markdownToDocBlocks(section.body))
+  }
+  if (input.references && input.references.length > 0) {
+    blocks.push({ type: 'page-break', html: '' })
+    blocks.push({ type: 'heading1', html: 'References' })
+    for (const reference of input.references) {
+      const text = `${reference.number ? `[${reference.number}] ` : ''}${reference.text || ''}`
+      if (!text.trim()) continue
+      blocks.push(...markdownToDocBlocks(text))
+    }
+  }
+  if (input.footerNote) blocks.push({ type: 'caption', html: escapeDocHtml(input.footerNote) })
+  return createDocDocument(title, {
+    blocks,
+    template,
+    page: {
+      size: template.pageSize || 'letter',
+      margins: template.marginPreset || 'normal',
+    },
+    source: 'template',
+    originalPath: template.sourcePath,
+  })
+}
+
 /**
  * Agent-facing export. Unlike the save dialog path this writes straight into
  * Downloads with a collision-safe name, so a headless agent run can finish the
@@ -1582,7 +1633,13 @@ async function writePdfDocument(
  */
 async function exportResearchDocument(
   sessionId: string | undefined,
-  request: { target: 'paper' | 'summary'; paperId?: string; format: 'docx' | 'html' | 'pdf' }
+  request: {
+    target: 'paper' | 'summary'
+    paperId?: string
+    format: 'docx' | 'html' | 'pdf'
+    templateDocumentId?: string
+    templatePath?: string
+  }
 ): Promise<{ path: string; format: 'docx' | 'html' | 'pdf'; title: string }> {
   const session = researchStore.getSession(sessionId)
   const target = request?.target === 'summary' ? 'summary' : 'paper'
@@ -1617,9 +1674,189 @@ async function exportResearchDocument(
   } else if (format === 'pdf') {
     await writePdfDocument(filePath, input, session.title)
   } else {
-    writeDocx(filePath, input)
+    let template: DocTemplate | undefined
+    if (request?.templateDocumentId) {
+      const source = docsStore.getDocument(String(request.templateDocumentId))
+      if (!source) throw new Error(`Template document not found: ${String(request.templateDocumentId)}`)
+      if (!source.template) throw new Error(`Document ${source.id} has no uploaded Word template to reuse.`)
+      template = source.template
+    } else if (request?.templatePath) {
+      const templatePath = path.resolve(String(request.templatePath))
+      const ext = path.extname(templatePath).toLowerCase()
+      if (ext !== '.docx' && ext !== '.dotx') throw new Error('Word template must be a .docx or .dotx file')
+      if (!fs.existsSync(templatePath)) throw new Error(`Template file not found: ${templatePath}`)
+      template = extractDocxTemplate(templatePath)
+    }
+    if (template) {
+      writeDocModel(filePath, exportInputToDocDocument(input, template, title))
+    } else {
+      writeDocx(filePath, input)
+    }
   }
   return { path: filePath, format, title }
+}
+
+/** Shared agent tool context for both full agent runs and direct tool batches. */
+function createAgentToolContext(
+  winState: WindowState,
+  tab: TabState,
+  sender: Electron.WebContents,
+  autoApprove: boolean
+): AgentToolContext {
+  const context: AgentToolContext = {
+    tabId: tab.id,
+    webContentsId: tab.webContentsId || 0,
+    activeTabId: tab.id,
+    window: winState.window,
+    permissions: getSettings().agentPermissions,
+    sessionId: researchStore.getState().activeSessionId || undefined,
+    exportDocument: (input) =>
+      exportResearchDocument(researchStore.getState().activeSessionId || undefined, input),
+    getTabContents: (tabId: string) => {
+      const target = getTabById(tabId)
+      if (!target?.webContentsId) return null
+      return webContents.fromId(target.webContentsId) ?? null
+    },
+    listTabs: () =>
+      getTabs(winState.id)
+        .filter((candidate) => !candidate.isPrivate)
+        .map(agentTabInfo),
+    openTabs: (urls: string[], options: { background: boolean }) =>
+      openAgentTabs(winState, urls, options),
+    switchTab: (tabId: string) => switchAgentTab(winState, tabId),
+    waitForTab: (tabId: string, timeoutMs: number) => waitForAgentTab(tabId, timeoutMs),
+    ingestTab: async (tabId: string) => {
+      const allowed = getTabs(winState.id).some((candidate) => candidate.id === tabId)
+      if (!allowed) return
+      await ingestTabForRag(tabId, 8000, true)
+    },
+    ragContext: async (
+      query: string,
+      options?: { maxChunks?: number; tabIds?: string[]; minScore?: number; includePrivate?: boolean; ensurePerTab?: boolean }
+    ) => {
+      const allowedTabs = getTabs(winState.id).filter((candidate) => !candidate.isPrivate)
+      const allowed = allowedTabs.map((candidate) => candidate.id)
+      const scoped = options?.tabIds?.filter((id) => allowed.includes(id)) || allowed
+      if (scoped.length === 0) return { context: '', sources: [], totalChunks: 0 }
+
+      // Cold cache: read the scoped pages now so the very first retrieve in
+      // an agent run works. Warm cache: answer immediately and refresh stale
+      // tabs in the background.
+      const cached = await aiSystem.getRagContext(query, scoped, options)
+      if (cached.totalChunks > 0) {
+        for (const tabId of scoped) {
+          if (Date.now() - (ragIngestedAt.get(tabId) || 0) >= RAG_FRESH_MS) {
+            void ingestTabForRag(tabId)
+          }
+        }
+        return cached
+      }
+      await ingestTabsForRag(scoped, 7000)
+      return aiSystem.getRagContext(query, scoped, options)
+    },
+    onHandoff: async (info) => {
+      // Bring the exact tab that needs human attention to the front.
+      try {
+        if (info.tabId && info.tabId !== context.activeTabId) {
+          const blockedTab = getTabById(info.tabId)
+          if (blockedTab && blockedTab.windowId === winState.id) {
+            const switched = await switchAgentTab(winState, blockedTab.id)
+            if (switched) context.activeTabId = blockedTab.id
+          }
+        }
+      } catch (error) {
+        log.warn('[Agent] Could not focus the blocked tab:', error)
+      }
+      const win = winState.window
+      const payload = {
+        kind: info.kind,
+        label: info.label || 'Human verification needed',
+        reason: info.reason,
+        selector: info.selector,
+        rect: info.rect,
+        tabId: info.tabId || context.activeTabId,
+        url: info.url,
+      }
+      const wasFocused = !win.isDestroyed() && win.isFocused()
+      if (!win.isDestroyed()) {
+        try {
+          if (win.isMinimized()) win.restore()
+          if (!win.isVisible()) win.show()
+          win.focus()
+          win.flashFrame(true)
+          const stopFlash = () => {
+            try {
+              win.flashFrame(false)
+            } catch {
+              // Window may have been destroyed.
+            }
+            win.off('focus', stopFlash)
+          }
+          win.on('focus', stopFlash)
+        } catch (error) {
+          log.warn('[Agent] Could not focus the browser window:', error)
+        }
+      }
+      if (!sender.isDestroyed()) sender.send('ai:agent:handoff', payload)
+      // OS notification when the user was in another app; the in-page
+      // highlight + sidebar card cover the case when Ariadne is already focused.
+      if (!wasFocused && Notification.isSupported()) {
+        try {
+          const notification = new Notification({
+            title: 'Ariadne needs your help',
+            body: `${payload.label}: ${info.reason}`.replace(/\s+/g, ' ').slice(0, 240),
+            silent: false,
+          })
+          notification.on('click', () => {
+            if (win.isDestroyed()) return
+            if (win.isMinimized()) win.restore()
+            win.show()
+            win.focus()
+          })
+          notification.show()
+        } catch (error) {
+          log.warn('[Agent] Could not show the handoff notification:', error)
+        }
+      }
+    },
+    onSwarm: (event) => {
+      if (!sender.isDestroyed()) sender.send('ai:agent:swarm', event)
+    },
+    requestApproval: async (
+      toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } },
+      preview: string
+    ) => {
+      if (autoApprove) return true
+      // Approvals are remembered per origin. Read the tab the agent is
+      // currently targeting (it may have switched since the run started),
+      // not the tab that happened to be active at launch.
+      const approvalTab = getTabById(context.activeTabId || tab.id)
+      const wc = approvalTab?.webContentsId ? webContents.fromId(approvalTab.webContentsId) : null
+      const currentUrl = wc?.getURL() || approvalTab?.url || tab.url
+      const origin = currentUrl ? originOf(currentUrl) : null
+      if (origin) {
+        const cached = isToolAllowed(toolCall.function.name, origin)
+        if (cached !== undefined) return cached
+      }
+      return new Promise<boolean>((resolve) => {
+        if (sender.isDestroyed()) {
+          resolve(false)
+          return
+        }
+        pendingAgentApprovals.set(toolCall.id, resolve)
+        sender.send('ai:agent:tool-call', {
+          toolCall,
+          preview,
+          requiresApproval: true,
+          origin,
+        })
+        setTimeout(() => {
+          if (pendingAgentApprovals.delete(toolCall.id)) resolve(false)
+        }, 120000)
+      })
+    },
+  }
+  return context
 }
 
 async function openAgentTabs(
@@ -3020,88 +3257,7 @@ function registerIpc(): void {
     agentTabs.add(tab.id)
     const agentSender = event.sender
 
-    const toolContext = {
-      tabId: tab.id,
-      webContentsId: tab.webContentsId,
-      activeTabId: tab.id,
-      window: winState.window,
-      permissions: getSettings().agentPermissions,
-      sessionId: researchStore.getState().activeSessionId || undefined,
-      exportDocument: (input: { target: 'paper' | 'summary'; paperId?: string; format: 'docx' | 'html' | 'pdf' }) =>
-        exportResearchDocument(researchStore.getState().activeSessionId || undefined, input),
-      getTabContents: (tabId: string) => {
-        const target = getTabById(tabId)
-        if (!target?.webContentsId) return null
-        return webContents.fromId(target.webContentsId) ?? null
-      },
-      listTabs: () =>
-        getTabs(winState.id)
-          .filter((candidate) => !candidate.isPrivate)
-          .map(agentTabInfo),
-      openTabs: (urls: string[], options: { background: boolean }) =>
-        openAgentTabs(winState, urls, options),
-      switchTab: (tabId: string) => switchAgentTab(winState, tabId),
-      waitForTab: (tabId: string, timeoutMs: number) => waitForAgentTab(tabId, timeoutMs),
-      ingestTab: async (tabId: string) => {
-        const allowed = getTabs(winState.id).some((candidate) => candidate.id === tabId);
-        if (!allowed) return;
-        await ingestTabForRag(tabId, 8000, true);
-      },
-      ragContext: async (query: string, options?: { maxChunks?: number; tabIds?: string[]; minScore?: number; includePrivate?: boolean; ensurePerTab?: boolean }) => {
-        const allowedTabs = getTabs(winState.id).filter((candidate) => !candidate.isPrivate);
-        const allowed = allowedTabs.map((candidate) => candidate.id);
-        const scoped = options?.tabIds?.filter((id) => allowed.includes(id)) || allowed;
-        if (scoped.length === 0) return { context: '', sources: [], totalChunks: 0 };
-
-        // Cold cache: read the scoped pages now so the very first retrieve in
-        // an agent run works. Warm cache: answer immediately and refresh stale
-        // tabs in the background.
-        const cached = await aiSystem.getRagContext(query, scoped, options);
-        if (cached.totalChunks > 0) {
-          for (const tabId of scoped) {
-            if (Date.now() - (ragIngestedAt.get(tabId) || 0) >= RAG_FRESH_MS) {
-              void ingestTabForRag(tabId);
-            }
-          }
-          return cached;
-        }
-
-        await ingestTabsForRag(scoped, 7000);
-        return aiSystem.getRagContext(query, scoped, options);
-      },
-      requestApproval: async (toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } }, preview: string) => {
-        if (autoApprove) return true
-        // Approvals are remembered per origin. Read the tab the agent is
-        // currently targeting (it may have switched since the run started),
-        // not the tab that happened to be active at launch.
-        const approvalTab = getTabById(toolContext.activeTabId || tab.id)
-        const wc = approvalTab?.webContentsId ? webContents.fromId(approvalTab.webContentsId) : null
-        const currentUrl = wc?.getURL() || approvalTab?.url || tab.url
-        const origin = currentUrl ? originOf(currentUrl) : null
-        
-        if (origin) {
-          const cached = isToolAllowed(toolCall.function.name, origin)
-          if (cached !== undefined) return cached
-        }
-
-        return new Promise<boolean>((resolve) => {
-          if (agentSender.isDestroyed()) {
-            resolve(false)
-            return
-          }
-          pendingAgentApprovals.set(toolCall.id, resolve)
-          agentSender.send('ai:agent:tool-call', {
-            toolCall,
-            preview,
-            requiresApproval: true,
-            origin,
-          })
-          setTimeout(() => {
-            if (pendingAgentApprovals.delete(toolCall.id)) resolve(false)
-          }, 120000)
-        })
-      },
-    }
+    const toolContext = createAgentToolContext(winState, tab, agentSender, autoApprove)
 
     try {
       log.log('[Agent] Starting agent loop for model:', modelId)
@@ -3137,80 +3293,7 @@ function registerIpc(): void {
     ensureTabView(tab)
     if (!tab.webContentsId) throw new Error('Tab has no web contents')
 
-    const toolContext = {
-      tabId: tab.id,
-      webContentsId: tab.webContentsId,
-      activeTabId: tab.id,
-      window: winState.window,
-      permissions: getSettings().agentPermissions,
-      sessionId: researchStore.getState().activeSessionId || undefined,
-      exportDocument: (input: { target: 'paper' | 'summary'; paperId?: string; format: 'docx' | 'html' | 'pdf' }) =>
-        exportResearchDocument(researchStore.getState().activeSessionId || undefined, input),
-      getTabContents: (tabId: string) => {
-        const target = getTabById(tabId)
-        if (!target?.webContentsId) return null
-        return webContents.fromId(target.webContentsId) ?? null
-      },
-      listTabs: () =>
-        getTabs(winState.id)
-          .filter((candidate) => !candidate.isPrivate)
-          .map(agentTabInfo),
-      openTabs: (urls: string[], options: { background: boolean }) =>
-        openAgentTabs(winState, urls, options),
-      switchTab: (tabId: string) => switchAgentTab(winState, tabId),
-      waitForTab: (tabId: string, timeoutMs: number) => waitForAgentTab(tabId, timeoutMs),
-      ingestTab: async (tabId: string) => {
-        const allowed = getTabs(winState.id).some((candidate) => candidate.id === tabId);
-        if (!allowed) return;
-        await ingestTabForRag(tabId, 8000, true);
-      },
-      ragContext: async (query: string, options?: { maxChunks?: number; tabIds?: string[]; minScore?: number; includePrivate?: boolean; ensurePerTab?: boolean }) => {
-        const allowedTabs = getTabs(winState.id).filter((candidate) => !candidate.isPrivate);
-        const allowed = allowedTabs.map((candidate) => candidate.id);
-        const scoped = options?.tabIds?.filter((id) => allowed.includes(id)) || allowed;
-        if (scoped.length === 0) return { context: '', sources: [], totalChunks: 0 };
-        const cached = await aiSystem.getRagContext(query, scoped, options);
-        if (cached.totalChunks > 0) {
-          for (const tabId of scoped) {
-            if (Date.now() - (ragIngestedAt.get(tabId) || 0) >= RAG_FRESH_MS) {
-              void ingestTabForRag(tabId);
-            }
-          }
-          return cached;
-        }
-        await ingestTabsForRag(scoped, 7000);
-        return aiSystem.getRagContext(query, scoped, options);
-      },
-      requestApproval: async (toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } }, preview: string) => {
-        // Approvals are remembered per origin. Read the tab the agent is
-        // currently targeting (it may have switched since the run started),
-        // not the tab that happened to be active at launch.
-        const approvalTab = getTabById(toolContext.activeTabId || tab.id)
-        const wc = approvalTab?.webContentsId ? webContents.fromId(approvalTab.webContentsId) : null
-        const currentUrl = wc?.getURL() || approvalTab?.url || tab.url
-        const origin = currentUrl ? originOf(currentUrl) : null
-        if (origin) {
-          const cached = isToolAllowed(toolCall.function.name, origin)
-          if (cached !== undefined) return cached
-        }
-        return new Promise<boolean>((resolve) => {
-          if (event.sender.isDestroyed()) {
-            resolve(false)
-            return
-          }
-          pendingAgentApprovals.set(toolCall.id, resolve)
-          event.sender.send('ai:agent:tool-call', {
-            toolCall,
-            preview,
-            requiresApproval: true,
-            origin,
-          })
-          setTimeout(() => {
-            if (pendingAgentApprovals.delete(toolCall.id)) resolve(false)
-          }, 120000)
-        })
-      },
-    }
+    const toolContext = createAgentToolContext(winState, tab, event.sender, false)
 
     if (!Array.isArray(toolCalls) || toolCalls.length > 20) throw new Error('Invalid tool call batch')
     const results = []
@@ -3468,6 +3551,33 @@ function registerIpc(): void {
   handle('design:generate', async (_event, prompt: string, options?: { title?: string; width?: number; height?: number }) =>
     generateDesign(String(prompt || ''), options || {})
   )
+  handle('design:generate-page', async (
+    _event,
+    payload: { documentId?: string; prompt?: string; width?: number; height?: number; pageName?: string }
+  ) => {
+    if (!payload?.documentId) throw new Error('Open a design first, then generate a page into it.')
+    return generateDesignPageInPlace(String(payload.documentId), String(payload.prompt || ''), {
+      width: payload.width ? Number(payload.width) : undefined,
+      height: payload.height ? Number(payload.height) : undefined,
+      pageName: payload.pageName ? String(payload.pageName) : undefined,
+    })
+  })
+  handle('design:revise', async (
+    _event,
+    payload: { documentId?: string; instruction?: string; targetNodeIds?: string[]; pageId?: string }
+  ) => {
+    if (!payload?.documentId) throw new Error('Open a design first.')
+    return reviseDesign(
+      String(payload.documentId),
+      String(payload.instruction || ''),
+      Array.isArray(payload.targetNodeIds) ? payload.targetNodeIds.map(String) : [],
+      payload.pageId ? String(payload.pageId) : undefined
+    )
+  })
+  handle('design:breakdown', async (_event, payload: { documentId?: string; nodeId?: string }) => {
+    if (!payload?.documentId || !payload?.nodeId) throw new Error('Select an image layer first, then press Break down.')
+    return breakdownDesignImage(String(payload.documentId), String(payload.nodeId))
+  })
   handle('design:save-image', async (event, payload: { dataUrl?: string; title?: string }) => {
     const owner = ownerWindow(event)
     const dataUrl = String(payload?.dataUrl || '')
@@ -3492,7 +3602,14 @@ function registerIpc(): void {
     docsStore.createDocument({
       title: input?.title ? String(input.title) : undefined,
       markdown: input?.markdown ? String(input.markdown) : undefined,
-      source: 'blank',
+      blocks: Array.isArray(input?.blocks) ? (input.blocks as never) : undefined,
+      citations: Array.isArray(input?.citations) ? (input.citations as never) : undefined,
+      page: input?.page && typeof input.page === 'object' ? (input.page as never) : undefined,
+      template: input?.template && typeof input.template === 'object' ? (input.template as never) : undefined,
+      source:
+        input?.source === 'ai' || input?.source === 'docx' || input?.source === 'template' || input?.source === 'blank'
+          ? input.source
+          : 'blank',
     })
   )
   handle('docs:apply', async (_event, documentId: string, operations: unknown[]) =>
@@ -3513,6 +3630,17 @@ function registerIpc(): void {
     const document = docsStore.importDocx(result.filePaths[0])
     return { canceled: false, document }
   })
+  handle('docs:import-template', async (event, documentId?: string) => {
+    const owner = ownerWindow(event)
+    const result = await dialog.showOpenDialog(owner.window, {
+      title: 'Apply a Word template',
+      properties: ['openFile'],
+      filters: [{ name: 'Word template or document', extensions: ['docx', 'dotx'] }],
+    })
+    if (result.canceled || result.filePaths.length === 0) return { canceled: true }
+    const applied = docsStore.importTemplate(result.filePaths[0], documentId ? String(documentId) : undefined)
+    return { canceled: false, ...applied }
+  })
   handle('docs:export', async (event, payload: { documentId?: string; title?: string }) => {
     const owner = ownerWindow(event)
     const document = docsStore.getDocument(payload?.documentId)
@@ -3530,9 +3658,21 @@ function registerIpc(): void {
   })
   handle('docs:mirror-path', async (_event, documentId: string) => docsStore.getMirrorPath(String(documentId)))
   handle('docs:open-folder', async () => docsStore.openFolder())
-  handle('docs:generate', async (_event, prompt: string, options?: { title?: string }) =>
+  handle('docs:generate', async (_event, prompt: string, options?: { title?: string; documentId?: string; mode?: 'new' | 'edit' }) =>
     generateDocument(String(prompt || ''), options || {})
   )
+  handle('docs:improve-block', async (
+    _event,
+    payload: { documentId?: string; blockId?: string; instruction?: string }
+  ) => {
+    if (!payload?.documentId || !payload?.blockId) throw new Error('Select a block first, then ask AI to improve it.')
+    return improveDocBlock(String(payload.documentId), String(payload.blockId), String(payload.instruction || ''))
+  })
+  handle('docs:save-original', async (_event, documentId: string) => {
+    const savedPath = docsStore.saveToOriginal(String(documentId))
+    if (!savedPath) throw new Error('This document was not opened from a file, so there is no original to overwrite. Use Export instead.')
+    return { canceled: false, path: savedPath }
+  })
 
   // Live collaboration -------------------------------------------------------
   handle('collab:host', async (_event, payload: { kind?: string; documentId?: string }) => {
@@ -3806,11 +3946,12 @@ if (!hasLock) {
     initToolApprovals()
     await initTabs()
     await initExtensions()
-    await aiSystem.getRegistry().initialize()
     installApplicationMenu()
     registerIpc()
     initSafeBrowsing()
     createBrowserWindow()
+    // AI providers (and their health checks) must not delay the window.
+    void aiSystem.getRegistry().initialize().catch((error) => log.error('[AI] Provider init failed:', error))
     // Restore the Google-account preset in the background. This is a single
     // same-session request; it silently no-ops when nobody is signed in.
     void checkGoogleAccounts({ quiet: true })
@@ -3875,6 +4016,7 @@ if (!hasLock) {
             await ses.clearCache().catch(() => undefined)
           }
         }
+        docsStore.flushPending()
         await aiSystem.shutdown()
         contextService.dispose()
         shutdownSecurity()

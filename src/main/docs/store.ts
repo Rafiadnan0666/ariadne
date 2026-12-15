@@ -5,8 +5,11 @@ import { app, shell } from 'electron'
 import { log } from '../safe-logger'
 import {
   DocBlock,
+  DocCitation,
   DocDocument,
   DocOperation,
+  DocPageSetup,
+  DocTemplate,
   DocsState,
   applyDocOperations,
   createDocBlock,
@@ -14,7 +17,7 @@ import {
   markdownToDocBlocks,
   sanitizeDocDocument,
 } from '../../shared/docs'
-import { readDocx, writeDocModel } from './docx-io'
+import { extractDocxTemplate, readDocx, writeDocModel } from './docx-io'
 
 function deepClone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
@@ -32,6 +35,7 @@ class DocsStore {
   private state: DocsState = { documents: [], activeDocumentId: null }
   private loaded = false
   private saveTimer: NodeJS.Timeout | null = null
+  private broadcastTimer: NodeJS.Timeout | null = null
   onChange: (() => void) | null = null
   onRemoteUpdate: ((document: DocDocument) => void) | null = null
 
@@ -130,8 +134,7 @@ class DocsStore {
     this.saveTimer.unref?.()
   }
 
-  private changed(): void {
-    this.schedulePersist()
+  private notifyChange(): void {
     try {
       this.onChange?.()
     } catch (error) {
@@ -139,9 +142,55 @@ class DocsStore {
     }
   }
 
+  private changed(): void {
+    this.schedulePersist()
+    // Coalesce bursts (typing, agent tool batches) into one broadcast of the
+    // full state per 150ms instead of deep-cloning every document per op.
+    // Direct IPC callers still get their fresh document synchronously.
+    if (this.broadcastTimer) clearTimeout(this.broadcastTimer)
+    this.broadcastTimer = setTimeout(() => {
+      this.broadcastTimer = null
+      this.notifyChange()
+    }, 150)
+    this.broadcastTimer.unref?.()
+  }
+
+  /** Flush pending persist + broadcast timers (called on quit). */
+  flushPending(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer)
+      this.saveTimer = null
+    }
+    const hadBroadcast = this.broadcastTimer !== null
+    if (this.broadcastTimer) {
+      clearTimeout(this.broadcastTimer)
+      this.broadcastTimer = null
+    }
+    try {
+      this.persistNow()
+    } catch {
+      // persistNow already logs; never block shutdown.
+    }
+    if (hadBroadcast) this.notifyChange()
+  }
+
   private writeMirror(document: DocDocument): string {
-    const file = path.join(this.getDir(), `${safeFilename(document.title)}-${document.id.slice(-6)}.docx`)
+    const suffix = `-${document.id.slice(-6)}.docx`
+    const file = path.join(this.getDir(), `${safeFilename(document.title)}${suffix}`)
     writeDocModel(file, document)
+    try {
+      const dir = this.getDir()
+      for (const entry of fs.readdirSync(dir)) {
+        if (entry === path.basename(file) || !entry.endsWith(suffix)) continue
+        try {
+          fs.unlinkSync(path.join(dir, entry))
+        } catch {
+          // A locked old mirror should not stop the new one being saved.
+        }
+      }
+    } catch {
+      // Listing the mirror folder is best-effort.
+    }
     return file
   }
 
@@ -166,6 +215,9 @@ class DocsStore {
     markdown?: string
     blocks?: Array<Partial<DocBlock>>
     source?: DocDocument['source']
+    template?: Partial<DocTemplate> | null
+    citations?: Array<Partial<DocCitation>>
+    page?: Partial<DocPageSetup>
   } = {}): DocDocument {
     this.ensureLoaded()
     const title = String(input.title || 'Untitled document').slice(0, 200)
@@ -175,11 +227,41 @@ class DocsStore {
         : input.markdown
           ? [{ type: 'title', html: title } as Partial<DocBlock>, ...markdownToDocBlocks(input.markdown)]
           : undefined
-    const document = createDocDocument(title, { blocks, source: input.source || 'blank' })
+    const document = createDocDocument(title, {
+      blocks,
+      source: input.source || 'blank',
+      template: input.template,
+      citations: input.citations,
+      page: input.page,
+    })
     this.state.documents.unshift(document)
     this.state.activeDocumentId = document.id
     this.changed()
     return deepClone(document)
+  }
+
+  /** Apply an uploaded Word template's formatting to a document. */
+  applyTemplate(documentId: string | undefined, template: Partial<DocTemplate> | null): DocDocument | null {
+    this.ensureLoaded()
+    const id = documentId || this.state.activeDocumentId
+    if (!id) return null
+    return this.applyOperations(id, [{ op: 'template', template }])
+  }
+
+  /** Extract formatting from a .docx file and apply it to the active document. */
+  importTemplate(filePath: string, documentId?: string): { template: DocTemplate; document: DocDocument } {
+    this.ensureLoaded()
+    const template = extractDocxTemplate(filePath)
+    let active = (documentId && this.getDocument(documentId)) || this.getActiveDocument()
+    if (!active) {
+      active = this.createDocument({
+        title: path.basename(filePath, path.extname(filePath)) || 'Untitled document',
+        source: 'template',
+      })
+    }
+    const document = this.applyOperations(active.id, [{ op: 'template', template }])
+    if (!document) throw new Error('Could not apply the template')
+    return { template, document }
   }
 
   applyOperations(documentId: string, operations: DocOperation[]): DocDocument | null {
@@ -267,8 +349,25 @@ class DocsStore {
     return deepClone(copy)
   }
 
+  /** Overwrite the file this document was imported from (null when it has none). */
+  saveToOriginal(documentId: string): string | null {
+    this.ensureLoaded()
+    const document = this.state.documents.find((entry) => entry.id === documentId)
+    if (!document?.originalPath) return null
+    writeDocModel(document.originalPath, document)
+    return document.originalPath
+  }
+
   importDocx(filePath: string): DocDocument {
     this.ensureLoaded()
+    // Re-opening a file that is already loaded focuses the existing copy
+    // instead of minting a duplicate document for the same source file.
+    const existing = this.state.documents.find((entry) => entry.originalPath === filePath)
+    if (existing) {
+      this.state.activeDocumentId = existing.id
+      this.changed()
+      return deepClone(existing)
+    }
     const imported = readDocx(filePath)
     imported.id = `doc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
     imported.title = imported.title || path.basename(filePath, path.extname(filePath))

@@ -67,7 +67,7 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
       try {
         socket.close()
       } catch {
-        // Already closed.
+
       }
     }
   }, [])
@@ -78,7 +78,7 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
       try {
         await window.electronAPI.collab.stop()
       } catch {
-        // The host may have already stopped from another window.
+
       }
     }
     setSession(null)
@@ -151,7 +151,7 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
         try {
           window.localStorage.setItem('ariadne.studio.name', name)
         } catch {
-          // Private mode or storage denied: a generated name is fine.
+   
         }
       }
       await stop()
@@ -280,7 +280,7 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
     try {
       socket.send(JSON.stringify({ type: 'patch', payload: document, revision: document.revision }))
     } catch {
-      // The socket will report its own error.
+     
     }
   }, [document, session, hosting])
 
@@ -312,9 +312,7 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
   useEffect(() => {
     return () => {
       closeSocket()
-      // Do not call stop() here: React strict-mode double mounts would kill a
-      // freshly started host session. The main process closes it on quit or
-      // when the user explicitly stops sharing.
+  
     }
   }, [closeSocket])
 
@@ -330,7 +328,7 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
       try {
         socket.send(JSON.stringify({ type: 'cursor', x, y }))
       } catch {
-        // Ignore transient socket failures.
+        
       }
     },
     [session, hosting]

@@ -99,21 +99,22 @@ export class AISystem {
     const hasEnabledProvider = this.config.providers.some(p => p.enabled);
     if (!hasEnabledProvider) {
       const detected = await autoDetectProviders();
-      for (const config of detected) {
+      await Promise.all(detected.map(async (config) => {
         try {
           await this.registry.addProvider(config);
           this.config.providers.push(config);
         } catch (e) {
           log.error(`[AI] Failed to add auto-detected provider ${config.id}:`, e);
         }
-      }
+      }));
       if (detected.length > 0) {
         this.saveConfig(this.config);
       }
     }
 
-    for (const providerConfig of this.config.providers) {
-      if (providerConfig.enabled) {
+    await Promise.all(this.config.providers
+      .filter((providerConfig) => providerConfig.enabled)
+      .map(async (providerConfig) => {
         try {
           const existing = this.registry.getConfig(providerConfig.id);
           if (!existing) {
@@ -122,16 +123,17 @@ export class AISystem {
         } catch (e) {
           log.error(`[AI] Failed to register ${providerConfig.id}:`, e);
         }
-      }
-    }
+      }));
     // Sync model slots
     for (const [slot, modelId] of Object.entries(this.config.modelSlots)) {
       if (modelId) {
         this.registry.setModelSlot(slot as ModelSlot, modelId);
       }
     }
-    // Detect model capabilities (context window, vision, tools, etc.)
-    await this.registry.detectModelCapabilities();
+    // Detect model capabilities (context window, vision, tools, etc.) in the
+    // background — persisted models are usable immediately, and a dead
+    // endpoint must not stall startup.
+    void this.registry.detectModelCapabilities().catch(() => undefined);
   }
 
   private initializeContext(): void {

@@ -128,8 +128,11 @@ export async function detectOllama(baseUrl = 'http://localhost:11434'): Promise<
 export async function autoDetectProviders(): Promise<ProviderConfig[]> {
   const configs: ProviderConfig[] = [];
 
-  // Check Ollama (highest priority for local)
-  const ollama = await detectOllama();
+  // Probe Ollama and LM Studio concurrently instead of paying both timeouts serially.
+  const [ollama, lmStudio] = await Promise.all([
+    detectOllama(),
+    fetchJson<{ data: Array<{ id: string }> }>('http://localhost:1234/v1/models', 3000),
+  ]);
   if (ollama.available) {
     const models: ModelMetadata[] = (ollama.models || []).map(name => ({
       id: name,
@@ -154,8 +157,7 @@ export async function autoDetectProviders(): Promise<ProviderConfig[]> {
     });
   }
 
-  // Check LM Studio
-  const lmStudio = await fetchJson<{ data: Array<{ id: string }> }>('http://localhost:1234/v1/models', 3000);
+  // Check LM Studio (probed above, concurrently with Ollama)
   if (lmStudio?.data?.length) {
     const models: ModelMetadata[] = lmStudio.data.map(m => ({
       id: m.id,
