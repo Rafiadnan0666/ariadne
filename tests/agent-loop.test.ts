@@ -12,7 +12,11 @@ type FakeTurn = {
 
 function createRegistry(
   turns: FakeTurn[],
-  options: { supportsTools: boolean; maxSteps?: number } = { supportsTools: false }
+  options: {
+    supportsTools: boolean;
+    maxSteps?: number;
+    chatCompletion?: (request: any) => Promise<any>;
+  } = { supportsTools: false }
 ) {
   const registry = new ProviderRegistry();
   const internals = registry as unknown as {
@@ -38,7 +42,8 @@ function createRegistry(
     rotateApiKey: async () => false,
     cancelActiveRequest: () => undefined,
     calculateCost: () => undefined,
-    chatCompletion: async () => {
+    chatCompletion: async (request?: any) => {
+      if (options.chatCompletion) return options.chatCompletion(request);
       const turn = turns.shift() ?? { content: 'Done.' };
       return {
         id: `fake-${Date.now()}`,
@@ -386,4 +391,100 @@ test('duplicate calls are blocked and the loop still finishes', async () => {
   assert.equal(output.toolCalls[0].success, true);
   assert.ok(output.steps.some((step) => /blocked duplicate/i.test(step.content)));
   assert.match(output.text, /first result/i);
+});
+
+async function runWithContext(
+  registry: ProviderRegistry,
+  contextExtra: Record<string, unknown> = {}
+): Promise<string> {
+  const originalLog = console.log;
+  const originalWarn = console.warn;
+  console.log = () => undefined;
+  console.warn = () => undefined;
+  try {
+    const result = await registry.runAgentLoop(
+      { model: 'fake-model', messages: [{ role: 'user', content: 'research this topic' }] },
+      {
+        tabId: 'tab-1',
+        webContentsId: 1,
+        window: null as never,
+        permissions: { ...DEFAULT_AGENT_PERMISSIONS, maxSteps: 5 },
+        requestApproval: async () => true,
+        listTabs: () => [],
+        ...contextExtra,
+      } as never,
+      () => undefined,
+      () => undefined
+    );
+    return String(result.choices[0].message.content ?? '');
+  } finally {
+    console.log = originalLog;
+    console.warn = originalWarn;
+  }
+}
+
+test('agent loop times out a hanging provider gracefully', async () => {
+  const previousTimeout = process.env.ARIADNE_AGENT_TIMEOUT_MS;
+  process.env.ARIADNE_AGENT_TIMEOUT_MS = '80';
+  let calls = 0;
+  let capturedSignal: AbortSignal | undefined;
+  const { registry } = createRegistry([], {
+    supportsTools: true,
+    chatCompletion: (request) => {
+      calls++;
+      capturedSignal = request?.signal;
+      return new Promise(() => undefined);
+    },
+  });
+
+  const started = Date.now();
+  try {
+    const text = await runWithContext(registry);
+    assert.match(text, /time limit/i);
+  } finally {
+    if (previousTimeout === undefined) delete process.env.ARIADNE_AGENT_TIMEOUT_MS;
+    else process.env.ARIADNE_AGENT_TIMEOUT_MS = previousTimeout;
+  }
+  assert.ok(Date.now() - started < 2000, 'hanging provider should be cut off promptly');
+  assert.equal(calls, 1);
+  assert.equal(capturedSignal?.aborted, true);
+});
+
+test('agent loop stops a hanging provider when its abort signal fires', async () => {
+  let calls = 0;
+  let capturedSignal: AbortSignal | undefined;
+  const controller = new AbortController();
+  const { registry } = createRegistry([], {
+    supportsTools: true,
+    chatCompletion: (request) => {
+      calls++;
+      capturedSignal = request?.signal;
+      return new Promise(() => undefined);
+    },
+  });
+
+  const timer = setTimeout(() => controller.abort(), 30);
+  try {
+    const text = await runWithContext(registry, { signal: controller.signal });
+    assert.match(text, /stopped/i);
+  } finally {
+    clearTimeout(timer);
+  }
+  assert.equal(calls, 1);
+  assert.equal(capturedSignal?.aborted, true);
+});
+
+test('agent loop treats CANCELLED as final instead of retrying', async () => {
+  let calls = 0;
+  const { registry } = createRegistry([], {
+    supportsTools: true,
+    chatCompletion: async () => {
+      calls++;
+      throw new Error('CANCELLED');
+    },
+  });
+
+  const text = await runWithContext(registry);
+  assert.match(text, /stopped/i);
+  assert.equal(calls, 1);
 });

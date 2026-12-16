@@ -1,11 +1,13 @@
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
-import { app } from 'electron'
+import { app, BrowserWindow } from 'electron'
 import { log } from '../safe-logger'
 import {
   DesignDocument,
+  DesignNode,
   DesignOperation,
+  DesignPage,
   DesignState,
   applyDesignOperations,
   buildDesignTemplate,
@@ -317,6 +319,203 @@ class DesignStore {
     this.changed()
     return deepClone(copy)
   }
+
+  /** Export a design document to PNG, JPG or PDF via an offscreen renderer. */
+  async exportDesign(
+    documentId: string,
+    format: 'png' | 'jpg' | 'pdf' = 'png',
+    options: { scale?: number; pageId?: string } = {}
+  ): Promise<{ path: string; format: 'png' | 'jpg' | 'pdf'; title: string }> {
+    const document = this.getDocument(documentId)
+    if (!document) throw new Error(`Design document ${documentId} not found`)
+
+    const page = options.pageId
+      ? document.pages.find((p) => p.id === options.pageId)
+      : document.pages.find((p) => p.id === document.activePageId) || document.pages[0]
+    if (!page) throw new Error('No page to export')
+
+    const downloads = app.getPath('downloads')
+    const baseName = `${document.title.replace(/[^a-z0-9]+/gi, '-').slice(0, 80)}-${Date.now()}`
+    const ext = format === 'pdf' ? 'pdf' : format
+    const filePath = path.join(downloads, `${baseName}.${ext}`)
+
+    const scale = Math.max(1, Math.min(4, Number(options.scale) || 2))
+    const widthPx = Math.max(1, Math.round(document.width * scale))
+    const heightPx = Math.max(1, Math.round(document.height * scale))
+    const html = buildDesignExportHtml(document, page, scale)
+    const tempPath = path.join(this.getDir(), `export-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.html`)
+    fs.writeFileSync(tempPath, html, 'utf-8')
+
+    const win = new BrowserWindow({
+      show: false,
+      width: widthPx,
+      height: heightPx,
+      useContentSize: true,
+      webPreferences: {
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        backgroundThrottling: false,
+        offscreen: true,
+      },
+    })
+
+    try {
+      await win.loadFile(tempPath)
+      // Wait for images to load
+      await win.webContents.executeJavaScript(`
+        new Promise((resolve) => {
+          const images = Array.from(document.images);
+          if (images.length === 0) return resolve();
+          Promise.all(images.map((img) => img.complete ? Promise.resolve() : new Promise((r) => { img.onload = r; img.onerror = r; }))).then(resolve);
+        })
+      `)
+
+      if (format === 'pdf') {
+        // Electron printToPDF pageSize is in inches (CSS 96px/in).
+        const pdf = await win.webContents.printToPDF({
+          printBackground: true,
+          pageSize: {
+            width: Math.max(1, document.width / 96),
+            height: Math.max(1, document.height / 96),
+          },
+          margins: { top: 0, bottom: 0, left: 0, right: 0 },
+          generateTaggedPDF: false,
+        })
+        fs.writeFileSync(filePath, pdf)
+      } else {
+        const image = await win.webContents.capturePage({ x: 0, y: 0, width: widthPx, height: heightPx })
+        const buffer = format === 'jpg' ? image.toJPEG(90) : image.toPNG()
+        fs.writeFileSync(filePath, buffer)
+      }
+      return { path: filePath, format, title: document.title }
+    } finally {
+      if (!win.isDestroyed()) win.destroy()
+      try {
+        fs.unlinkSync(tempPath)
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+}
+
+function safeCssValue(value: string | undefined, fallback: string): string {
+  const cleaned = String(value ?? '').replace(/[;"'<>\\]/g, '').trim()
+  return cleaned || fallback
+}
+
+function safeImageSrc(src: string | undefined): string {
+  const raw = String(src ?? '').trim()
+  if (/^(https?:\/\/|data:image\/)/i.test(raw)) return escapeHtml(raw)
+  return ''
+}
+
+/** Build a self-contained HTML page that renders a design page for export. */
+function buildDesignExportHtml(document: DesignDocument, page: DesignPage, scale: number): string {
+  const background = safeCssValue(page.background, '#101116')
+  const layersHtml = page.nodes
+    .filter((node) => node.visible && node.opacity > 0)
+    .map((node) => `<div class="node-wrap" style="${nodeToCss(node)}">${nodeContent(node)}</div>`)
+    .join('')
+
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: ${document.width * scale}px; height: ${document.height * scale}px; overflow: hidden; background: ${background}; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+  .design-export { position: relative; width: ${document.width}px; height: ${document.height}px; transform: scale(${scale}); transform-origin: top left; background: ${background}; }
+  .node-wrap { position: absolute; box-sizing: border-box; }
+  .node { position: absolute; inset: 0; width: 100%; height: 100%; box-sizing: border-box; }
+  .node-text { white-space: pre-wrap; word-break: break-word; overflow: hidden; }
+  .node-image { width: 100%; height: 100%; display: block; }
+  @page { size: ${document.width}px ${document.height}px; margin: 0; }
+  @media print {
+    html, body { width: ${document.width}px; height: ${document.height}px; }
+    .design-export { transform: none; }
+  }
+</style>
+</head>
+<body>
+<div class="design-export">${layersHtml}</div>
+</body>
+</html>`
+}
+
+function nodeToCss(node: DesignNode): string {
+  const parts = [
+    `left: ${node.x}px`,
+    `top: ${node.y}px`,
+    `width: ${node.width}px`,
+    `height: ${node.height}px`,
+  ]
+  if (node.rotation) parts.push(`transform: rotate(${node.rotation}deg)`, 'transform-origin: center center')
+  if (node.opacity < 1) parts.push(`opacity: ${node.opacity}`)
+  if (node.shadow) {
+    parts.push(
+      `box-shadow: ${node.shadow.x}px ${node.shadow.y}px ${node.shadow.blur}px ${node.shadow.spread}px ${safeCssValue(node.shadow.color, 'rgba(0,0,0,0.3)')}`
+    )
+  }
+  if (node.radius > 0) parts.push(`border-radius: ${node.radius}px`)
+  return parts.join('; ')
+}
+
+function nodeContent(node: DesignNode): string {
+  const border =
+    node.stroke && node.stroke !== 'transparent' && node.strokeWidth > 0
+      ? `border: ${node.strokeWidth}px solid ${safeCssValue(node.stroke, 'transparent')};`
+      : ''
+  const radius = node.radius > 0 ? `border-radius: ${node.radius}px;` : ''
+  switch (node.type) {
+    case 'rect':
+    case 'frame': {
+      const bg = node.fill && node.fill !== 'transparent' ? `background: ${safeCssValue(node.fill, 'transparent')};` : ''
+      return bg || border ? `<div class="node" style="${bg} ${border} ${radius}"></div>` : ''
+    }
+    case 'ellipse': {
+      const bg = `background: ${safeCssValue(node.fill && node.fill !== 'transparent' ? node.fill : '#7aa2f7', '#7aa2f7')};`
+      return `<div class="node" style="${bg} border-radius: 50%; ${border}"></div>`
+    }
+    case 'line':
+      return `<div class="node" style="height: ${Math.max(1, node.strokeWidth || 1)}px; background: ${safeCssValue(node.stroke && node.stroke !== 'transparent' ? node.stroke : '#7aa2f7', '#7aa2f7')};"></div>`
+    case 'text': {
+      const bg = node.fill && node.fill !== 'transparent' ? `background: ${safeCssValue(node.fill, 'transparent')};` : ''
+      const textStyle = [
+        bg,
+        border,
+        radius,
+        `font-size: ${node.fontSize ?? 14}px`,
+        `font-weight: ${node.fontWeight ?? 400}`,
+        `line-height: ${node.lineHeight ?? 1.4}`,
+        `letter-spacing: ${node.letterSpacing ?? 0}px`,
+        `text-align: ${node.textAlign ?? 'left'}`,
+        `color: ${safeCssValue(node.color, '#ffffff')}`,
+        node.fontFamily ? `font-family: ${safeCssValue(node.fontFamily, 'sans-serif')}` : '',
+      ]
+        .filter(Boolean)
+        .join('; ')
+      return `<div class="node node-text" style="${textStyle}">${escapeHtml(node.text || '')}</div>`
+    }
+    case 'image': {
+      const src = safeImageSrc(node.src)
+      return src
+        ? `<img class="node node-image" src="${src}" alt="" style="object-fit: ${node.objectFit ?? 'cover'}; ${radius}">`
+        : ''
+    }
+    default:
+      return ''
+  }
+}
+
+function escapeHtml(input: string): string {
+  return String(input)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }
 
 export const designStore = new DesignStore()

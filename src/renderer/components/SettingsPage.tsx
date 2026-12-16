@@ -1387,6 +1387,24 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                             Apply
                           </button>
                           <button
+                            className="secondary-btn small"
+                            onClick={async () => {
+                              setStatus(null)
+                              try {
+                                const result = await window.electronAPI.accounts.createProfileWindow(profile.email)
+                                if (result.success) {
+                                  setStatus({ kind: 'success', text: `Opened new window for ${profile.email}.` })
+                                } else {
+                                  setStatus({ kind: 'error', text: result.error || 'Could not open profile window.' })
+                                }
+                              } catch (error) {
+                                setStatus({ kind: 'error', text: String(error) })
+                              }
+                            }}
+                          >
+                            Open window
+                          </button>
+                          <button
                             className="secondary-btn small danger"
                             onClick={async () => {
                               if (!window.confirm(`Forget the saved profile for ${profile.email}?`)) return

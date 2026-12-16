@@ -6,6 +6,7 @@ import * as path from 'path'
 import {
   applyDesignOperations,
   breakdownToNodes,
+  buildDesignTemplate,
   createDesignDocument,
   extractJsonValue,
 } from '../src/shared/design'
@@ -20,6 +21,7 @@ import {
   formatDocCitation,
   htmlToPlainText,
   markdownToDocBlocks,
+  numberedListIndex,
   removeCitationMarker,
   sanitizeDocDocument,
   sanitizeDocHtml,
@@ -102,7 +104,130 @@ test('htmlToDesign converts a page into editable layers', () => {
   assert.ok(result.document.width >= 240)
 })
 
+function assertNodesInside(
+  nodes: Array<{ name?: string; x?: number; y?: number; width?: number; height?: number; text?: string }>,
+  width: number,
+  height: number,
+  label: string
+) {
+  for (const node of nodes) {
+    const x = node.x ?? 0
+    const y = node.y ?? 0
+    const w = node.width ?? 0
+    const h = node.height ?? 0
+    assert.ok(x >= -0.5, `${label}: ${node.name || node.text} starts left of 0 (${x})`)
+    assert.ok(y >= -0.5, `${label}: ${node.name || node.text} starts above 0 (${y})`)
+    assert.ok(x + w <= width + 0.5, `${label}: ${node.name || node.text} overflows right (${x + w} > ${width})`)
+    assert.ok(y + h <= height + 0.5, `${label}: ${node.name || node.text} overflows bottom (${y + h} > ${height})`)
+  }
+}
+
+function rectsOverlap(
+  a: { x?: number; y?: number; width?: number; height?: number },
+  b: { x?: number; y?: number; width?: number; height?: number }
+): boolean {
+  const ax = a.x ?? 0
+  const ay = a.y ?? 0
+  const bx = b.x ?? 0
+  const by = b.y ?? 0
+  return ax < bx + (b.width ?? 0) && ax + (a.width ?? 0) > bx && ay < by + (b.height ?? 0) && ay + (a.height ?? 0) > by
+}
+
+test('local design templates fit desktop, square and mobile presets', () => {
+  const prompts = [
+    'A calm analytics dashboard for a climate startup, dark mode, one accent colour',
+    'Simple pricing for a design tool with three plans',
+    'A portfolio for an independent design studio',
+    'A polished product landing page for a local canvas app',
+    'A mobile app screen for daily habits',
+  ]
+  const sizes: Array<[number, number]> = [
+    [1440, 1024],
+    [1080, 1080],
+    [390, 844],
+  ]
+  for (const prompt of prompts) {
+    for (const [width, height] of sizes) {
+      const built = buildDesignTemplate(prompt, { width, height })
+      assert.equal(built.width, width)
+      assert.equal(built.height, height)
+      assert.ok(built.nodes.length > 10, `template for "${prompt}" at ${width}x${height} should have layers`)
+      assertNodesInside(built.nodes, width, height, `${built.kind} ${width}x${height}`)
+    }
+  }
+})
+
+test('dashboard template uses a dashboard topbar and non-overlapping cards', () => {
+  for (const [width, height] of [
+    [1440, 1024],
+    [1080, 1080],
+  ] as Array<[number, number]>) {
+    const built = buildDesignTemplate('A calm analytics dashboard for Northstar', { width, height })
+    assert.equal(built.kind, 'dashboard')
+    assert.ok(built.nodes.some((node) => node.text === 'Northstar'))
+    assert.ok(
+      !built.nodes.some((node) => node.text?.includes('Product     Pricing')),
+      'dashboard must not show generic marketing navigation'
+    )
+    assert.ok(!built.nodes.some((node) => node.text === 'Get started'))
+    assert.ok(!built.nodes.some((node) => node.name === 'Nav CTA'))
+
+    const cards = built.nodes.filter((node) => /card$/.test(node.name || '') && node.type === 'rect')
+    for (let i = 0; i < cards.length; i++) {
+      for (let j = i + 1; j < cards.length; j++) {
+        assert.ok(
+          !rectsOverlap(cards[i], cards[j]),
+          `${cards[i].name} overlaps ${cards[j].name} at ${width}x${height}`
+        )
+      }
+    }
+  }
+})
+
+test('template brand names come from the prompt', () => {
+  const cases: Array<[string, string]> = [
+    ['A calm analytics dashboard for the climate startup Northstar', 'Northstar'],
+    ['A polished product landing page for a local canvas app called Canvasly', 'Canvasly'],
+    ['A simple portfolio for an independent design studio named Fieldnote', 'Fieldnote'],
+    ['A landing page for "Moss & Co" with pricing', 'Moss & Co'],
+  ]
+  for (const [prompt, expected] of cases) {
+    const built = buildDesignTemplate(prompt, { width: 1440, height: 1024 })
+    assert.ok(
+      built.nodes.some((node) => node.text === expected),
+      `expected "${expected}" in template for "${prompt}"`
+    )
+    assert.ok(
+      !built.nodes.some((node) => node.text === 'Local' || node.text === 'Climate'),
+      `unexpected filler brand for "${prompt}"`
+    )
+  }
+})
+
+test('mobile layout stays a phone screen even on a desktop artboard', () => {
+  const built = buildDesignTemplate('A mobile app screen for a banking app', { width: 1440, height: 1024 })
+  assert.equal(built.kind, 'mobile')
+  assertNodesInside(built.nodes, 1440, 1024, 'centred phone')
+  const phone = built.nodes.find((node) => node.name === 'Screen')!
+  assert.ok((phone.width ?? 0) <= 390.5, 'phone mock-up is not stretched across the artboard')
+  assert.ok((phone.x ?? 0) > 400, 'phone mock-up is centred horizontally')
+})
+
 /* -------------------------------------------------------------------- docs -- */
+
+test('numberedListIndex counts within each contiguous numbered run', () => {
+  const blocks = ['paragraph', 'number', 'number', 'bullet', 'number', 'number', 'number', 'paragraph'].map(
+    (type) => ({ type }) as { type: 'paragraph' | 'number' | 'bullet' }
+  )
+  assert.equal(numberedListIndex(blocks, 0), -1)
+  assert.equal(numberedListIndex(blocks, 1), 0)
+  assert.equal(numberedListIndex(blocks, 2), 1)
+  assert.equal(numberedListIndex(blocks, 3), -1)
+  assert.equal(numberedListIndex(blocks, 4), 0)
+  assert.equal(numberedListIndex(blocks, 5), 1)
+  assert.equal(numberedListIndex(blocks, 6), 2)
+  assert.equal(numberedListIndex(blocks, 7), -1)
+})
 
 test('markdownToDocBlocks converts headings, lists, quotes and tables', () => {
   const blocks = markdownToDocBlocks(`# Quarterly review

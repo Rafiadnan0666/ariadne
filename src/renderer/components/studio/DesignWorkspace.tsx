@@ -669,6 +669,12 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   const selectedNode = selectedNodes.length === 1 ? selectedNodes[0] : null
   const layerCount = page?.nodes.length || 0
 
+  // With no design open, target "New design" instead of showing a disabled
+  // "This page" segment as active.
+  useEffect(() => {
+    if (!loading && !doc && aiMode !== 'new') setAiMode('new')
+  }, [loading, doc, aiMode])
+
   useEffect(() => {
     let cancelled = false
     void (async () => {
@@ -1202,7 +1208,10 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     async (id: string) => {
       flushInspector()
       const found = state?.documents.find((entry) => entry.id === id)
-      if (found) setDoc(found)
+      if (found) {
+        setDoc(found)
+        setAiMode('edit')
+      }
       setSelected([])
       setEditingId(null)
       try {
@@ -1224,6 +1233,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       })
       if (created) {
         setDoc(created)
+        setAiMode('edit')
         setSelected([])
       }
     } catch (error) {
@@ -1437,11 +1447,11 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       const clean = instruction.trim()
       if (!current) {
         notify('Open a design first.', 'warning')
-        return
+        return false
       }
       if (!clean) {
         notify('Describe the change: “make the cards rounder and the accent calmer”…', 'warning')
-        return
+        return false
       }
       setBusy('ai')
       try {
@@ -1459,9 +1469,10 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           setDoc(result.document)
         }
         notify(`Applied ${result.applied} AI edit${result.applied === 1 ? '' : 's'} to this page — no new design created.`, 'success')
-        setInspectorTab('design')
+        return true
       } catch (error) {
         notify(error instanceof Error ? error.message : String(error), 'error')
+        return false
       } finally {
         setBusy(null)
       }
@@ -1508,7 +1519,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         notify('Open a design first — or switch to “New design”.', 'warning')
         return
       }
-      await reviseSelected(cleanPrompt)
+      if (await reviseSelected(cleanPrompt)) setPrompt('')
       return
     }
     if (!cleanPrompt) {
@@ -1543,7 +1554,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           result.engine === 'ai' ? 'success' : 'info'
         )
         setSelected([])
-        setInspectorTab('design')
+        setPrompt('')
         return
       }
       const result = await window.electronAPI.design.generate(cleanPrompt, {
@@ -1559,7 +1570,9 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         result.engine === 'ai' ? 'success' : 'info'
       )
       setSelected([])
-      setInspectorTab('design')
+      // Next prompt edits the fresh canvas instead of minting another design.
+      setPrompt('')
+      setAiMode('edit')
     } catch (error) {
       notify(error instanceof Error ? error.message : String(error), 'error')
     } finally {
@@ -2370,6 +2383,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
             placeholder="Untitled design"
             spellCheck={false}
             aria-label="Design title"
+            title={titleDraft || 'Untitled design'}
           />
           <span className="studio-title-meta">
             {doc ? `${doc.width} × ${doc.height}` : 'No design'} {page ? `· ${page.name}` : ''}

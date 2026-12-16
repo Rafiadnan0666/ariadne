@@ -11,8 +11,10 @@ import { docsStore } from '../docs/store';
 import { designOutline } from '../../shared/design';
 import { docOutline, docWordCount } from '../../shared/docs';
 import { writeDocModel } from '../docs/docx-io';
+import { writePptxFromDesign, writePptxFromDoc } from '../docs/pptx-io';
 import { personalityVault } from '../personality/vault';
 import type { SwarmEvent } from './swarm';
+import { isSearchEngineHost, rankSearchResults, isChallengePage } from './search-results';
 
 export interface AgentTabInfo {
   id: string;
@@ -53,7 +55,7 @@ export interface AgentToolContext {
   getTabContents?: (tabId: string) => Electron.WebContents | null;
   listTabs?: () => AgentTabInfo[];
   /** Open real browser tabs and resolve once their first load settles. */
-  openTabs?: (urls: string[], options: { background: boolean }) => Promise<AgentTabInfo[]>;
+  openTabs?: (urls: string[], options: { background: boolean; waitTimeoutMs?: number }) => Promise<AgentTabInfo[]>;
   switchTab?: (tabId: string) => Promise<boolean>;
   waitForTab?: (tabId: string, timeoutMs: number) => Promise<boolean>;
   /** Ask the user (via the renderer) to approve a mutating action. */
@@ -74,6 +76,10 @@ export interface AgentToolContext {
     templateDocumentId?: string;
     templatePath?: string;
   }) => Promise<{ path: string; format: 'docx' | 'html' | 'pdf'; title: string }>;
+  /** Cancellation signal for the current agent run (Stop button / window closed). */
+  signal?: AbortSignal;
+  /** Absolute epoch ms deadline shared by the run and its swarm sub-agents. */
+  deadlineAt?: number;
   /** Active model for the current run (used by swarm sub-agents). */
   activeModelId?: string;
   /** Restrict tools available inside a swarm sub-agent. */
@@ -96,7 +102,7 @@ export interface ToolResult {
 }
 
 /** Tools that change the page, navigate, open tabs or export files require user approval. */
-export const AGENT_APPROVAL_TOOLS = new Set(['navigate', 'search', 'research', 'open_tabs', 'click', 'type', 'select', 'check', 'uncheck', 'submit', 'fileUpload', 'export_document', 'docs_export']);
+export const AGENT_APPROVAL_TOOLS = new Set(['navigate', 'search', 'research', 'open_tabs', 'click', 'type', 'select', 'check', 'uncheck', 'submit', 'fileUpload', 'export_document', 'docs_export', 'design_export']);
 
 /** Tools that do not need a live page (research workspace + tab management). */
 const LOCAL_TOOLS = new Set([
@@ -116,6 +122,7 @@ const LOCAL_TOOLS = new Set([
   'design_create',
   'design_apply',
   'design_from_html',
+  'design_export',
   'docs_list',
   'docs_read',
   'docs_create',
@@ -129,6 +136,7 @@ const LOCAL_TOOLS = new Set([
 ]);
 
 const NAV_TIMEOUT_MS = 30000;
+const SEARCH_NAV_TIMEOUT_MS = 15000;
 const SCRIPT_TIMEOUT_MS = 15000;
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -818,6 +826,8 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
       return `Edit design ${String(args.documentId ?? 'active')} (${Array.isArray(args.operations) ? args.operations.length : 0} operations)`;
     case 'design_from_html':
       return `Turn HTML into a design "${String(args.title ?? 'HTML import')}"`;
+    case 'design_export':
+      return `Export design ${String(args.documentId ?? 'active')} as ${String(args.format ?? 'png').toUpperCase()}`;
     case 'docs_create':
       return `Create document "${String(args.title ?? 'Untitled document')}"`;
     case 'docs_edit':
@@ -825,7 +835,7 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
     case 'docs_apply_template':
       return `Apply Word template ${String(args.filePath ?? '')} to document ${String(args.documentId ?? 'active')}`;
     case 'docs_export':
-      return `Export document "${String(args.title ?? args.documentId ?? 'active')}" as DOCX`;
+      return `Export document "${String(args.title ?? args.documentId ?? 'active')}" as ${String(args.format ?? 'docx').toUpperCase()}`;
     default:
       return toolName;
   }
@@ -1450,6 +1460,23 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   {
     type: 'function',
     function: {
+      name: 'design_export',
+      description:
+        'Export a design canvas to a real PNG, JPG, PDF or editable PPTX file in Downloads. Only use when the user asks for an exported file. Requires approval.',
+      parameters: {
+        type: 'object',
+        properties: {
+          documentId: { type: 'string', description: 'Design id; defaults to the active design' },
+          format: { type: 'string', enum: ['png', 'jpg', 'pdf', 'pptx'], description: 'Export format (default png)' },
+          scale: { type: 'number', description: 'Raster scale for PNG/JPG (1–4, default 2)' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'docs_list',
       description: 'List editable Word documents in Ariadne Documents with ids, word counts and revision. Safe.',
       parameters: { type: 'object', properties: {}, required: [] },
@@ -1529,12 +1556,13 @@ export const AGENT_TOOLS: ToolDefinition[] = [
     function: {
       name: 'docs_export',
       description:
-        'Write the current editable document to a real .docx file in Downloads. Only use when the user asks for a file. Requires approval.',
+        'Write the current editable document to a real .docx or .pptx slide deck file in Downloads. Only use when the user asks for a file. Requires approval.',
       parameters: {
         type: 'object',
         properties: {
           documentId: { type: 'string', description: 'Document id; defaults to the active document' },
           title: { type: 'string', description: 'Optional file title' },
+          format: { type: 'string', enum: ['docx', 'pptx'], description: 'File format (default docx)' },
         },
         required: [],
       },
@@ -1582,12 +1610,25 @@ function resolveTargetUrl(raw: string, engine = 'google'): string {
   return prefix + encodeURIComponent(raw);
 }
 
-async function navigateTo(wc: Electron.WebContents, url: string): Promise<ToolResult> {
+async function navigateTo(
+  wc: Electron.WebContents,
+  url: string,
+  timeoutMs: number = NAV_TIMEOUT_MS
+): Promise<ToolResult> {
   try {
-    await withTimeout(wc.loadURL(url), NAV_TIMEOUT_MS, 'Navigation');
+    await withTimeout(wc.loadURL(url), timeoutMs, 'Navigation');
   } catch (error) {
     const message = describeError(error);
-    if (!/ERR_ABORTED|ERR_FAILED \(-3\)/.test(message) && !wc.getURL()) {
+    if (/timed out/i.test(message)) {
+      try {
+        wc.stop();
+      } catch {
+        // The tab may already be gone.
+      }
+      return { success: false, error: `Navigation failed: ${message}` };
+    }
+    const ignored = /ERR_ABORTED|ERR_FAILED \(-3\)/.test(message);
+    if (!ignored || !wc.getURL()) {
       return { success: false, error: `Navigation failed: ${message}` };
     }
   }
@@ -1609,6 +1650,51 @@ interface ScrapedSearchResult {
   score?: number;
 }
 
+interface SearchAttempt {
+  engine: string;
+  url: string;
+}
+
+/**
+ * Candidate search URLs in fallback order. A blocked/timed-out primary engine
+ * (consent wall, captcha, regional block) should not leave the agent with zero
+ * results, so try a small chain of engines that answer plain HTTP/Electron
+ * loads before giving up.
+ */
+function buildSearchAttempts(query: string, engine: string): SearchAttempt[] {
+  const requested = String(engine || 'google').toLowerCase();
+  const primaryEngine = requested in SEARCH_URLS ? requested : 'google';
+  const encoded = encodeURIComponent(query);
+  const attempts: SearchAttempt[] = [
+    { engine: primaryEngine, url: resolveTargetUrl(query, primaryEngine) },
+  ];
+  const add = (entry: SearchAttempt) => {
+    if (!attempts.some((existing) => existing.url === entry.url)) attempts.push(entry);
+  };
+  const ddgHtml: SearchAttempt = {
+    engine: 'duckduckgo-html',
+    url: `https://html.duckduckgo.com/html/?q=${encoded}`,
+  };
+  const bing: SearchAttempt = {
+    engine: 'bing',
+    url: `https://www.bing.com/search?q=${encoded}`,
+  };
+  const ddgLite: SearchAttempt = {
+    engine: 'duckduckgo-lite',
+    url: `https://lite.duckduckgo.com/lite/?q=${encoded}`,
+  };
+  if (primaryEngine === 'duckduckgo' || primaryEngine === 'duckduckgo-html') {
+    add(bing);
+    add(ddgHtml);
+    add(ddgLite);
+  } else {
+    add(ddgHtml);
+    add(bing);
+    add(ddgLite);
+  }
+  return attempts;
+}
+
 /** Pull result links and nearby snippets out of a search results page. */
 async function scrapeSearchResults(
   wc: Electron.WebContents,
@@ -1617,95 +1703,136 @@ async function scrapeSearchResults(
   const output = await runScript(
     wc,
     `
-    const SEARCH_HOSTS = ['google.com', 'google.co', 'googleusercontent.com', 'bing.com', 'duckduckgo.com', 'brave.com', 'startpage.com', 'search.yahoo.com'];
-    const isSearchHost = (h) => SEARCH_HOSTS.some((s) => h === s || h.endsWith('.' + s));
-    const seen = new Set();
-    const results = [];
-    const queryTerms = ${JSON.stringify(query.toLowerCase().split(/\s+/).filter((word) => word.length > 3 && !['across','using','independent','reputable','sources','source','exclude','excluding','wikipedia','wikis','interviews','career','awards','compare','open','read','search','research','several','multiple','every','claim','short','paper','write','save','find','five','three','tabs','separate'].includes(word)).slice(0, 8))};
-    const excludeWiki = /\\b(exclude|excluding|without|no)\\b.{0,50}\\b(wikipedia|wiki|fan\\s*wiki)\\b/i.test(${JSON.stringify(query)});
+    const raw = [];
     const anchors = Array.from(document.querySelectorAll('a[href]'));
     for (const a of anchors) {
-      let href = '';
-      try { href = new URL(a.getAttribute('href'), location.href).href; } catch { continue; }
-      // Unwrap Google redirect links: /url?q=https://...
-      try {
-        const u = new URL(href);
-        const q = u.searchParams.get('q');
-        if (q && /^https?:/i.test(q) && (u.pathname === '/url' || u.hostname.endsWith('google.com'))) href = q;
-      } catch {}
-      if (!/^https?:/i.test(href)) continue;
-      let host = '';
-      try { host = new URL(href).hostname.toLowerCase(); } catch { continue; }
-      if (isSearchHost(host)) continue;
-      if (host === location.hostname.toLowerCase() && !location.hostname.endsWith('wikipedia.org')) continue;
-      if (excludeWiki && (host.endsWith('wikipedia.org') || /fandom\\.com$|wikia\\.com$/i.test(host) || /\\bwiki\\b/i.test(a.innerText || a.textContent || ''))) continue;
-      const title = (a.innerText || a.textContent || a.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
-      if (title.length < 6) continue;
-      if (seen.has(href)) continue;
+      const href = (a.getAttribute('href') || a.href || '').trim();
+      if (!href || href.startsWith('#') || /^(javascript|mailto|tel|data):/i.test(href)) continue;
+      const cls = String(a.className || '');
+      if (/result__snippet|(?:^|[\\s_-])snippet(?:$|[\\s_-])|b_caption/i.test(cls)) continue;
+      const title = (a.innerText || a.textContent || a.getAttribute('aria-label') || a.getAttribute('title') || '').replace(/\\s+/g, ' ').trim();
+      if (title.length < 2) continue;
       let snippet = '';
       let node = a;
-      for (let i = 0; i < 4 && node; i++) {
+      for (let i = 0; i < 5 && node; i++) {
         node = node.parentElement;
         if (!node) break;
         const t = (node.innerText || '').replace(/\\s+/g, ' ').trim();
-        if (t && t.length > title.length + 40 && t.length < 1200) { snippet = t.slice(0, 300); break; }
+        if (t.length > title.length + 30 && t.length < 1500) { snippet = t.slice(0, 420); break; }
       }
-      const titleText = title.toLowerCase();
-      const snippetText = snippet.toLowerCase();
-      const titleMatches = queryTerms.filter((term) => titleText.includes(term)).length;
-      const matchingTerms = queryTerms.filter((term) => titleText.includes(term) || snippetText.includes(term)).length;
-      if (queryTerms.length > 0 && (titleMatches === 0 || matchingTerms < Math.min(2, queryTerms.length))) continue;
-      seen.add(href);
-      results.push({ title: title.slice(0, 200), url: href, snippet: snippet || undefined, score: titleMatches * 3 + matchingTerms });
-      if (results.length >= 12) break;
+      raw.push({ title: title.slice(0, 240), url: href, snippet: snippet || undefined });
+      if (raw.length >= 160) break;
     }
     const bodyText = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 2500);
-    return { url: location.href, title: document.title, results, bodyText };
+    return { url: location.href, title: document.title, results: raw, bodyText };
     `
   );
-  const data = output as { url?: string; results?: ScrapedSearchResult[]; bodyText?: string; __error?: string };
-  return {
-    results: Array.isArray(data?.results) ? data.results : [],
-    bodyText: typeof data?.bodyText === 'string' ? data.bodyText : '',
-    url: data?.url || wc.getURL(),
+  const data = output as {
+    url?: string;
+    results?: Array<{ title?: string; url?: string; snippet?: string }>;
+    bodyText?: string;
+    __error?: string;
   };
+  const pageUrl = data?.url || wc.getURL();
+  const raw = Array.isArray(data?.results) ? data.results : [];
+  const excludeWiki = /\b(exclude|excluding|without|no)\b.{0,50}\b(wikipedia|wiki|fan\s*wiki)\b/i.test(query);
+  const bodyText = typeof data?.bodyText === 'string' ? data.bodyText : '';
+  // Detect challenge/CAPTCHA pages so the fallback chain kicks in.
+  if (isChallengePage(bodyText)) {
+    return { results: [], bodyText, url: pageUrl };
+  }
+  return {
+    // Unwrap engine redirects (DuckDuckGo uddg, Bing ck/a, Google /url, Yahoo RU)
+    // and rank matches instead of dropping everything that lacks a literal term.
+    results: rankSearchResults(raw, query, { pageUrl, excludeWiki, limit: 12 }),
+    bodyText,
+    url: pageUrl,
+  };
+}
+
+interface SearchAttemptOutcome {
+  results: ScrapedSearchResult[];
+  bodyText: string;
+  url: string;
+  engine: string;
+  tried: string[];
+  loaded: boolean;
+  error?: string;
+}
+
+async function runSearchAttempts(
+  wc: Electron.WebContents,
+  query: string,
+  engine: string,
+  options: { skipPrimary?: boolean } = {}
+): Promise<SearchAttemptOutcome> {
+  const attempts = buildSearchAttempts(query, engine);
+  const outcome: SearchAttemptOutcome = {
+    results: [],
+    bodyText: '',
+    url: wc.getURL(),
+    engine: attempts[0]?.engine || 'google',
+    tried: [],
+    loaded: false,
+  };
+  let lastError: string | undefined;
+
+  for (let index = 0; index < attempts.length; index++) {
+    const attempt = attempts[index];
+    if (index === 0 && options.skipPrimary) continue;
+    outcome.tried.push(attempt.engine);
+    const navigated = await navigateTo(wc, attempt.url, SEARCH_NAV_TIMEOUT_MS);
+    if (!navigated.success) {
+      lastError = navigated.error || `Could not load ${attempt.engine}`;
+      continue;
+    }
+    const scraped = await scrapeSearchResults(wc, query);
+    // Treat challenge pages (CAPTCHA, block pages) as failed loads so fallback triggers.
+    if (isChallengePage(scraped.bodyText)) {
+      lastError = `${attempt.engine} returned a challenge page`;
+      continue;
+    }
+    outcome.loaded = true;
+    if (scraped.results.length > 0) {
+      outcome.results = scraped.results;
+      outcome.bodyText = scraped.bodyText;
+      outcome.url = scraped.url;
+      outcome.engine = attempt.engine;
+      return outcome;
+    }
+    // Keep the latest loaded page so callers can inspect its text.
+    outcome.bodyText = scraped.bodyText;
+    outcome.url = scraped.url;
+    outcome.engine = attempt.engine;
+  }
+
+  if (!outcome.loaded && lastError) outcome.error = lastError;
+  return outcome;
 }
 
 /**
  * Search, then read the results page. Returns result links directly so the
  * model does not have to chain extract calls (or repeat the search) to see
  * what was found. If the chosen engine yields nothing (consent wall, captcha,
- * layout change), retry once with DuckDuckGo's HTML endpoint.
+ * layout change, blocked network), fall back through other engines.
  */
 async function performSearch(wc: Electron.WebContents, query: string, engine: string): Promise<ToolResult> {
-  const primary = await navigateTo(wc, resolveTargetUrl(query, engine));
-  if (!primary.success) return primary;
-
-  let scraped = await scrapeSearchResults(wc, query);
-  let usedEngine = engine;
-
-  if (scraped.results.length === 0) {
-    const fallback = await navigateTo(
-      wc,
-      `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`
-    );
-    if (fallback.success) {
-      scraped = await scrapeSearchResults(wc, query);
-      usedEngine = 'duckduckgo-html';
-    }
+  const outcome = await runSearchAttempts(wc, query, engine);
+  if (!outcome.loaded) {
+    return { success: false, error: outcome.error || 'Search failed: could not load any search engine.' };
   }
 
   return {
     success: true,
     result: {
       query,
-      engine: usedEngine,
-      url: scraped.url,
-      resultCount: scraped.results.length,
-      results: scraped.results,
-      pageText: scraped.results.length === 0 ? scraped.bodyText : undefined,
+      engine: outcome.engine,
+      url: outcome.url,
+      resultCount: outcome.results.length,
+      results: outcome.results,
+      pageText: outcome.results.length === 0 ? outcome.bodyText : undefined,
       note:
-        scraped.results.length === 0
+        outcome.results.length === 0
           ? 'No result links could be read from the search page. Use the pageText if present, or navigate directly to a known URL.'
           : undefined,
     },
@@ -2253,6 +2380,42 @@ export async function executeAgentTool(
         };
       }
 
+      case 'design_export': {
+        const document = designStore.getDocument(args.documentId ? String(args.documentId) : undefined);
+        if (!document) return { success: false, error: 'No design document exists to export. Use design_create first.' };
+        const rawFormat = String(args.format ?? 'png').toLowerCase();
+        const format = rawFormat === 'jpeg' ? 'jpg' : rawFormat === 'jpg' || rawFormat === 'pdf' || rawFormat === 'pptx' ? rawFormat : 'png';
+        try {
+          if (format === 'pptx') {
+            const filename = `${(document.title || 'design').replace(/[<>:"/\\|?*]/g, '').slice(0, 100) || 'design'}-${Date.now()}.pptx`;
+            const filePath = path.join(app.getPath('downloads'), filename);
+            const slideCount = writePptxFromDesign(filePath, document);
+            return {
+              success: true,
+              result: {
+                path: filePath,
+                format: 'pptx',
+                title: document.title,
+                slides: slideCount,
+                note: `Exported design as ${slideCount}-slide PPTX to ${filePath}. Tell the user where it is.`,
+              },
+            };
+          }
+          const exported = await designStore.exportDesign(document.id, format, {
+            scale: Number(args.scale) || 2,
+          });
+          return {
+            success: true,
+            result: {
+              ...exported,
+              note: `Exported design to ${exported.path}. Tell the user where the file is.`,
+            },
+          };
+        } catch (error) {
+          return { success: false, error: describeError(error) };
+        }
+      }
+
       case 'docs_list': {
         const state = docsStore.getState();
         return {
@@ -2403,13 +2566,28 @@ export async function executeAgentTool(
       case 'docs_export': {
         const document = docsStore.getDocument(args.documentId ? String(args.documentId) : undefined);
         if (!document) return { success: false, error: 'No document exists to export' };
-        const filename = `${String(args.title || document.title || 'document').replace(/[<>:"/\\|?*]/g, '').slice(0, 100) || 'document'}.docx`;
-        const filePath = path.join(app.getPath('downloads'), filename);
+        const format = String(args.format ?? 'docx').toLowerCase() === 'pptx' ? 'pptx' : 'docx';
+        const stem = String(args.title || document.title || 'document').replace(/[<>:"/\\|?*]/g, '').slice(0, 100) || 'document';
+        const filePath = path.join(app.getPath('downloads'), `${stem}.${format}`);
+        if (format === 'pptx') {
+          const slideCount = writePptxFromDoc(filePath, document);
+          return {
+            success: true,
+            result: {
+              path: filePath,
+              format: 'pptx',
+              title: document.title,
+              slides: slideCount,
+              note: `Wrote a ${slideCount}-slide PowerPoint presentation to ${filePath}. Tell the user where it is.`,
+            },
+          };
+        }
         writeDocModel(filePath, document);
         return {
           success: true,
           result: {
             path: filePath,
+            format: 'docx',
             title: document.title,
             words: docWordCount(document),
             note: `Wrote a real Word document to ${filePath}. Tell the user where it is.`,
@@ -2492,22 +2670,30 @@ export async function executeAgentTool(
         let searchUrl = resolveTargetUrl(query, engine);
         let searchTab: AgentTabInfo | null = null;
         let searchWc: Electron.WebContents | null = null;
-        let searchPayload: { results?: ScrapedSearchResult[]; url?: string; pageText?: string } = {};
+        let searchPayload: { results?: ScrapedSearchResult[]; url?: string; pageText?: string; engine?: string } = {};
         try {
-          const searchTabs = await context.openTabs([searchUrl], { background: true });
+          // Don't let one unresponsive search page block the whole research
+          // sweep for the full 15s navigation budget before fallbacks begin.
+          const searchTabs = await context.openTabs([searchUrl], { background: true, waitTimeoutMs: 7000 });
           searchTab = searchTabs[0] || null;
           searchWc = searchTab ? context.getTabContents?.(searchTab.id) || null : null;
           if (searchWc) {
             let scraped = await scrapeSearchResults(searchWc, query);
+            let usedEngine = String(engine || 'google').toLowerCase() in SEARCH_URLS ? String(engine || 'google').toLowerCase() : 'google';
             if (scraped.results.length === 0) {
-              const fallbackUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-              const fallback = await navigateTo(searchWc, fallbackUrl);
-              if (fallback.success) {
-                searchUrl = fallbackUrl;
-                scraped = await scrapeSearchResults(searchWc, query);
+              const outcome = await runSearchAttempts(searchWc, query, engine, { skipPrimary: true });
+              if (outcome.loaded) {
+                scraped = { results: outcome.results, url: outcome.url, bodyText: outcome.bodyText };
+                usedEngine = outcome.engine;
+                searchUrl = outcome.url || searchUrl;
               }
             }
-            searchPayload = { results: scraped.results, url: scraped.url, pageText: scraped.bodyText };
+            searchPayload = {
+              results: scraped.results,
+              url: scraped.url,
+              pageText: scraped.bodyText,
+              engine: usedEngine,
+            };
           }
         } catch {
           // Dedicated search tab failed; fall back to the current tab below.
@@ -2540,17 +2726,7 @@ export async function executeAgentTool(
             if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
             const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
             // Skip search-engine redirects and other results pages.
-            if (
-              host === 'duckduckgo.com' ||
-              host.endsWith('bing.com') ||
-              host.endsWith('google.com') ||
-              host.endsWith('googleusercontent.com') ||
-              host === 'search.brave.com' ||
-              host === 'startpage.com' ||
-              host === 'search.yahoo.com'
-            ) {
-              continue;
-            }
+            if (isSearchEngineHost(parsed.hostname)) continue;
             if (host === currentHost) continue;
             if (seenHosts.has(host)) continue;
             seenHosts.add(host);
@@ -2566,7 +2742,7 @@ export async function executeAgentTool(
             success: true,
             result: {
               query,
-              engine,
+              engine: searchPayload.engine || engine,
               searchUrl: searchPayload.url || searchUrl,
               resultCount: candidates.length,
               pages: [],
@@ -2592,6 +2768,7 @@ export async function executeAgentTool(
             });
           }
         }
+        if (context.signal?.aborted) return { success: false, denied: true, error: 'CANCELLED' };
         const remaining = picked.slice(opened.length);
         if (remaining.length > 0) {
           const extra = await context.openTabs(remaining.map((candidate) => candidate.url), {
@@ -2599,6 +2776,7 @@ export async function executeAgentTool(
           });
           opened.push(...extra);
         }
+        if (context.signal?.aborted) return { success: false, denied: true, error: 'CANCELLED' };
 
         // Read every opened tab in parallel, index it for RAG, and create a
         // citation-ready reference. This is the part the old single-tab flow
@@ -2686,7 +2864,7 @@ export async function executeAgentTool(
           success: true,
           result: {
             query,
-            engine,
+            engine: searchPayload.engine || engine,
             searchUrl: searchPayload.url || searchUrl,
             resultCount: candidates.length,
             opened: opened.map((tab) => ({ tabId: tab.id, title: tab.title, url: tab.url })),

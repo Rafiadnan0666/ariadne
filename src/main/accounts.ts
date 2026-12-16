@@ -11,6 +11,7 @@ export interface AccountProfile {
   email: string
   name: string
   settings: Record<string, unknown>
+  partition: string
   updatedAt: number
 }
 
@@ -42,6 +43,13 @@ const store = new Store({
   set<K extends keyof AccountsStoreShape>(key: K, value: AccountsStoreShape[K]): void
 }
 
+const DEFAULT_PARTITION = 'persist:ariadne'
+
+function defaultPartitionForEmail(email: string): string {
+  const key = email.trim().toLowerCase()
+  return `persist:ariadne-${key.replace(/[^a-z0-9]/g, '-')}`
+}
+
 let detected: GoogleIdentity[] = []
 let lastCheckFailed = false
 
@@ -66,7 +74,8 @@ function readProfiles(): AccountProfile[] {
       typeof profile.email === 'string' &&
       typeof profile.name === 'string' &&
       Boolean(profile.settings) &&
-      typeof profile.settings === 'object'
+      typeof profile.settings === 'object' &&
+      typeof profile.partition === 'string'
   )
 }
 
@@ -77,7 +86,7 @@ function writeProfiles(profiles: AccountProfile[]): void {
     const key = profile.email.trim().toLowerCase()
     if (!isGoogleAccountEmail(key) || seen.has(key)) continue
     seen.add(key)
-    cleaned.push({ ...profile, email: key })
+    cleaned.push({ ...profile, email: key, partition: profile.partition || defaultPartitionForEmail(key) })
   }
   store.set('profiles', cleaned)
 }
@@ -99,10 +108,15 @@ export function getProfile(email: string): AccountProfile | undefined {
   return readProfiles().find((profile) => profile.email === key)
 }
 
+export function getProfileByPartition(partition: string): AccountProfile | undefined {
+  return readProfiles().find((profile) => profile.partition === partition)
+}
+
 export function upsertProfile(
   email: string,
   settings: Record<string, unknown>,
-  name?: string
+  name?: string,
+  partition?: string
 ): AccountProfile | null {
   const key = email.trim().toLowerCase()
   if (!isGoogleAccountEmail(key)) return null
@@ -112,6 +126,7 @@ export function upsertProfile(
     email: key,
     name: name?.trim() || profiles[index]?.name || nameFromEmail(key),
     settings: { ...settings },
+    partition: partition || profiles[index]?.partition || defaultPartitionForEmail(key),
     updatedAt: Date.now(),
   }
   if (index >= 0) profiles[index] = profile
@@ -209,9 +224,10 @@ function collectEmails(value: unknown, output: string[]): void {
  * profile picker) which Google accounts are signed in for the browser
  * partition. This uses the existing cookie jar; no tokens leave the app.
  */
-export async function detectGoogleAccounts(): Promise<GoogleIdentity[]> {
+export async function detectGoogleAccounts(partition?: string): Promise<GoogleIdentity[]> {
   try {
-    const ses = session.fromPartition('persist:ariadne')
+    const activeProfile = partition ? getProfileByPartition(partition) : getAccountsState().activeEmail ? getProfile(getAccountsState().activeEmail!) : null
+    const ses = session.fromPartition(partition || activeProfile?.partition || 'persist:ariadne')
     // Chromium requires the `origin` parameter (the endpoint answers 400
     // without it) and reads the account list from a postMessage payload.
     const endpoint = new URL('https://accounts.google.com/ListAccounts')

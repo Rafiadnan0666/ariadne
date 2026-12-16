@@ -57,6 +57,38 @@ import {
 const REGISTRY_FILE = 'ai-providers.json';
 const USAGE_FILE = 'ai-usage.json';
 
+export const DEFAULT_AGENT_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** Wall-clock budget for one agent run (override with ARIADNE_AGENT_TIMEOUT_MS). */
+export function getAgentRunTimeoutMs(): number {
+  const raw = Number(process.env.ARIADNE_AGENT_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_AGENT_TIMEOUT_MS;
+}
+
+class AgentTerminatedError extends Error {
+  constructor(readonly reason: 'cancelled' | 'timeout') {
+    super(reason === 'timeout' ? 'Agent run timed out' : 'Agent run cancelled');
+    this.name = 'AgentTerminatedError';
+  }
+}
+
+function isCancellationError(error: unknown): boolean {
+  if (error instanceof AgentTerminatedError) return true;
+  if (error instanceof Error) {
+    if (error.name === 'AbortError') return true;
+    const message = error.message.toLowerCase();
+    return (
+      message === 'cancelled' ||
+      message === 'canceled' ||
+      message.includes('cancelled') ||
+      message.includes('canceled') ||
+      message.includes('aborted') ||
+      message.includes('aborterror')
+    );
+  }
+  return false;
+}
+
 // Track active request context for fallback
 interface ActiveRequestContext {
   request: ChatCompletionRequest;
@@ -583,16 +615,17 @@ export class ProviderRegistry {
       this.recordUsage(provider.config.id, request.model, response.usage, model, Date.now() - startTime);
       return response;
     } catch (error) {
-      // A user-initiated Stop is final. Without this check the abort looked
-      // like an unknown retryable error and started a fresh request, so the
-      // agent kept running after the button was pressed.
-      if (provider instanceof BaseProvider && provider.wasCancelled()) {
-        throw error;
+      // A user-initiated Stop (or the agent run deadline) is final. Without
+      // this check the abort looked like an unknown retryable error and
+      // started a fresh request, so the agent kept running after Stop.
+      if (request.signal?.aborted || isCancellationError(error)) {
+        throw isCancellationError(error) ? error : new Error('CANCELLED');
       }
       const classification = this.classifyError(error);
       
       // Try key rotation first if rotatable
       if (classification.rotatable && provider instanceof BaseProvider) {
+        if (request.signal?.aborted) throw new Error('CANCELLED');
         const rotated = await provider.rotateApiKey();
         if (rotated) {
           log.log(`Rotated API key for ${provider.config.id}, retrying...`);
@@ -606,7 +639,7 @@ export class ProviderRegistry {
         log.log(`Retrying ${provider.config.id} in ${backoffMs}ms (attempt ${attempt + 1}/${maxRetries})`);
         await this.sleep(backoffMs);
         // Stop pressed during the backoff must not start another request.
-        if (provider instanceof BaseProvider && provider.wasCancelled()) throw new Error('CANCELLED');
+        if (request.signal?.aborted) throw new Error('CANCELLED');
         return this.executeWithRetry(provider, request, config, model, startTime, attempt + 1);
       }
       
@@ -679,8 +712,9 @@ export class ProviderRegistry {
         usage: accumulatedUsage,
       };
     } catch (error) {
-      if (error instanceof Error && error.message === 'CANCELLED') throw error;
-      
+      if (request.signal?.aborted || isCancellationError(error)) {
+        throw isCancellationError(error) ? error : new Error('CANCELLED');
+      }
       // For streaming fallback, we'd need to re-stream - simplified: fall back to non-streaming
       const fallbackResponse = await this.handleErrorAndFallback(error, request, modelId, startTime);
       return fallbackResponse;
@@ -714,6 +748,10 @@ export class ProviderRegistry {
       return { success: false, denied: true, error: 'The agent is disabled in Settings → Agent.' };
     }
 
+    if (context.signal?.aborted) {
+      return { success: false, denied: true, error: 'CANCELLED' };
+    }
+
     if (context.allowedTools && !context.allowedTools.includes(name)) {
       return { success: false, denied: true, error: `Tool ${name} is not available to this sub-agent.` };
     }
@@ -734,10 +772,17 @@ export class ProviderRegistry {
       if (!autoApproved) {
         const preview = buildToolPreview(name, args);
         const approved = await context.requestApproval(toolCall, preview);
+        if (context.signal?.aborted) {
+          return { success: false, denied: true, error: 'CANCELLED' };
+        }
         if (!approved) {
           return { success: false, denied: true, error: 'User denied this action. Do not retry it without asking.' };
         }
       }
+    }
+
+    if (context.signal?.aborted) {
+      return { success: false, denied: true, error: 'CANCELLED' };
     }
 
     try {
@@ -892,6 +937,47 @@ export class ProviderRegistry {
     let steps = 0;
     const stepBudget = Math.max(1, Math.min(60, context.permissions?.maxSteps || maxSteps));
     const isSubagent = (context.swarmDepth || 0) > 0;
+
+    // Hard wall-clock budget for the whole run. A provider that never answers
+    // (or ignores abort) must still resolve the run gracefully instead of
+    // leaving the sidebar spinning forever. The same deadline is inherited by
+    // swarm sub-agents; external Stop comes in through context.signal.
+    const runTimeoutMs = getAgentRunTimeoutMs();
+    const deadlineAt = context.deadlineAt ?? startTime + runTimeoutMs;
+    context.deadlineAt = deadlineAt;
+    const runController = new AbortController();
+    let termination: 'cancelled' | 'timeout' | null = null;
+    let resolveTermination: ((reason: 'cancelled' | 'timeout') => void) | null = null;
+    const terminationPromise = new Promise<'cancelled' | 'timeout'>((resolve) => {
+      resolveTermination = resolve;
+    });
+    const terminateRun = (reason: 'cancelled' | 'timeout') => {
+      if (termination) return;
+      termination = reason;
+      runController.abort();
+      resolveTermination?.(reason);
+      try {
+        provider.cancelActiveRequest?.();
+      } catch {
+        // Cancellation is best-effort for custom providers.
+      }
+    };
+    const externalSignal = context.signal;
+    const onExternalAbort = () => terminateRun('cancelled');
+    if (externalSignal?.aborted) terminateRun('cancelled');
+    else externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+    const deadlineTimer = setTimeout(() => terminateRun('timeout'), Math.max(0, deadlineAt - Date.now()));
+    (deadlineTimer as { unref?: () => void }).unref?.();
+    const raceTermination = <T>(promise: Promise<T>): Promise<T> =>
+      Promise.race([
+        promise,
+        terminationPromise.then((reason) => {
+          throw new AgentTerminatedError(reason);
+        }),
+      ]);
+    const stoppedMessage = 'Agent stopped. Your work so far is saved.';
+    const timeoutMessage = `Agent stopped after reaching the ${Math.max(1, Math.round(runTimeoutMs / 1000))}-second time limit. Your work so far is saved. Try a narrower request or ask me to continue.`;
+    const terminationMessage = () => (termination === 'timeout' ? timeoutMessage : stoppedMessage);
     // Swarm sub-agents only receive the tools allowed for parallel work.
     const availableTools = context.allowedTools
       ? AGENT_TOOLS.filter((tool) => context.allowedTools!.includes(tool.function.name))
@@ -996,12 +1082,13 @@ AVAILABLE TOOLS — USE EXACT PARAMETER NAMES:
 - design_create({ "title": "...", "template": "SaaS dashboard" }) — create a design canvas
 - design_apply({ "documentId": "...", "operations": [{ "op": "add", "node": { "type": "text", "text": "Hello", "x": 80, "y": 80, "width": 420, "height": 60, "fontSize": 40, "color": "#ffffff" } }] }) — add/move/style layers
 - design_from_html({ "html": "<section style=...>...</section>", "title": "..." }) — convert HTML into editable layers
+- design_export({ "documentId": "...", "format": "png" | "jpg" | "pdf" | "pptx" }) — export the design to Downloads
 - docs_list({}) — list editable Word documents
 - docs_read({ "documentId": "..." }) — read blocks and outline
 - docs_create({ "title": "...", "markdown": "# Heading\\n...", "citations": [{ "title": "...", "url": "..." }], "templateDocumentId": "..." }) — create a real editable document; optionally reuse an existing document's uploaded Word template
 - docs_edit({ "documentId": "...", "operations": [{ "op": "insert", "index": 2, "block": { "type": "paragraph", "html": "..." } }] }) — edit blocks; also citation ops: add-citation({citation}), update-citation({id,patch}), delete-citation({id}), citations({citations}), and template({template})
 - docs_apply_template({ "documentId": "...", "filePath": "C:\\\\...\\\\template.docx" }) — import an uploaded Word .docx/.dotx template's styles, theme, header/footer and page setup
-- docs_export({ "documentId": "..." }) — write the document to Downloads as .docx (keeps its template formatting and references)
+- docs_export({ "documentId": "...", "format": "docx" | "pptx" }) — write the document to Downloads as .docx (keeps template formatting and references) or .pptx slide deck
 - read_personality({}) — read local notes
 - request_user_action({ "reason": "..." }) — hand control to user
 
@@ -1210,13 +1297,15 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
       ];
     };
 
+    try {
     while (steps < stepBudget) {
       steps++;
 
-      // The user may have pressed Stop while a tool was running. End cleanly
-      // instead of starting another model request.
-      if (provider instanceof BaseProvider && provider.wasCancelled()) {
-        return finalize(lastAssistantText || 'Agent stopped.');
+      // The user may have pressed Stop (or the deadline passed) while a tool
+      // was running. End cleanly instead of starting another model request.
+      if (Date.now() >= deadlineAt) terminateRun('timeout');
+      if (termination) {
+        return finalize(terminationMessage());
       }
 
       // On the final two steps, force a text answer so the loop always ends
@@ -1239,6 +1328,7 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         messages: requestMessages,
         tools: useNativeTools ? availableTools : undefined,
         toolChoice: useNativeTools ? (nearStepLimit ? 'none' : 'auto') : undefined,
+        signal: runController.signal,
       };
       if (useNativeTools) {
         log.log('[Agent] Sending request with tools:', availableTools.map((t) => t.function.name));
@@ -1250,10 +1340,15 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
 
       let response: ChatCompletionResponse;
       try {
-        response = await this.executeWithRetry(provider, agentRequest, provider.config, model, startTime);
+        response = await raceTermination(
+          this.executeWithRetry(provider, agentRequest, provider.config, model, startTime)
+        );
       } catch (error) {
-        if (provider instanceof BaseProvider && provider.wasCancelled()) {
-          return finalize('Agent stopped.');
+        if (termination) {
+          return finalize(terminationMessage());
+        }
+        if (isCancellationError(error)) {
+          return finalize(stoppedMessage);
         }
         if (useNativeTools && isToolSupportError(error)) {
           useNativeTools = false;
@@ -1266,12 +1361,22 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
           continue;
         }
         try {
-          return await this.handleErrorAndFallback(error, agentRequest, modelId, startTime);
+          return await raceTermination(this.handleErrorAndFallback(error, agentRequest, modelId, startTime));
         } catch (fallbackError) {
+          if (termination) {
+            return finalize(terminationMessage());
+          }
+          if (isCancellationError(fallbackError)) {
+            return finalize(stoppedMessage);
+          }
           log.error('[Agent] All providers failed; ending the run gracefully:', fallbackError);
           onStep({ type: 'observe', content: 'The model request failed. Ending the run with a saved-work notice.' });
           return finalize(this.describeAgentFailure(fallbackError));
         }
+      }
+
+      if (termination) {
+        return finalize(terminationMessage());
       }
 
       const choice = response.choices[0];
@@ -1351,7 +1456,28 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
           callSignatures.set(signature, timesCalled + 1);
           onStep({ type: 'execute', content: `Executing: ${toolCall.function.name}(${toolCall.function.arguments})` });
 
-          const toolResult = await this.executeToolCall(toolCall, context);
+          let toolResult: {
+            success: boolean;
+            result?: unknown;
+            error?: string;
+            denied?: boolean;
+            requiresApproval?: boolean;
+            preview?: string;
+          };
+          try {
+            toolResult = await raceTermination(this.executeToolCall(toolCall, context));
+          } catch (error) {
+            if (termination) {
+              return finalize(terminationMessage());
+            }
+            if (isCancellationError(error)) {
+              return finalize(stoppedMessage);
+            }
+            toolResult = { success: false, error: error instanceof Error ? error.message : String(error) };
+          }
+          if (termination) {
+            return finalize(terminationMessage());
+          }
           hasExecutedTool = true;
           onToolCall(toolCall, toolResult);
 
@@ -1527,10 +1653,17 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     }
 
     // Max steps reached
+    if (termination) {
+      return finalize(terminationMessage());
+    }
     return finalize(
       lastAssistantText ||
         'I reached the step limit without a final answer. Please narrow the request or try again.'
     );
+    } finally {
+      clearTimeout(deadlineTimer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    }
   }
 
   getAgentTools(): ToolDefinition[] {
@@ -1546,8 +1679,9 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     const originalResult = await this.getModelById(originalModelId);
     const originalProviderId = originalResult?.provider.config.id;
 
-    // A user-initiated Stop must not silently continue on a fallback model.
-    if (originalResult?.provider instanceof BaseProvider && originalResult.provider.wasCancelled()) {
+    // A user-initiated Stop (or run deadline) must not silently continue on a
+    // fallback model.
+    if (request.signal?.aborted || isCancellationError(error)) {
       throw error;
     }
 
@@ -1560,6 +1694,7 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     const fallbackRequest = { ...request };
 
     for (const fallbackConfig of fallbackConfigs) {
+      if (request.signal?.aborted) throw new Error('CANCELLED');
       const fallbackProvider = this.providers.get(fallbackConfig.id);
       if (!fallbackProvider) continue;
 
@@ -1581,6 +1716,7 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         log.warn(`Fell back from ${originalProviderId} to ${fallbackConfig.id} (model: ${fallbackModelId}):`, error);
         return response;
       } catch (fallbackError) {
+        if (request.signal?.aborted || isCancellationError(fallbackError)) throw fallbackError;
         log.error(`Fallback to ${fallbackConfig.id} also failed:`, fallbackError);
       }
     }

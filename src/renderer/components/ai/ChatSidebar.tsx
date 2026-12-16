@@ -325,6 +325,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
+  const [editInput, setEditInput] = useState('')
+  const [attachments, setAttachments] = useState<Array<{ name: string; type: string; data: string; size: number }>>([])
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const [models, setModels] = useState<ModelInfoDTO[]>([])
   const [slots, setSlots] = useState<Record<ModelSlot, string>>({
     fastBrowsing: '',
@@ -523,6 +527,40 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
     [ragMode, isPrivate, activeTab]
   )
 
+  const handleFileSelect = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files
+    if (!files || files.length === 0) return
+    const list = Array.from(files)
+    const isTextLike = (file: File) =>
+      file.type.startsWith('text/') ||
+      /\.(md|markdown|txt|json|csv|tsv|xml|svg|html|css|js|mjs|ts|tsx|jsx|py|yaml|yml|log|ini|cfg)$/i.test(file.name)
+    Promise.all(
+      list.map(
+        (file) =>
+          new Promise<{ name: string; type: string; data: string; size: number }>((resolve, reject) => {
+            const reader = new FileReader()
+            reader.onload = (e) =>
+              resolve({
+                name: file.name,
+                type: file.type || (isTextLike(file) ? 'text/plain' : 'application/octet-stream'),
+                data: String(e.target?.result ?? ''),
+                size: file.size,
+              })
+            reader.onerror = () => reject(reader.error || new Error(`Could not read ${file.name}`))
+            if (isTextLike(file) && file.size <= 200_000) reader.readAsText(file)
+            else reader.readAsDataURL(file)
+          })
+      )
+    )
+      .then((loaded) => setAttachments((prev) => [...prev, ...loaded]))
+      .catch((error) => notify(error instanceof Error ? error.message : 'Could not read file', 'error'))
+    event.target.value = ''
+  }, [notify])
+
+  const clearAttachments = useCallback(() => {
+    setAttachments([])
+  }, [])
+
   // Opening the provider form must not leave it hidden below the fold.
   useEffect(() => {
     if (!showProviderForm) return
@@ -701,9 +739,9 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const budgetRatio = Math.min(1, usedTokens / contextWindow)
 
   const buildRequest = useCallback(
-    (text: string, history: ChatMessage[], ragContext?: string) => {
+    (text: string, history: ChatMessage[], ragContext?: string, currentAttachments?: Array<{ name: string; type: string; data: string; size: number }>) => {
       if (!currentModel) return null
-      const chatMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = []
+      const chatMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string | Array<{ type: 'text' | 'image_url'; text?: string; image_url?: { url: string } }> }> = []
       if (systemPrompt.trim()) chatMessages.push({ role: 'system', content: systemPrompt.trim() })
 
       if (includePage && pageContext) {
@@ -742,7 +780,34 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         if (message.role !== 'user' && message.role !== 'assistant') continue
         chatMessages.push({ role: message.role, content: message.content })
       }
-      chatMessages.push({ role: 'user', content: text })
+
+      // Build user message with optional attachments
+      const attList = currentAttachments || attachments
+      if (attList.length > 0) {
+        const parts: Array<{ type: 'text' | 'image_url'; text?: string; image_url?: { url: string } }> = []
+        const textParts: string[] = [text]
+        let hasImages = false
+        for (const att of attList) {
+          if (att.type.startsWith('image/') && att.data.startsWith('data:image/')) {
+            hasImages = true
+            parts.push({ type: 'image_url', image_url: { url: att.data } })
+          } else if (!att.data.startsWith('data:')) {
+            const snippet = att.data.slice(0, 16000)
+            const suffix = att.data.length > 16000 ? '\n…[truncated]' : ''
+            textParts.push(`\n\n--- Attached file: ${att.name} (${att.type}, ${(att.size / 1024).toFixed(1)} KB) ---\n${snippet}${suffix}`)
+          } else {
+            textParts.push(`\n\n--- Attached file: ${att.name} (${att.type}, ${(att.size / 1024).toFixed(1)} KB) ---\n[Binary file attached; ask user for a local path if it needs to be uploaded or parsed as a template.]`)
+          }
+        }
+        if (hasImages) {
+          parts.unshift({ type: 'text', text: textParts.join('') })
+          chatMessages.push({ role: 'user', content: parts })
+        } else {
+          chatMessages.push({ role: 'user', content: textParts.join('') })
+        }
+      } else {
+        chatMessages.push({ role: 'user', content: text })
+      }
 
       return {
         model: currentModel.id,
@@ -751,7 +816,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         stream: true,
       }
     },
-    [currentModel, systemPrompt, includePage, pageContext, contextWindow, historyTokens, systemTokens]
+    [currentModel, systemPrompt, includePage, pageContext, contextWindow, historyTokens, systemTokens, attachments]
   )
 
   const sendMessage = useCallback(
@@ -788,6 +853,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
 
       setMessages([...baseMessages, userMessage, assistantMessage])
       setInput('')
+      clearAttachments()
       setLoading(true)
       activeRequestRef.current = requestId
 
@@ -926,6 +992,40 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
     [sendMessage]
   )
 
+  const startEdit = useCallback((messageId: string) => {
+    const message = messagesRef.current.find((m) => m.id === messageId)
+    if (!message || message.role !== 'user') return
+    setEditingMessageId(messageId)
+    setEditInput(message.content)
+  }, [])
+
+  const cancelEdit = useCallback(() => {
+    setEditingMessageId(null)
+    setEditInput('')
+  }, [])
+
+  const saveEdit = useCallback(
+    (messageId: string) => {
+      const current = messagesRef.current
+      const index = current.findIndex((m) => m.id === messageId)
+      if (index < 0) return
+      const message = current[index]
+      if (message.role !== 'user') return
+      const newContent = editInput.trim()
+      if (!newContent) return
+      setMessages((prev) =>
+        prev.map((m) => (m.id === messageId ? { ...m, content: newContent } : m))
+      )
+      const history = current.slice(0, index + 1).map((m) =>
+        m.id === messageId ? { ...m, content: newContent } : m
+      )
+      setEditingMessageId(null)
+      setEditInput('')
+      void sendMessage(newContent, history.slice(0, -1))
+    },
+    [editInput, sendMessage]
+  )
+
   // Agent: run agent loop
   const runAgent = useCallback(
     async (text: string, baseMessages: ChatMessage[] = messagesRef.current) => {
@@ -965,6 +1065,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
 
       setMessages([...baseMessages, userMessage, assistantMessage])
       setInput('')
+      clearAttachments()
       setLoading(true)
       setAgentRunning(true)
       setAgentSteps([])
@@ -1957,62 +2058,99 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           </div>
         )}
 
-        {messages.map((message) => (
-          <div key={message.id} className={`ai-message ${message.role} ${message.error ? 'has-error' : ''}`}>
-            <div className="ai-message-head">
-              <span>{message.role === 'user' ? 'You' : 'Ariadne'}</span>
-              {message.stopped && <span className="ai-stopped">stopped</span>}
-            </div>
-            <div className="ai-message-body">
-              {message.content ? (
-                <MarkdownRenderer content={message.content} />
-              ) : (
-                message.streaming ? <span className="ai-typing">…</span> : ''
-              )}
-              {message.streaming && <span className="ai-caret" />}
-            </div>
-            {message.steps && message.steps.length > 0 ? (
-              <AgentTrace
-                steps={message.steps}
-                toolCalls={message.toolCalls}
-                toolResults={message.toolResults}
-              />
-            ) : (
-              <>
-                {message.toolCalls && message.toolCalls.length > 0 && (
-                  <ToolCallList calls={message.toolCalls} />
+        {messages.map((message) => {
+          const isEditing = editingMessageId === message.id
+          return (
+            <div key={message.id} className={`ai-message ${message.role} ${message.error ? 'has-error' : ''} ${isEditing ? 'editing' : ''}`}>
+              <div className="ai-message-head">
+                <span>{message.role === 'user' ? 'You' : 'Ariadne'}</span>
+                {message.stopped && <span className="ai-stopped">stopped</span>}
+                {!isEditing && message.role === 'user' && !message.error && (
+                  <button className="text-btn small" onClick={() => startEdit(message.id)} title="Edit and re-run">
+                    <Icon name="layout" size={11} />
+                  </button>
                 )}
-                {message.toolResults && message.toolResults.length > 0 && (
-                  <ToolResultList results={message.toolResults} />
+              </div>
+              <>
+                {isEditing ? (
+                  <div className="ai-message-edit">
+                    <textarea
+                      value={editInput}
+                      onChange={(e) => setEditInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                          saveEdit(message.id)
+                        } else if (e.key === 'Escape') {
+                          cancelEdit()
+                        }
+                      }}
+                      rows={3}
+                      autoFocus
+                      placeholder="Edit your message... (Cmd+Enter to save, Esc to cancel)"
+                    />
+                    <div className="ai-edit-actions">
+                      <button className="secondary-btn small" onClick={() => cancelEdit()}>
+                        Cancel
+                      </button>
+                      <button className="primary-btn small" onClick={() => saveEdit(message.id)}>
+                        Save & Re-run
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="ai-message-body">
+                    {message.content ? (
+                      <MarkdownRenderer content={message.content} />
+                    ) : (
+                      message.streaming ? <span className="ai-typing">...</span> : ''
+                    )}
+                    {message.streaming && <span className="ai-caret" />}
+                  </div>
+                )}
+                {message.steps && message.steps.length > 0 ? (
+                  <AgentTrace
+                    steps={message.steps}
+                    toolCalls={message.toolCalls}
+                    toolResults={message.toolResults}
+                  />
+                ) : (
+                  <>
+                    {message.toolCalls && message.toolCalls.length > 0 && (
+                      <ToolCallList calls={message.toolCalls} />
+                    )}
+                    {message.toolResults && message.toolResults.length > 0 && (
+                      <ToolResultList results={message.toolResults} />
+                    )}
+                  </>
+                )}
+                {message.sources && message.sources.length > 0 && (
+                  <div className="ai-sources">
+                    <span className="ai-sources-label">Source</span>
+                    {message.sources.map((source) => (
+                      <button
+                        key={`${source.tabId}-${source.url}`}
+                        className="source-chip"
+                        onClick={() => onOpenTab(source.tabId)}
+                        title={source.url}
+                      >
+                        <Icon name="panel" size={12} />
+                        {source.title || hostOf(source.url)}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {message.error && (
+                  <div className="ai-message-error">
+                    <span>{message.error}</span>
+                    <button className="text-btn" onClick={() => retry(message.id)}>
+                      Retry
+                    </button>
+                  </div>
                 )}
               </>
-            )}
-            {message.sources && message.sources.length > 0 && (
-              <div className="ai-sources">
-                <span className="ai-sources-label">Source</span>
-                {message.sources.map((source) => (
-                  <button
-                    key={`${source.tabId}-${source.url}`}
-                    className="source-chip"
-                    onClick={() => onOpenTab(source.tabId)}
-                    title={source.url}
-                  >
-                    <Icon name="panel" size={12} />
-                    {source.title || hostOf(source.url)}
-                  </button>
-                ))}
-              </div>
-            )}
-            {message.error && (
-              <div className="ai-message-error">
-                <span>{message.error}</span>
-                <button className="text-btn" onClick={() => retry(message.id)}>
-                  Retry
-                </button>
-              </div>
-            )}
-          </div>
-        ))}
+            </div>
+          )
+        })}
         <div ref={messagesEndRef} />
       </div>
 
@@ -2022,6 +2160,20 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
             <span />
           </div>
         )}
+        {attachments.length > 0 && (
+          <div className="ai-attachments">
+            {attachments.map((att, idx) => (
+              <span key={idx} className="ai-attachment-chip">
+                <Icon name="paperclip" size={11} />
+                {att.name} ({(att.size / 1024).toFixed(1)} KB)
+                <button className="ai-attachment-remove" onClick={() => setAttachments(prev => prev.filter((_, i) => i !== idx))}>
+                  <Icon name="close" size={10} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        <input type="file" ref={fileInputRef} multiple onChange={handleFileSelect} style={{ display: 'none' }} />
         <textarea
           value={input}
           onChange={(event) => setInput(event.target.value)}
@@ -2046,6 +2198,15 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         />
         <div className="ai-composer-row">
           <div className="ai-composer-left">
+            <button
+              className="ai-mode-toggle"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={loading || agentRunning}
+              title="Attach files (PDF, DOCX, images, text, etc.)"
+            >
+              <Icon name="paperclip" size={11} />
+              Attach
+            </button>
             <button
               className={`ai-mode-toggle ${agentMode ? 'active' : ''}`}
               onClick={() => setAgentMode((value) => !value)}

@@ -93,6 +93,8 @@ export interface ChatCompletionRequest {
   tools?: ToolDefinition[];
   toolChoice?: 'auto' | 'none' | { type: 'function'; function: { name: string } };
   metadata?: RequestMetadata;
+  /** Per-request cancellation signal used by agent Stop and run deadlines. */
+  signal?: AbortSignal;
 }
 
 export interface ToolDefinition {

@@ -148,6 +148,7 @@ export class LMStudioProvider extends BaseProvider {
       method: 'POST',
       headers: this.getAuthHeaders(),
       body: JSON.stringify(body),
+      signal: request.signal,
     }, timeout);
 
     if (!response.ok) {
@@ -168,6 +169,7 @@ export class LMStudioProvider extends BaseProvider {
       method: 'POST',
       headers: this.getAuthHeaders(),
       body: JSON.stringify(body),
+      signal: request.signal,
     }, onChunk, timeout);
   }
 

@@ -13,6 +13,7 @@ import { BaseProvider, StreamCallback } from '../provider';
 export class AnthropicProvider extends BaseProvider {
   readonly config: ProviderConfig;
   private client: Anthropic;
+  private activeControllers = new Set<AbortController>();
 
   constructor(config: ProviderConfig) {
     super(config);
@@ -261,21 +262,55 @@ export class AnthropicProvider extends BaseProvider {
     return reason;
   }
 
+  cancelActiveRequest(): void {
+    super.cancelActiveRequest();
+    for (const controller of this.activeControllers) controller.abort();
+  }
+
+  private linkRequestSignal(request: ChatCompletionRequest): {
+    controller: AbortController;
+    cleanup: () => void;
+  } {
+    const controller = new AbortController();
+    this.activeControllers.add(controller);
+    const externalSignal = request.signal;
+    const onAbort = () => controller.abort();
+    if (externalSignal?.aborted) controller.abort();
+    else externalSignal?.addEventListener('abort', onAbort, { once: true });
+    return {
+      controller,
+      cleanup: () => {
+        externalSignal?.removeEventListener('abort', onAbort);
+        this.activeControllers.delete(controller);
+      },
+    };
+  }
+
   async chatCompletion(request: ChatCompletionRequest): Promise<ChatCompletionResponse> {
     const body = this.transformRequest({ ...request, stream: false }) as unknown as Anthropic.Messages.MessageCreateParamsNonStreaming;
-    const response = await this.client.messages.create(body);
-    return this.transformResponse(response);
+    const { controller, cleanup } = this.linkRequestSignal(request);
+    try {
+      const response = await this.client.messages.create(body, { signal: controller.signal });
+      return this.transformResponse(response);
+    } finally {
+      cleanup();
+    }
   }
 
   async chatCompletionStream(request: ChatCompletionRequest, onChunk: StreamCallback): Promise<void> {
     const body = this.transformRequest({ ...request, stream: true }) as unknown as Anthropic.Messages.MessageCreateParamsStreaming;
-    const stream = this.client.messages.stream(body);
+    const { controller, cleanup } = this.linkRequestSignal(request);
+    try {
+      const stream = this.client.messages.stream(body, { signal: controller.signal });
 
-    for await (const event of stream) {
-      const chunk = this.transformStreamChunk(event);
-      if (chunk) {
-        onChunk(chunk);
+      for await (const event of stream) {
+        const chunk = this.transformStreamChunk(event);
+        if (chunk) {
+          onChunk(chunk);
+        }
       }
+    } finally {
+      cleanup();
     }
   }
 

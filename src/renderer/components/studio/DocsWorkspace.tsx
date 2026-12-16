@@ -23,6 +23,7 @@ import {
   escapeDocHtml,
   formatDocCitation,
   htmlToPlainText,
+  numberedListIndex,
   sanitizeDocHtml,
 } from '../../../shared/docs'
 import { Icon } from '../Icon'
@@ -523,6 +524,18 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   const outline = useMemo(() => (doc ? docOutline(doc) : []), [doc])
   const selectedBlock = doc && selectedId ? doc.blocks.find((block) => block.id === selectedId) || null : null
 
+  // Keep the AI target honest: "This block" falls back to editing the
+  // document when the selection disappears, and an empty workspace defaults
+  // to drafting a new document instead of an active-but-disabled mode.
+  useEffect(() => {
+    if (loading) return
+    if (!doc) {
+      if (aiMode !== 'new') setAiMode('new')
+      return
+    }
+    if (aiMode === 'block' && !selectedBlock) setAiMode('edit')
+  }, [loading, doc, selectedBlock, aiMode])
+
   useEffect(() => {
     let cancelled = false
     void (async () => {
@@ -837,7 +850,10 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     async (id: string) => {
       await flushTyping()
       const found = state?.documents.find((entry) => entry.id === id)
-      if (found) setDoc(found)
+      if (found) {
+        setDoc(found)
+        setAiMode('edit')
+      }
       setSelectedId(null)
       setFocusTarget(null)
       try {
@@ -856,6 +872,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
       const created = await window.electronAPI.docs.create({ title: 'Untitled document' })
       if (created) {
         setDoc(created)
+        setAiMode('edit')
         setSelectedId(null)
         setTimeout(() => requestFocus(created.blocks[0]?.id || '', 'end'), 80)
       }
@@ -1227,9 +1244,9 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
 
   /** Copilot-style: rewrite the anchored block in place; the document id never changes. */
   const runImprove = useCallback(
-    async (blockId: string, instruction: string) => {
+    async (blockId: string, instruction: string): Promise<boolean> => {
       const current = docRef.current
-      if (!current || improveBusy) return
+      if (!current || improveBusy) return false
       const clean = instruction.trim() || 'Improve this: clearer, tighter, more polished.'
       try {
         await flushTyping()
@@ -1255,8 +1272,10 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         setImproveFor(null)
         setImproveText('')
         notify('Block updated by AI — Undo is in the toolbar if you prefer the old version.', 'success')
+        return true
       } catch (error) {
         notify(error instanceof Error ? error.message : String(error), 'error')
+        return false
       } finally {
         setImproveBusy(false)
       }
@@ -1296,8 +1315,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
           notify('Select a block first, then describe how AI should change it.', 'warning')
           return
         }
-        await runImprove(block.id, cleanPrompt)
-        setPrompt('')
+        if (await runImprove(block.id, cleanPrompt)) setPrompt('')
         return
       }
       const current = docRef.current
@@ -1312,7 +1330,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         })
         if (result.document) setDoc(result.document)
         notify('This document was rewritten in place.', 'success')
-        setInspectorTab('document')
+        setPrompt('')
         return
       }
       const result = await window.electronAPI.docs.generate(cleanPrompt, {
@@ -1327,7 +1345,10 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         result.engine === 'ai' ? 'success' : 'info'
       )
       setSelectedId(null)
-      setInspectorTab('document')
+      // Continue iterating on the fresh draft instead of leaving "New
+      // document" active and spawning duplicates on the next prompt.
+      setPrompt('')
+      setAiMode('edit')
     } catch (error) {
       notify(error instanceof Error ? error.message : String(error), 'error')
     } finally {
@@ -1858,7 +1879,9 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         </div>
 
         <div className="studio-title-wrap docs-title-wrap">
-          <span className="studio-title-label">{doc?.title || 'Untitled document'}</span>
+          <span className="studio-title-label" title={doc?.title || 'Untitled document'}>
+            {doc?.title || 'Untitled document'}
+          </span>
           <span className="studio-title-meta">
             {wordLabel} · {savedLabel}
           </span>
@@ -2131,13 +2154,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                 {doc.blocks.map((block, index) => {
                   const isSelected = selectedId === block.id
                   const focus = focusTarget?.id === block.id ? focusTarget : undefined
-                  const numberIndex =
-                    block.type === 'number'
-                      ? doc.blocks
-                          .slice(0, index + 1)
-                          .reverse()
-                          .findIndex((entry) => entry.type !== 'number')
-                      : 0
+                  const numberIndex = block.type === 'number' ? numberedListIndex(doc.blocks, index) : 0
                   const className = `doc-block doc-block-${block.type} ${isSelected ? 'is-selected' : ''} doc-align-${block.align} ${
                     dragBlockId === block.id ? 'is-dragging' : ''
                   } ${dropTarget?.id === block.id ? `drop-${dropTarget.position}` : ''}`
@@ -2807,8 +2824,8 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                     ? 'Only the selected block changes, in place. Undo (toolbar) restores it.'
                     : aiMode === 'edit'
                       ? 'Same document, new revision — id, page setup and citations are kept.'
-                      : 'Creates a separate document in the list.'}{' '}
-                  With no model configured, Ariadne says so instead of silently drafting around you.
+                      : 'Creates a separate document in the list; with no model configured it falls back to a structured local draft.'}{' '}
+                  In-place edits ask for a model instead of overwriting your prose.
                 </p>
                 <div className="studio-inspector-divider" />
                 <button className="secondary-btn small studio-wide-btn" onClick={() => onPageChange('ai')}>

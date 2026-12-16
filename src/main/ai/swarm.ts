@@ -47,6 +47,7 @@ export const SWARM_SUBAGENT_TOOLS: string[] = [
   'design_create',
   'design_apply',
   'design_from_html',
+  'design_export',
   'docs_list',
   'docs_read',
   'docs_create',

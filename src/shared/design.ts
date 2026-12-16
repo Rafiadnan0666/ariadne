@@ -887,65 +887,143 @@ function textNode(
 }
 
 /**
+ * Derive a believable brand label from the prompt instead of always printing
+ * "Northstar" on every generated canvas. Quoted names win, then an explicit
+ * "called/named X", then a capitalised proper noun, then the noun after "for";
+ * otherwise fall back to a neutral template name.
+ */
+function brandName(prompt: string): string {
+  const clean = (value: string) => {
+    const trimmed = value.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9._-]+$/g, '').slice(0, 18)
+    if (!trimmed) return 'Northstar'
+    return /^[a-z]/.test(trimmed) ? trimmed.replace(/^./, (letter) => letter.toUpperCase()) : trimmed
+  }
+  const text = String(prompt || '')
+  const quoted = text.match(/["“”‘’']([^"“”‘’']{2,28})["“”‘’']/)
+  if (quoted) return clean(quoted[1])
+  const labeled = text.match(/\b(?:called|named)\s+([A-Za-z0-9][A-Za-z0-9._-]{1,27})/i)
+  if (labeled) return clean(labeled[1])
+  const stop = new Set([
+    'a', 'an', 'the', 'for', 'with', 'and', 'or', 'of', 'to', 'in', 'on', 'at', 'by',
+    'calm', 'polished', 'modern', 'clean', 'minimal', 'dark', 'light', 'warm', 'editorial',
+    'page', 'landing', 'website', 'site', 'app', 'screen', 'design', 'create', 'make',
+    'generate', 'build', 'dashboard', 'analytics', 'admin', 'saas', 'product', 'pricing',
+    'portfolio', 'studio', 'agency', 'mobile', 'ios', 'android', 'phone', 'one', 'accent',
+    'colour', 'color', 'mode', 'startup', 'company', 'brand', 'business', 'local', 'canvas',
+    'tool', 'called', 'named', 'simple', 'beautiful', 'responsive', 'fresh', 'bold', 'new',
+    'your', 'their', 'our', 'my', 'this', 'that', 'it', 'is', 'are', 'like', 'using',
+  ])
+  const words = text.replace(/[^A-Za-z0-9\s-]/g, ' ').split(/\s+/).filter(Boolean)
+  const proper = words.find(
+    (word, index) => index > 0 && /^[A-Z]/.test(word) && word.length >= 2 && !stop.has(word.toLowerCase())
+  )
+  if (proper) return clean(proper)
+  const forIndex = words.findIndex((word) => word.toLowerCase() === 'for')
+  const pool = forIndex >= 0 ? words.slice(forIndex + 1) : words
+  const candidate = pool.find((word) => word.length >= 2 && !stop.has(word.toLowerCase()))
+  if (!candidate) return 'Northstar'
+  return clean(candidate)
+}
+
+/**
  * A deterministic local design engine used when no model is configured (and as
  * a reliable fallback when a model returns unusable output). The output is a
- * real editable canvas, not a screenshot.
+ * real editable canvas, not a screenshot. Layouts are computed from the
+ * requested width/height so the Desktop, Square and Mobile presets all fit.
  */
 export function buildDesignTemplate(
   prompt = 'A polished product landing page',
   options: { width?: number; height?: number; kind?: TemplateKind } = {}
 ): { nodes: Array<Partial<DesignNode>>; width: number; height: number; text: string; kind: TemplateKind } {
   const palette = paletteFor(prompt)
-  const kind = options.kind || templateKind(prompt)
-  const width = options.width || (kind === 'mobile' ? 390 : 1440)
-  const height = options.height || (kind === 'mobile' ? 844 : 1024)
+  const requestedKind = options.kind || templateKind(prompt)
+  const width = Math.max(240, Math.round(options.width || (requestedKind === 'mobile' ? 390 : 1440)))
+  const height = Math.max(240, Math.round(options.height || (requestedKind === 'mobile' ? 844 : 1024)))
+  // Any screen narrower than a tablet is laid out as a phone screen, even when
+  // the prompt mentions a dashboard or landing page.
+  const kind: TemplateKind = requestedKind === 'mobile' || width < 600 ? 'mobile' : requestedKind
+  const brand = brandName(prompt)
   const nodes: Array<Partial<DesignNode>> = []
 
   if (kind === 'mobile') {
+    // Lay out a 390×844 phone screen, then scale/centre it on the requested
+    // canvas. That keeps Mobile crisp and also puts a proper phone mock-up on
+    // a Desktop artboard when the prompt asks for an app screen.
+    const baseW = 390
+    const baseH = 844
+    const scale = Math.min(1, width / baseW, height / baseH)
+    const offsetX = Math.round((width - baseW * scale) / 2)
+    const offsetY = Math.round((height - baseH * scale) / 2)
+    const mNode = (
+      type: DesignNodeType,
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      extra: Partial<DesignNode> = {}
+    ): Partial<DesignNode> => {
+      const scaled: Partial<DesignNode> = { ...extra }
+      if (typeof scaled.fontSize === 'number') scaled.fontSize = Math.max(7, scaled.fontSize * scale)
+      if (typeof scaled.radius === 'number') scaled.radius = scaled.radius * scale
+      if (typeof scaled.strokeWidth === 'number') scaled.strokeWidth = Math.max(1, scaled.strokeWidth * scale)
+      return node(type, offsetX + x * scale, offsetY + y * scale, w * scale, h * scale, scaled)
+    }
+    const mText = (
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      text: string,
+      size: number,
+      color: string,
+      extra: Partial<DesignNode> = {}
+    ): Partial<DesignNode> =>
+      mNode('text', x, y, w, h, { fill: 'transparent', lineHeight: 1.25, ...extra, text, fontSize: size, color })
     const pad = 24
     nodes.push(
-      node('rect', 0, 0, width, height, { name: 'Phone background', fill: palette.bg }),
-      node('rect', 18, 16, width - 36, height - 32, {
+      node('rect', 0, 0, width, height, { name: 'Artboard background', fill: palette.bg }),
+      mNode('rect', 0, 0, baseW, baseH, { name: 'Phone background', fill: palette.bg }),
+      mNode('rect', 18, 16, baseW - 36, baseH - 32, {
         name: 'Screen',
         fill: palette.panel,
         radius: 38,
         stroke: palette.line,
         strokeWidth: 1,
       }),
-      textNode(pad, 52, width - pad * 2, 18, '9:41', 12, palette.muted, { textAlign: 'center' }),
-      textNode(pad, 96, width - pad * 2, 42, 'Good morning, Alex', 26, palette.text, { fontWeight: 700 }),
-      textNode(pad, 136, width - pad * 2, 24, 'Here is what changed overnight.', 14, palette.muted),
-      node('rect', pad, 184, width - pad * 2, 186, {
+      mText(pad, 52, baseW - pad * 2, 18, '9:41', 12, palette.muted, { textAlign: 'center' }),
+      mText(pad, 96, baseW - pad * 2, 42, 'Good morning, Alex', 26, palette.text, { fontWeight: 700 }),
+      mText(pad, 136, baseW - pad * 2, 24, 'Here is what changed overnight.', 14, palette.muted),
+      mNode('rect', pad, 184, baseW - pad * 2, 186, {
         name: 'Hero card',
         fill: palette.accentSoft,
         radius: 26,
         stroke: palette.line,
         strokeWidth: 1,
       }),
-      textNode(pad + 22, 210, 220, 20, 'Weekly focus', 13, palette.accent, { fontWeight: 600 }),
-      textNode(pad + 22, 238, 250, 70, '84%', 46, palette.text, { fontWeight: 700, lineHeight: 1 }),
-      textNode(pad + 22, 302, 260, 48, 'Deep work is up 12% from last week.', 13, palette.muted),
-      textNode(pad, 394, width - pad * 2, 22, 'Today', 17, palette.text, { fontWeight: 650 }),
+      mText(pad + 22, 210, 220, 20, 'Weekly focus', 13, palette.accent, { fontWeight: 600 }),
+      mText(pad + 22, 238, 250, 70, '84%', 46, palette.text, { fontWeight: 700, lineHeight: 1 }),
+      mText(pad + 22, 302, 260, 48, 'Deep work is up 12% from last week.', 13, palette.muted),
+      mText(pad, 394, baseW - pad * 2, 22, 'Today', 17, palette.text, { fontWeight: 650 }),
       ...[
         ['Design review', '10:30', palette.accentSoft],
         ['Write launch note', '13:00', palette.panelAlt],
         ['Customer interview', '16:15', palette.panelAlt],
       ].flatMap(([label, time, fill], index) => [
-        node('rect', pad, 428 + index * 78, width - pad * 2, 64, {
+        mNode('rect', pad, 428 + index * 78, baseW - pad * 2, 64, {
           name: label,
           fill,
           radius: 18,
           stroke: palette.line,
           strokeWidth: 1,
         }),
-        node('ellipse', pad + 16, 444 + index * 78, 30, 30, {
+        mNode('ellipse', pad + 16, 444 + index * 78, 30, 30, {
           name: 'Task dot',
           fill: index === 0 ? palette.accent : palette.line,
         }),
-        textNode(pad + 58, 446 + index * 78, width - pad * 2 - 110, 20, label, 14, palette.text, { fontWeight: 600 }),
-        textNode(pad + 58, 466 + index * 78, width - pad * 2 - 110, 16, time, 11, palette.muted),
+        mText(pad + 58, 446 + index * 78, baseW - pad * 2 - 110, 20, label, 14, palette.text, { fontWeight: 600 }),
+        mText(pad + 58, 466 + index * 78, baseW - pad * 2 - 110, 16, time, 11, palette.muted),
       ]),
-      node('rect', pad, height - 92, width - pad * 2, 58, {
+      mNode('rect', pad, baseH - 92, baseW - pad * 2, 58, {
         name: 'Bottom navigation',
         fill: palette.panelAlt,
         radius: 22,
@@ -953,7 +1031,7 @@ export function buildDesignTemplate(
         strokeWidth: 1,
       }),
       ...[0, 1, 2, 3].map((index) =>
-        node('ellipse', pad + 36 + index * 76, height - 71, 16, 16, {
+        mNode('ellipse', pad + 36 + index * 76, baseH - 71, 16, 16, {
           name: `Nav ${index + 1}`,
           fill: index === 0 ? palette.accent : palette.muted,
           opacity: index === 0 ? 1 : 0.35,
@@ -963,84 +1041,174 @@ export function buildDesignTemplate(
     return { nodes, width, height, text: 'mobile app screen', kind }
   }
 
-  const pad = 80
+  const pad = width >= 1200 ? 80 : Math.max(40, Math.round(width * 0.052))
   const navHeight = 84
   nodes.push(
     node('rect', 0, 0, width, height, { name: 'Artboard background', fill: palette.bg }),
-    node('rect', 0, 0, width, navHeight, { name: 'Navigation', fill: palette.bg, opacity: 0.9 }),
-    node('ellipse', pad, 26, 26, 26, { name: 'Mark', fill: palette.accent }),
-    textNode(pad + 38, 28, 160, 24, 'Northstar', 16, palette.text, { fontWeight: 700 }),
-    textNode(width - 430, 32, 320, 20, 'Product     Pricing     Company', 13, palette.muted, {
-      textAlign: 'right',
-    }),
-    node('rect', width - 136, 24, 96, 36, { name: 'Nav CTA', fill: palette.panelAlt, radius: 10 }),
-    textNode(width - 136, 33, 96, 18, 'Get started', 12, palette.text, { textAlign: 'center', fontWeight: 600 })
+    node('rect', 0, 0, width, navHeight, { name: 'Navigation', fill: palette.bg, opacity: 0.9 })
   )
 
   if (kind === 'dashboard') {
+    const sidebarW = Math.max(196, Math.min(250, Math.round(width * 0.19)))
+    const contentX = sidebarW + 32
+    const right = width - pad
+    const contentW = Math.max(320, right - contentX)
+    const headerY = 120
+    const kpiY = 222
+    const kpiH = 116
+    const kpiGap = 18
+    const cardW = Math.round((contentW - kpiGap * 2) / 3)
+    const chartY = kpiY + kpiH + 24
+    const chartH = Math.max(280, height - chartY - Math.max(52, Math.round(height * 0.07)))
+    const sideW = Math.max(250, Math.min(340, Math.round(contentW * 0.32)))
+    const chartW = Math.max(300, contentW - sideW - 20)
+    const eventsX = contentX + chartW + 20
+    const searchX = Math.round(width * 0.34)
+    const searchW = Math.round(Math.min(260, width * 0.26))
+
+    // Dashboard top bar: search + account rather than marketing links.
     nodes.push(
-      textNode(pad, 130, 640, 48, 'Product analytics', 36, palette.text, { fontWeight: 700 }),
-      textNode(pad, 176, 560, 24, 'A calmer view of how the product is doing.', 15, palette.muted),
-      node('rect', 0, 236, 250, height - 236, { name: 'Sidebar', fill: palette.panel, stroke: palette.line, strokeWidth: 1 }),
-      textNode(34, 270, 180, 20, 'OVERVIEW', 10, palette.muted, { letterSpacing: 1.4, fontWeight: 700 }),
+      node('ellipse', pad, 26, 26, 26, { name: 'Mark', fill: palette.accent }),
+      textNode(pad + 38, 28, 180, 24, brand, 16, palette.text, { fontWeight: 700 }),
+      node('rect', searchX, 24, searchW, 36, {
+        name: 'Search field',
+        fill: palette.panel,
+        radius: 10,
+        stroke: palette.line,
+        strokeWidth: 1,
+      }),
+      textNode(searchX + 14, 33, Math.max(60, searchW - 28), 18, 'Search metrics…', 11, palette.muted),
+      node('ellipse', right - 34, 25, 34, 34, { name: 'Avatar', fill: palette.accentSoft }),
+      textNode(right - 34, 34, 34, 16, brand.slice(0, 1).toUpperCase(), 12, palette.accent, {
+        textAlign: 'center',
+        fontWeight: 650,
+      }),
+      node('rect', 0, navHeight, sidebarW, height - navHeight, {
+        name: 'Sidebar',
+        fill: palette.panel,
+        stroke: palette.line,
+        strokeWidth: 1,
+      }),
+      textNode(28, navHeight + 24, sidebarW - 56, 20, 'OVERVIEW', 10, palette.muted, {
+        letterSpacing: 1.4,
+        fontWeight: 700,
+      }),
       ...['Overview', 'Reach', 'Activation', 'Revenue', 'Retention'].flatMap((label, index) => [
-        node('rect', 22, 300 + index * 44, 206, 36, {
-          name: `${label} active`,
+        node('rect', 18, navHeight + 54 + index * 44, sidebarW - 36, 36, {
+          name: `${label} nav item`,
           fill: index === 0 ? palette.accentSoft : 'transparent',
           radius: 8,
         }),
-        textNode(38, 309 + index * 44, 170, 18, label, 13, index === 0 ? palette.accent : palette.muted)
+        textNode(34, navHeight + 63 + index * 44, sidebarW - 60, 18, label, 13, index === 0 ? palette.accent : palette.muted, {
+          fontWeight: index === 0 ? 600 : 500,
+        }),
       ]),
+      textNode(contentX, headerY, Math.min(640, contentW), 46, 'Product analytics', 34, palette.text, {
+        fontWeight: 700,
+      }),
+      textNode(contentX, headerY + 48, Math.min(560, contentW), 24, 'A calmer view of how the product is doing.', 14, palette.muted),
+      node('rect', right - 132, headerY + 4, 132, 36, {
+        name: 'Date range',
+        fill: palette.panel,
+        radius: 10,
+        stroke: palette.line,
+        strokeWidth: 1,
+      }),
+      textNode(right - 132, headerY + 14, 132, 16, 'Last 30 days', 11, palette.muted, {
+        textAlign: 'center',
+      }),
       ...[
         ['Active users', '24,892', '+18.2%'],
         ['Conversion', '4.8%', '+0.6%'],
         ['Monthly revenue', '$86.4k', '+12.1%'],
-      ].flatMap(([label, value, delta], index) => [
-        node('rect', 282 + index * 268, 276, 248, 120, {
-          name: `${label} card`,
-          fill: palette.panel,
-          radius: 16,
-          stroke: palette.line,
-          strokeWidth: 1,
-        }),
-        textNode(302 + index * 268, 294, 190, 18, label, 12, palette.muted),
-        textNode(302 + index * 268, 318, 190, 32, value, 26, palette.text, { fontWeight: 700, lineHeight: 1.1 }),
-        textNode(302 + index * 268, 360, 190, 16, delta, 11, palette.accent, { fontWeight: 600 })
-      ]),
-      node('rect', 282, 420, 696, 330, {
+      ].flatMap(([label, value, delta], index) => {
+        const x = contentX + index * (cardW + kpiGap)
+        return [
+          node('rect', x, kpiY, cardW, kpiH, {
+            name: `${label} card`,
+            fill: palette.panel,
+            radius: 16,
+            stroke: palette.line,
+            strokeWidth: 1,
+          }),
+          textNode(x + 20, kpiY + 18, cardW - 40, 18, label, 12, palette.muted),
+          textNode(x + 20, kpiY + 42, cardW - 40, 32, value, 26, palette.text, { fontWeight: 700, lineHeight: 1.1 }),
+          textNode(x + 20, kpiY + 84, cardW - 40, 16, delta, 11, palette.accent, { fontWeight: 600 }),
+        ]
+      }),
+      node('rect', contentX, chartY, chartW, chartH, {
         name: 'Chart card',
         fill: palette.panel,
         radius: 18,
         stroke: palette.line,
         strokeWidth: 1,
       }),
-      textNode(304, 444, 300, 20, 'Weekly active users', 14, palette.text, { fontWeight: 650 }),
-      node('line', 304, 700, 652, 2, { name: 'Chart baseline', stroke: palette.line, strokeWidth: 2, fill: 'transparent' }),
+      textNode(contentX + 22, chartY + 22, chartW - 44, 20, 'Weekly active users', 14, palette.text, {
+        fontWeight: 650,
+      }),
+      textNode(contentX + 22, chartY + 46, chartW - 44, 16, 'Last 12 weeks', 10.5, palette.muted),
+      node('line', contentX + 22, chartY + chartH - 42, chartW - 44, 2, {
+        name: 'Chart baseline',
+        stroke: palette.line,
+        strokeWidth: 2,
+        fill: 'transparent',
+      }),
       ...Array.from({ length: 13 }, (_, index) => {
-        const barHeight = 50 + Math.round(Math.abs(Math.sin(index * 1.7)) * 150)
-        return node('rect', 316 + index * 48, 700 - barHeight, 26, barHeight, {
+        const maxBar = Math.max(60, chartH - 170)
+        const barHeight = Math.round(maxBar * (0.3 + Math.abs(Math.sin(index * 1.7)) * 0.7))
+        const innerX = contentX + 22
+        const innerW = chartW - 44
+        const slot = innerW / 13
+        const barW = Math.round(Math.max(10, slot * 0.55))
+        const x = Math.round(innerX + index * slot + (slot - barW) / 2)
+        return node('rect', x, chartY + chartH - 42 - barHeight, barW, barHeight, {
           name: `Bar ${index + 1}`,
           fill: index === 8 ? palette.accent : palette.panelAlt,
           radius: 6,
         })
       }),
-      node('rect', 998, 420, 362, 330, {
+      node('rect', eventsX, chartY, sideW, chartH, {
         name: 'Events card',
         fill: palette.panel,
         radius: 18,
         stroke: palette.line,
         strokeWidth: 1,
       }),
-      textNode(1022, 444, 300, 20, 'Latest events', 14, palette.text, { fontWeight: 650 }),
+      textNode(eventsX + 22, chartY + 22, sideW - 44, 20, 'Latest events', 14, palette.text, {
+        fontWeight: 650,
+      }),
       ...['New workspace created', 'Trial converted', 'Plan upgraded', 'Invite accepted', 'Report exported'].flatMap(
-        (label, index) => [
-          node('ellipse', 1022, 488 + index * 44, 8, 8, { name: 'Event dot', fill: palette.accent }),
-          textNode(1042, 482 + index * 44, 280, 18, label, 12, palette.text),
-          textNode(1042, 500 + index * 44, 280, 14, `${index + 2} min ago`, 10, palette.muted)
-        ]
+        (label, index) => {
+          const rowGap = Math.min(54, Math.max(38, Math.floor((chartH - 70) / 5)))
+          const rowY = chartY + 66 + index * rowGap
+          return [
+            node('ellipse', eventsX + 22, rowY + 5, 8, 8, { name: 'Event dot', fill: palette.accent }),
+            textNode(eventsX + 40, rowY, sideW - 62, 18, label, 12, palette.text),
+            textNode(eventsX + 40, rowY + 18, sideW - 62, 14, `${index + 2} min ago`, 10, palette.muted),
+          ]
+        }
       )
     )
     return { nodes, width, height, text: 'analytics dashboard', kind }
+  }
+
+  // Marketing navigation shared by pricing, portfolio and landing templates.
+  const navCtaW = 104
+  const navCtaX = width - pad - navCtaW
+  const navLinksW = 300
+  const navLinksX = navCtaX - 24 - navLinksW
+  nodes.push(
+    node('ellipse', pad, 26, 26, 26, { name: 'Mark', fill: palette.accent }),
+    textNode(pad + 38, 28, 160, 24, brand, 16, palette.text, { fontWeight: 700 }),
+    node('rect', navCtaX, 24, navCtaW, 36, { name: 'Nav CTA', fill: palette.panelAlt, radius: 10 }),
+    textNode(navCtaX, 33, navCtaW, 18, 'Get started', 12, palette.text, { textAlign: 'center', fontWeight: 600 })
+  )
+  if (navLinksX > pad + 38 + 180) {
+    nodes.push(
+      textNode(navLinksX, 32, navLinksW, 20, 'Product     Pricing     Company', 13, palette.muted, {
+        textAlign: 'right',
+      })
+    )
   }
 
   if (kind === 'pricing') {
@@ -1098,15 +1266,30 @@ export function buildDesignTemplate(
   }
 
   if (kind === 'portfolio') {
+    const compact = width < 1200
+    const imageW = Math.round(Math.max(290, Math.min(420, width * 0.3)))
+    const imageX = width - pad - imageW
+    const imageY = 168
+    const imageH = 420
+    const leftW = imageX - pad - 40
+    const heroSize = compact ? 44 : 58
+    const heroH = compact ? 110 : 128
+    const subY = imageY + heroH + 12
+    const cardGap = 24
+    const cardW = Math.round((width - pad * 2 - cardGap) / 2)
+    const cardY = 640
+    const cardH = Math.max(280, Math.min(340, height - cardY - 78))
+    const imageInset = 24
+    const innerH = cardH - 90
     nodes.push(
-      textNode(pad, 168, 760, 82, 'Stories that make a brand feel inevitable.', 60, palette.text, {
+      textNode(pad, imageY, Math.max(300, leftW), heroH, 'Stories that make a brand feel inevitable.', heroSize, palette.text, {
         fontWeight: 700,
-        lineHeight: 1.02,
+        lineHeight: 1.04,
       }),
-      textNode(pad, 266, 470, 60, 'Independent studio for identity, digital products and art direction. Selected work 2024—2026.', 16, palette.muted, {
+      textNode(pad, subY, Math.max(300, leftW), 78, 'Independent studio for identity, digital products and art direction. Selected work 2024—2026.', 16, palette.muted, {
         lineHeight: 1.55,
       }),
-      node('rect', width - 420, 168, 340, 420, {
+      node('rect', imageX, imageY, imageW, imageH, {
         name: 'Featured image',
         fill: palette.panelAlt,
         radius: 6,
@@ -1114,38 +1297,93 @@ export function buildDesignTemplate(
         strokeWidth: 1,
       }),
       ...Array.from({ length: 8 }, (_, index) =>
-        node('line', width - 400, 194 + index * 48, 300, 2, {
+        node('line', imageX + 20, 194 + index * 48, imageW - 40, 2, {
           name: 'Editorial rule',
           stroke: palette.line,
           strokeWidth: 1,
           opacity: 0.5,
         })
       ),
-      textNode(width - 396, 480, 220, 22, 'Featured project', 12, palette.accent, { fontWeight: 650 }),
-      textNode(width - 396, 508, 280, 44, 'Aster House', 30, palette.text, { fontWeight: 650 }),
-      node('rect', pad, 640, 388, 306, {
-        name: 'Project 01',
-        fill: palette.panel,
-        radius: 8,
-        stroke: palette.line,
-        strokeWidth: 1,
-      }),
-      node('rect', pad + 24, 664, 340, 216, { name: 'Project image', fill: palette.accentSoft, radius: 4 }),
-      textNode(pad + 24, 890, 320, 22, 'Field Notes — identity and packaging', 13, palette.text, { fontWeight: 600 }),
-      node('rect', pad + 412, 640, 388, 306, {
-        name: 'Project 02',
-        fill: palette.panel,
-        radius: 8,
-        stroke: palette.line,
-        strokeWidth: 1,
-      }),
-      node('rect', pad + 436, 664, 340, 216, { name: 'Project image', fill: palette.panelAlt, radius: 4 }),
-      textNode(pad + 436, 890, 320, 22, 'Mono — product design system', 13, palette.text, { fontWeight: 600 })
+      textNode(imageX + 24, 480, imageW - 48, 22, 'Featured project', 12, palette.accent, { fontWeight: 650 }),
+      textNode(imageX + 24, 508, imageW - 48, 44, 'Aster House', 30, palette.text, { fontWeight: 650 })
     )
+    const projects: Array<[string, string, string]> = [
+      ['Project 01', 'Field Notes — identity and packaging', palette.accentSoft],
+      ['Project 02', 'Mono — product design system', palette.panelAlt],
+    ]
+    projects.forEach(([name, label, fill], index) => {
+      const x = pad + index * (cardW + cardGap)
+      nodes.push(
+        node('rect', x, cardY, cardW, cardH, {
+          name,
+          fill: palette.panel,
+          radius: 8,
+          stroke: palette.line,
+          strokeWidth: 1,
+        }),
+        node('rect', x + imageInset, cardY + imageInset, cardW - imageInset * 2, innerH, {
+          name: 'Project image',
+          fill,
+          radius: 4,
+        }),
+        textNode(x + imageInset, cardY + cardH - 56, cardW - imageInset * 2, 22, label, 13, palette.text, {
+          fontWeight: 600,
+        })
+      )
+    })
     return { nodes, width, height, text: 'portfolio page', kind }
   }
 
   // Default: editorial product landing page.
+  const compact = width < 1200
+  const previewW = compact ? Math.max(340, Math.round(width * 0.4)) : 580
+  const previewX = width - pad - previewW
+  const previewY = 146
+  const leftW = Math.max(320, previewX - pad - 40)
+  const heroSize = compact ? 48 : 70
+  const heroH = compact ? 132 : 176
+  const heroY = 208
+  const subY = heroY + heroH + 14
+  const ctaY = subY + 88
+  const trustY = ctaY + 72
+  const featureY = height > 1024 ? Math.min(700, height - 86 - 208 - 80) : 646
+  const featureGap = 24
+  const featureW = Math.round((width - pad * 2 - featureGap * 2) / 3)
+  const pvScale = previewW / 580
+  const pvNode = (
+    type: DesignNodeType,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    extra: Partial<DesignNode> = {}
+  ): Partial<DesignNode> => {
+    const scaled: Partial<DesignNode> = { ...extra }
+    const fit = Math.min(1, pvScale)
+    if (typeof scaled.fontSize === 'number') scaled.fontSize = Math.max(7, scaled.fontSize * fit)
+    if (typeof scaled.radius === 'number') scaled.radius = scaled.radius * fit
+    if (typeof scaled.strokeWidth === 'number') scaled.strokeWidth = Math.max(1, scaled.strokeWidth * fit)
+    return node(type, previewX + x * pvScale, previewY + y, w * pvScale, h, scaled)
+  }
+  const pvText = (
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    text: string,
+    size: number,
+    color: string,
+    extra: Partial<DesignNode> = {}
+  ): Partial<DesignNode> =>
+    pvNode('text', x, y, w, h, {
+      fill: 'transparent',
+      lineHeight: 1.25,
+      ...extra,
+      text,
+      fontSize: size,
+      color,
+    })
+
   nodes.push(
     node('rect', pad, 152, 232, 28, { name: 'Eyebrow badge', fill: palette.accentSoft, radius: 999 }),
     node('ellipse', pad + 16, 162, 8, 8, { name: 'Badge dot', fill: palette.accent }),
@@ -1153,26 +1391,26 @@ export function buildDesignTemplate(
       fontWeight: 700,
       letterSpacing: 1.2,
     }),
-    textNode(pad, 208, 660, 176, 'Design at the speed of thought.', 70, palette.text, {
+    textNode(pad, heroY, leftW, heroH, 'Design at the speed of thought.', heroSize, palette.text, {
       fontWeight: 700,
       lineHeight: 1.02,
-      letterSpacing: -1.6,
+      letterSpacing: compact ? -0.8 : -1.6,
     }),
-    textNode(pad, 396, 520, 66, 'A shared canvas where the agent and your team build interfaces together. Every layer stays editable.', 17, palette.muted, {
+    textNode(pad, subY, leftW, 66, 'A shared canvas where the agent and your team build interfaces together. Every layer stays editable.', compact ? 16 : 17, palette.muted, {
       lineHeight: 1.55,
     }),
-    node('rect', pad, 486, 150, 46, { name: 'Primary CTA', fill: palette.accent, radius: 12 }),
-    textNode(pad, 501, 150, 20, 'Start designing', 13, '#0b0d12', { textAlign: 'center', fontWeight: 650 }),
-    node('rect', pad + 166, 486, 132, 46, {
+    node('rect', pad, ctaY, 150, 46, { name: 'Primary CTA', fill: palette.accent, radius: 12 }),
+    textNode(pad, ctaY + 15, 150, 20, 'Start designing', 13, '#0b0d12', { textAlign: 'center', fontWeight: 650 }),
+    node('rect', pad + 166, ctaY, 132, 46, {
       name: 'Secondary CTA',
       fill: 'transparent',
       radius: 12,
       stroke: palette.line,
       strokeWidth: 1,
     }),
-    textNode(pad + 166, 501, 132, 20, 'See it live', 13, palette.text, { textAlign: 'center', fontWeight: 600 }),
-    textNode(pad, 558, 420, 18, 'No credit card  ·  Local-first  ·  Works offline', 11, palette.muted),
-    node('rect', 780, 146, 580, 420, {
+    textNode(pad + 166, ctaY + 15, 132, 20, 'See it live', 13, palette.text, { textAlign: 'center', fontWeight: 600 }),
+    textNode(pad, trustY, 420, 18, 'No credit card  ·  Local-first  ·  Works offline', 11, palette.muted),
+    pvNode('rect', 0, 0, 580, 420, {
       name: 'Product preview',
       fill: palette.panel,
       radius: 20,
@@ -1180,55 +1418,54 @@ export function buildDesignTemplate(
       strokeWidth: 1,
       shadow: { x: 0, y: 30, blur: 80, spread: -20, color: 'rgba(0,0,0,0.55)' },
     }),
-    node('rect', 780, 146, 580, 46, { name: 'Preview toolbar', fill: palette.panelAlt, radius: 20 }),
-    node('rect', 780, 174, 580, 18, { name: 'Toolbar blend', fill: palette.panelAlt, radius: 0 }),
+    pvNode('rect', 0, 0, 580, 46, { name: 'Preview toolbar', fill: palette.panelAlt, radius: 20 }),
+    pvNode('rect', 0, 28, 580, 18, { name: 'Toolbar blend', fill: palette.panelAlt, radius: 0 }),
     ...[0, 1, 2].map((index) =>
-      node('ellipse', 800 + index * 18, 165, 9, 9, {
+      pvNode('ellipse', 20 + index * 18, 19, 9, 9, {
         name: 'Window dot',
         fill: index === 0 ? '#e06c75' : index === 1 ? '#d7a86e' : '#8fbf8f',
         opacity: 0.8,
       })
     ),
-    node('rect', 800, 216, 150, 330, { name: 'Preview sidebar', fill: palette.panelAlt, radius: 10 }),
+    pvNode('rect', 20, 70, 150, 330, { name: 'Preview sidebar', fill: palette.panelAlt, radius: 10 }),
     ...['Layers', 'Frames', 'Text', 'Components', 'Tokens'].map((label, index) =>
-      textNode(818, 236 + index * 34, 112, 18, label, 11, index === 0 ? palette.accent : palette.muted)
+      pvText(38, 90 + index * 34, 112, 18, label, 11, index === 0 ? palette.accent : palette.muted)
     ),
-    node('rect', 968, 216, 372, 330, { name: 'Preview canvas', fill: palette.bg, radius: 10 }),
-    node('rect', 1000, 248, 308, 40, { name: 'Mock nav', fill: palette.panel, radius: 8 }),
-    textNode(1016, 260, 110, 16, 'Northstar', 10, palette.text, { fontWeight: 650 }),
-    textNode(1172, 261, 120, 14, 'Product   Pricing', 8, palette.muted),
-    textNode(1000, 318, 280, 54, 'Make room for the work that matters.', 24, palette.text, {
+    pvNode('rect', 188, 70, 372, 330, { name: 'Preview canvas', fill: palette.bg, radius: 10 }),
+    pvNode('rect', 220, 102, 308, 40, { name: 'Mock nav', fill: palette.panel, radius: 8 }),
+    pvText(236, 114, 110, 16, brand, 10, palette.text, { fontWeight: 650 }),
+    pvText(392, 115, 120, 14, 'Product   Pricing', 8, palette.muted),
+    pvText(220, 172, 158, 84, 'Make room for what matters.', 20, palette.text, {
       fontWeight: 650,
       lineHeight: 1.15,
     }),
-    textNode(1000, 382, 240, 32, 'A calm home for your team and its ideas.', 10, palette.muted, { lineHeight: 1.5 }),
-    node('rect', 1000, 430, 88, 28, { name: 'Mock CTA', fill: palette.accent, radius: 7 }),
-    textNode(1000, 438, 88, 14, 'Get started', 8, '#0b0d12', { textAlign: 'center', fontWeight: 650 }),
-    node('rect', 1102, 318, 238, 200, { name: 'Mock image', fill: palette.accentSoft, radius: 10 }),
+    pvText(220, 258, 152, 42, 'A calm home for your team and its ideas.', 9.5, palette.muted, { lineHeight: 1.5 }),
+    pvNode('rect', 220, 310, 88, 28, { name: 'Mock CTA', fill: palette.accent, radius: 7 }),
+    pvText(220, 318, 88, 14, 'Get started', 8, '#0b0d12', { textAlign: 'center', fontWeight: 650 }),
+    pvNode('rect', 392, 172, 148, 200, { name: 'Mock image', fill: palette.accentSoft, radius: 10 }),
     ...[
       ['Built for flow', 'A canvas that responds instantly, even with a thousand layers.'],
       ['AI that edits', 'Describe a screen; get real frames, text and components.'],
       ['Yours forever', 'Local-first documents. Export to DOCX, HTML or PNG any time.'],
     ].flatMap(([title, body], index) => {
-      const x = pad + index * ((width - pad * 2 - 48) / 3 + 24)
-      const w = (width - pad * 2 - 48) / 3
+      const x = pad + index * (featureW + featureGap)
       return [
-        node('rect', x, 646, w, 208, {
+        node('rect', x, featureY, featureW, 208, {
           name: `${title} card`,
           fill: palette.panel,
           radius: 16,
           stroke: palette.line,
           strokeWidth: 1,
         }),
-        node('rect', x + 24, 670, 34, 34, { name: 'Icon tile', fill: palette.accentSoft, radius: 9 }),
-        node('ellipse', x + 34, 680, 14, 14, { name: 'Icon', fill: palette.accent }),
-        textNode(x + 24, 724, w - 48, 24, title, 17, palette.text, { fontWeight: 650 }),
-        textNode(x + 24, 756, w - 48, 74, body, 12.5, palette.muted, { lineHeight: 1.55 }),
+        node('rect', x + 24, featureY + 24, 34, 34, { name: 'Icon tile', fill: palette.accentSoft, radius: 9 }),
+        node('ellipse', x + 34, featureY + 34, 14, 14, { name: 'Icon', fill: palette.accent }),
+        textNode(x + 24, featureY + 78, featureW - 48, 24, title, 17, palette.text, { fontWeight: 650 }),
+        textNode(x + 24, featureY + 110, featureW - 48, 74, body, 12.5, palette.muted, { lineHeight: 1.55 }),
       ]
     }),
     node('rect', 0, height - 86, width, 86, { name: 'Footer', fill: palette.panel }),
-    textNode(pad, height - 54, 360, 20, 'Northstar Studio', 12, palette.muted),
-    textNode(width - 400, height - 54, 320, 20, 'Made with Ariadne', 12, palette.muted, { textAlign: 'right' })
+    textNode(pad, height - 54, 360, 20, `${brand} Studio`, 12, palette.muted),
+    textNode(width - pad - 320, height - 54, 320, 20, 'Made with Ariadne', 12, palette.muted, { textAlign: 'right' })
   )
   return { nodes, width, height, text: 'product landing page', kind }
 }

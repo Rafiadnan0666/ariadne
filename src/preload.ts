@@ -157,7 +157,8 @@ const permissions = {
 }
 
 const windowApi = {
-  create: (options?: { private?: boolean; url?: string }) => invoke<number>('window:create', options),
+  create: (options?: { private?: boolean; url?: string; partition?: string; profileEmail?: string }) => invoke<number>('window:create', options),
+  createProfile: (email: string) => invoke<{ success: boolean; windowId?: number; error?: string }>('window:create-profile', email),
   close: () => invoke<void>('window:close'),
   minimize: () => invoke<void>('window:minimize'),
   maximize: () => invoke<void>('window:maximize'),
@@ -177,6 +178,7 @@ const accounts = {
   apply: (email: string) => invoke<any>('accounts:apply', email),
   forget: (email: string) => invoke<any>('accounts:forget', email),
   addManual: (email: string, name?: string) => invoke<any>('accounts:add-manual', email, name),
+  createProfileWindow: (email: string) => invoke<{ success: boolean; windowId?: number; error?: string }>('window:create-profile', email),
 }
 
 const ai = {
@@ -209,7 +211,7 @@ const ai = {
   setSystemPrompt: (prompt: string) => invoke<any>('ai:system-prompt:set', prompt),
   chatComplete: (request: any) => invoke<any>('ai:chat:complete', request),
   chatStream: (request: any, requestId: string) => invoke<any>('ai:chat:stream', request, requestId),
-  cancelChat: () => invoke<void>('ai:chat:cancel'),
+  cancelChat: (runId?: string) => invoke<void>('ai:chat:cancel', runId),
   onStreamChunk: (callback: (payload: { requestId: string; chunk: any }) => void) => on('ai:stream-chunk', callback),
   extractPage: (tabId: string) => invoke<any>('ai:extract-page', tabId),
   getTabsContext: (tabIds: string[]) => invoke<string>('ai:get-tabs-context', tabIds),
@@ -230,9 +232,9 @@ const ai = {
   executeAgentTools: (toolCalls: any[], context: any) => invoke<any>('ai:agent:execute-tools', toolCalls, context),
   approveTool: (toolCallId: string, approved: boolean, remember?: boolean, origin?: string, tool?: string) => invoke<any>('ai:agent:approve', toolCallId, approved, remember, origin, tool),
   onAgentStep: (callback: (step: any) => void) => on('ai:agent:step', callback),
-  onAgentToolCall: (callback: (payload: { toolCall: any; preview: string; requiresApproval: boolean; origin?: string }) => void) => on('ai:agent:tool-call', callback),
-  onAgentToolResult: (callback: (payload: { toolCall: any; result: { success: boolean; result?: unknown; error?: string } }) => void) => on('ai:agent:tool-result', callback),
-  onAgentHandoff: (callback: (payload: { kind: string; label?: string; reason: string; selector?: string; rect?: { x: number; y: number; width: number; height: number }; tabId?: string; url?: string }) => void) => on('ai:agent:handoff', callback),
+  onAgentToolCall: (callback: (payload: { toolCall: any; preview: string; requiresApproval: boolean; origin?: string; runId?: string }) => void) => on('ai:agent:tool-call', callback),
+  onAgentToolResult: (callback: (payload: { toolCall: any; result: { success: boolean; result?: unknown; error?: string }; runId?: string }) => void) => on('ai:agent:tool-result', callback),
+  onAgentHandoff: (callback: (payload: { kind: string; label?: string; reason: string; selector?: string; rect?: { x: number; y: number; width: number; height: number }; tabId?: string; url?: string; runId?: string }) => void) => on('ai:agent:handoff', callback),
   onAgentSwarm: (callback: (event: any) => void) => on('ai:agent:swarm', callback),
   getToolApprovalDecisions: () => invoke<Record<string, boolean>>('ai:agent:tool-approval:decisions'),
   clearToolApprovals: (origin?: string, tool?: string) => invoke<any>('ai:agent:tool-approval:clear', origin, tool),

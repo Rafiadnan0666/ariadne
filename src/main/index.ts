@@ -57,6 +57,7 @@ import {
   type TabState,
 } from './tabs'
 import { aiSystem } from './ai'
+import { getAgentRunTimeoutMs } from './ai/registry'
 import { type AgentTabInfo, type AgentToolContext } from './ai/agent-tools'
 import { initToolApprovals, isToolAllowed, setToolAllowed, getToolApprovalDecisions, clearToolApprovals } from './ai/tool-approvals'
 import { storeCredential } from './ai/credentials'
@@ -200,8 +201,39 @@ interface WindowState {
   partition: string
 }
 
+interface PendingAgentApproval {
+  runId?: string
+  resolve: (approved: boolean) => void
+}
 /** Pending agent tool approvals, keyed by tool call id. */
-const pendingAgentApprovals = new Map<string, (approved: boolean) => void>()
+const pendingAgentApprovals = new Map<string, PendingAgentApproval>()
+
+interface ActiveAgentRun {
+  runId: string
+  windowId: number
+  sender: Electron.WebContents
+  tabId: string
+  controller: AbortController
+}
+/** Agent runs currently executing, keyed by renderer-generated run id. */
+const activeAgentRuns = new Map<string, ActiveAgentRun>()
+
+function releaseAgentApprovals(runId?: string): void {
+  for (const [toolCallId, entry] of Array.from(pendingAgentApprovals.entries())) {
+    if (runId !== undefined && entry.runId !== runId) continue
+    pendingAgentApprovals.delete(toolCallId)
+    entry.resolve(false)
+  }
+}
+
+function abortAgentRun(run: ActiveAgentRun): void {
+  try {
+    if (!run.controller.signal.aborted) run.controller.abort()
+  } catch {
+    // Abort is best-effort.
+  }
+  releaseAgentApprovals(run.runId)
+}
 
 /** Last time each tab was ingested for retrieval-augmented chat. */
 const ragIngestedAt = new Map<string, number>()
@@ -252,7 +284,7 @@ const settingsStore = new Store({ name: 'settings' }) as unknown as {
 try {
   const stored = settingsStore.get('settings') as { dnsOverHttps?: boolean; dnsProvider?: string } | undefined
   const dnsOverHttps = stored?.dnsOverHttps ?? true
-  const dnsProvider = stored?.dnsProvider ?? 'google'
+  const dnsProvider = stored?.dnsProvider ?? 'cloudflare'
   // The actual resolver is selected at runtime through
   // app.configureHostResolver(); this switch only makes sure Chromium exposes
   // secure DNS support in this build.
@@ -281,7 +313,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   doNotTrack: true,
   clearOnExit: false,
   dnsOverHttps: true,
-  dnsProvider: 'mullvad',
+  dnsProvider: 'cloudflare',
   safeBrowsing: 'standard',
   httpsOnly: false,
   warnInsecure: true,
@@ -547,10 +579,12 @@ function applyDnsSettings(settings: AppSettings): void {
   const server = DOH_SERVERS[settings.dnsProvider]
   try {
     app.configureHostResolver({
-      // "automatic" still uses the selected resolver first but falls back to
-      // the system resolver if it is unreachable. "secure" would make a
-      // blocked DoH provider look like a total network outage.
-      secureDnsMode: enabled ? 'automatic' : 'off',
+      // "secure" enforces the selected DoH resolver and fails closed if it
+      // cannot be reached. "automatic" falls back to system DNS, which is
+      // blocked by some ISPs (e.g. Indonesian trustpositif redirect). Using
+      // 'secure' ensures DuckDuckGo and other blocked sites resolve correctly
+      // when a working DoH provider (e.g. Cloudflare) is selected.
+      secureDnsMode: enabled ? 'secure' : 'off',
       secureDnsServers: enabled && server ? [server] : [],
     })
     log.log(
@@ -1210,12 +1244,12 @@ function broadcastAccounts(): void {
  * load, on startup and from Settings → Account.
  */
 async function checkGoogleAccounts(
-  options: { manual?: boolean; quiet?: boolean; authUserIndex?: number | null } = {}
+  options: { manual?: boolean; quiet?: boolean; authUserIndex?: number | null; partition?: string } = {}
 ): Promise<{ state: AccountsState; appliedEmail: string | null }> {
   if (googleCheckInFlight) return googleCheckInFlight
   googleCheckInFlight = (async () => {
     const previous = getAccountsState()
-    const identities = await detectGoogleAccounts()
+    const identities = await detectGoogleAccounts(options.partition)
     if (didLastCheckFail()) {
       // Never discard the active profile because of a transient network error.
       if (options.manual) {
@@ -1701,13 +1735,15 @@ function createAgentToolContext(
   winState: WindowState,
   tab: TabState,
   sender: Electron.WebContents,
-  autoApprove: boolean
+  autoApprove: boolean,
+  runOptions?: { runId?: string; signal?: AbortSignal }
 ): AgentToolContext {
   const context: AgentToolContext = {
     tabId: tab.id,
     webContentsId: tab.webContentsId || 0,
     activeTabId: tab.id,
     window: winState.window,
+    signal: runOptions?.signal,
     permissions: getSettings().agentPermissions,
     sessionId: researchStore.getState().activeSessionId || undefined,
     exportDocument: (input) =>
@@ -1776,6 +1812,7 @@ function createAgentToolContext(
         rect: info.rect,
         tabId: info.tabId || context.activeTabId,
         url: info.url,
+        runId: runOptions?.runId,
       }
       const wasFocused = !win.isDestroyed() && win.isFocused()
       if (!win.isDestroyed()) {
@@ -1820,7 +1857,7 @@ function createAgentToolContext(
       }
     },
     onSwarm: (event) => {
-      if (!sender.isDestroyed()) sender.send('ai:agent:swarm', event)
+      if (!sender.isDestroyed()) sender.send('ai:agent:swarm', { ...(event as Record<string, unknown>), runId: runOptions?.runId })
     },
     requestApproval: async (
       toolCall: { id: string; type: 'function'; function: { name: string; arguments: string } },
@@ -1838,21 +1875,36 @@ function createAgentToolContext(
         const cached = isToolAllowed(toolCall.function.name, origin)
         if (cached !== undefined) return cached
       }
+      const signal = runOptions?.signal
+      const runId = runOptions?.runId
       return new Promise<boolean>((resolve) => {
-        if (sender.isDestroyed()) {
+        if (sender.isDestroyed() || signal?.aborted) {
           resolve(false)
           return
         }
-        pendingAgentApprovals.set(toolCall.id, resolve)
+        let settled = false
+        let timeout: NodeJS.Timeout | undefined
+        const finish = (approved: boolean) => {
+          if (settled) return
+          settled = true
+          if (timeout) clearTimeout(timeout)
+          signal?.removeEventListener('abort', onAbort)
+          if (pendingAgentApprovals.get(toolCall.id)?.resolve === finish) {
+            pendingAgentApprovals.delete(toolCall.id)
+          }
+          resolve(approved)
+        }
+        const onAbort = () => finish(false)
+        pendingAgentApprovals.set(toolCall.id, { runId, resolve: finish })
+        signal?.addEventListener('abort', onAbort, { once: true })
+        timeout = setTimeout(() => finish(false), 120000)
         sender.send('ai:agent:tool-call', {
           toolCall,
           preview,
           requiresApproval: true,
           origin,
+          runId,
         })
-        setTimeout(() => {
-          if (pendingAgentApprovals.delete(toolCall.id)) resolve(false)
-        }, 120000)
       })
     },
   }
@@ -1862,7 +1914,7 @@ function createAgentToolContext(
 async function openAgentTabs(
   state: WindowState,
   urls: string[],
-  options: { background: boolean }
+  options: { background: boolean; waitTimeoutMs?: number }
 ): Promise<AgentTabInfo[]> {
   const clean = Array.from(
     new Set(
@@ -1907,7 +1959,8 @@ async function openAgentTabs(
     // Foreground calls end on the last requested tab, including reused ones.
     await setActiveTab(created[created.length - 1], state.id)
   }
-  await Promise.all(created.map((id) => waitForAgentTab(id)))
+  const waitTimeout = Math.max(1000, Math.min(30000, Number(options.waitTimeoutMs) || 15000))
+  await Promise.all(created.map((id) => waitForAgentTab(id, waitTimeout)))
   const tabs = created
     .map((id) => getTabById(id))
     .filter((tab): tab is TabState => Boolean(tab))
@@ -1951,10 +2004,10 @@ function registerSecurityHandlers(): void {
 }
 
 function createBrowserWindow(
-  options: { isPrivate?: boolean; url?: string; initialTab?: boolean } = {}
+  options: { isPrivate?: boolean; url?: string; initialTab?: boolean; partition?: string; profileEmail?: string } = {}
 ): BrowserWindow {
   const isPrivate = options.isPrivate === true
-  const partition = isPrivate ? `ariadne-private-${randomUUID()}` : 'persist:ariadne'
+  const partition = options.partition || (isPrivate ? `ariadne-private-${randomUUID()}` : 'persist:ariadne')
   if (isPrivate) privatePartitions.add(partition)
   const ses = session.fromPartition(partition)
   try {
@@ -2269,9 +2322,16 @@ function registerIpc(): void {
     return { id: state.id, isPrivate: state.isPrivate, partition: state.partition }
   })
 
-  handle('window:create', async (_event, options?: { private?: boolean; url?: string }) => {
-    const window = createBrowserWindow({ isPrivate: options?.private === true, url: options?.url })
+  handle('window:create', async (_event, options?: { private?: boolean; url?: string; partition?: string; profileEmail?: string }) => {
+    const window = createBrowserWindow({ isPrivate: options?.private === true, url: options?.url, partition: options?.partition, profileEmail: options?.profileEmail })
     return window.id
+  })
+
+  handle('window:create-profile', async (_event, email: string) => {
+    const profile = getProfile(email)
+    if (!profile) return { success: false, error: 'Profile not found' }
+    const window = createBrowserWindow({ partition: profile.partition, profileEmail: profile.email })
+    return { success: true, windowId: window.id }
   })
 
   handle('window:list', async (event) => mergeableWindows(ownerWindow(event)))
@@ -2331,7 +2391,10 @@ function registerIpc(): void {
 
   // Google account profiles ------------------------------------------------
   handle('accounts:get-state', async () => getAccountsState())
-  handle('accounts:check', async () => checkGoogleAccounts({ manual: true }))
+  handle('accounts:check', async (event) => {
+    const state = ownerWindow(event)
+    return checkGoogleAccounts({ manual: true, partition: state.partition })
+  })
   handle('accounts:set-auto-apply', async (_event, enabled: boolean) => {
     const state = setAutoApply(enabled === true)
     broadcastAccounts()
@@ -3164,13 +3227,18 @@ function registerIpc(): void {
   handle('ai:system-prompt:get', async () => aiSystem.getSystemPrompt())
   handle('ai:system-prompt:set', async (_event, prompt) => aiSystem.setSystemPrompt(prompt))
   handle('ai:chat:complete', async (_event, request) => aiSystem.getRegistry().chatCompletion(request))
-  handle('ai:chat:cancel', async () => {
+  handle('ai:chat:cancel', async (_event, runId?: string) => {
     // Stop also releases any tool approval the agent is waiting on; otherwise
     // the run stays alive until the two-minute approval timeout.
-    for (const resolve of pendingAgentApprovals.values()) {
-      resolve(false)
+    if (typeof runId === 'string' && runId) {
+      // Targeted Stop: never cancel a newer run if the old Stop IPC was late.
+      const run = activeAgentRuns.get(runId)
+      if (run) abortAgentRun(run)
+      releaseAgentApprovals(runId)
+      return
     }
-    pendingAgentApprovals.clear()
+    for (const run of Array.from(activeAgentRuns.values())) abortAgentRun(run)
+    releaseAgentApprovals()
     aiSystem.cancelChat()
   })
   handle('ai:usage', async (_event, providerId?: string, since?: number) => aiSystem.getRegistry().getUsageHistory(providerId, since))
@@ -3256,32 +3324,93 @@ function registerIpc(): void {
       process.env.ARIADNE_AUTO_APPROVE === '1' || context?.autoApprove === true
     agentTabs.add(tab.id)
     const agentSender = event.sender
+    const runId =
+      typeof context?.runId === 'string' && context.runId.trim()
+        ? context.runId.trim()
+        : `run-${randomUUID()}`
 
-    const toolContext = createAgentToolContext(winState, tab, agentSender, autoApprove)
+    // A new run from the same renderer supersedes any stale run that is still
+    // unwinding (for example right after Stop). Abort it before starting.
+    for (const existing of Array.from(activeAgentRuns.values())) {
+      if (existing.sender === agentSender && existing.runId !== runId) abortAgentRun(existing)
+    }
+    const duplicateRun = activeAgentRuns.get(runId)
+    if (duplicateRun) abortAgentRun(duplicateRun)
 
+    const controller = new AbortController()
+    const runRecord: ActiveAgentRun = {
+      runId,
+      windowId: winState.id,
+      sender: agentSender,
+      tabId: tab.id,
+      controller,
+    }
+    activeAgentRuns.set(runId, runRecord)
+    const onSenderDestroyed = () => abortAgentRun(runRecord)
+    agentSender.once('destroyed', onSenderDestroyed)
+
+    const toolContext = createAgentToolContext(winState, tab, agentSender, autoApprove, {
+      runId,
+      signal: controller.signal,
+    })
+
+    let hardTimer: NodeJS.Timeout | undefined
     try {
       log.log('[Agent] Starting agent loop for model:', modelId)
-      const result = await aiSystem.getRegistry().runAgentLoop(
+      const loopPromise = aiSystem.getRegistry().runAgentLoop(
         request,
         toolContext,
         (toolCall, result) => {
           if (!agentSender.isDestroyed()) {
-            agentSender.send('ai:agent:tool-result', { toolCall, result })
+            agentSender.send('ai:agent:tool-result', { toolCall, result, runId })
           }
         },
         (step) => {
           if (!agentSender.isDestroyed()) {
-            agentSender.send('ai:agent:step', step)
+            agentSender.send('ai:agent:step', { ...step, runId })
           }
         }
       )
+      // The registry has its own wall-clock deadline; this outer guard makes
+      // sure a stuck IPC run can never leave the renderer spinning even if a
+      // tool ignores cancellation.
+      const hardTimeoutMs = getAgentRunTimeoutMs() + 15_000
+      const hardTimeoutPromise = new Promise<any>((resolve) => {
+        hardTimer = setTimeout(() => {
+          log.warn('[Agent] Hard timeout reached; aborting run', runId)
+          abortAgentRun(runRecord)
+          resolve({
+            id: `agent-timeout-${Date.now()}`,
+            model: modelId,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content:
+                    'The agent reached its time limit and stopped. Your work so far is saved. Try a narrower request or switch to a faster model in Settings → AI.',
+                },
+                finishReason: 'stop',
+              },
+            ],
+          })
+        }, hardTimeoutMs)
+        ;(hardTimer as { unref?: () => void } | undefined)?.unref?.()
+      })
+      const result = await Promise.race([loopPromise, hardTimeoutPromise])
       log.log('[Agent] Agent loop completed')
       return result
     } catch (error) {
       log.error('[Agent] Agent loop failed:', error)
       throw error
     } finally {
-      agentTabs.delete(tab.id)
+      if (hardTimer) clearTimeout(hardTimer)
+      agentSender.removeListener('destroyed', onSenderDestroyed)
+      if (activeAgentRuns.get(runId) === runRecord) activeAgentRuns.delete(runId)
+      releaseAgentApprovals(runId)
+      if (!Array.from(activeAgentRuns.values()).some((run) => run.tabId === tab.id)) {
+        agentTabs.delete(tab.id)
+      }
     }
   })
 
@@ -3312,10 +3441,10 @@ function registerIpc(): void {
   })
 
   handle('ai:agent:approve', async (_event, toolCallId: string, approved: boolean, remember?: boolean, origin?: string, tool?: string) => {
-    const resolve = pendingAgentApprovals.get(toolCallId)
-    if (resolve) {
+    const entry = pendingAgentApprovals.get(toolCallId)
+    if (entry) {
       pendingAgentApprovals.delete(toolCallId)
-      resolve(approved === true)
+      entry.resolve(approved === true)
     }
     if (remember && origin && tool) {
       setToolAllowed(tool, origin, approved === true)

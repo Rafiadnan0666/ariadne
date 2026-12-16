@@ -130,6 +130,7 @@ declare global {
           email: string,
           name?: string
         ) => Promise<{ success: boolean; state?: AccountsStateDTO; error?: string }>
+        createProfileWindow: (email: string) => Promise<{ success: boolean; windowId?: number; error?: string }>
       }
       history: {
         get: () => Promise<HistoryEntryDTO[]>
@@ -153,7 +154,8 @@ declare global {
         clear: (origin?: string) => Promise<void>
       }
       window: {
-        create: (options?: { private?: boolean; url?: string }) => Promise<number>
+        create: (options?: { private?: boolean; url?: string; partition?: string; profileEmail?: string }) => Promise<number>
+        createProfile: (email: string) => Promise<{ success: boolean; windowId?: number; error?: string }>
         close: () => Promise<void>
         minimize: () => Promise<void>
         maximize: () => Promise<void>
@@ -187,7 +189,7 @@ declare global {
         setSystemPrompt: (prompt: string) => Promise<any>
         chatComplete: (request: any) => Promise<any>
         chatStream: (request: any, requestId: string) => Promise<any>
-        cancelChat: () => Promise<void>
+        cancelChat: (runId?: string) => Promise<void>
         onStreamChunk: (callback: (payload: { requestId: string; chunk: StreamChunkDTO }) => void) => () => void
         extractPage: (tabId: string) => Promise<any>
         getTabsContext: (tabIds: string[]) => Promise<string>
@@ -201,10 +203,10 @@ declare global {
         getUsage: (providerId?: string, since?: number) => Promise<any[]>
         getTotalUsage: (since?: number) => Promise<any>
         getAgentTools: () => Promise<any[]>
-        runAgent: (request: any, context: { tabId: string; windowId?: number }) => Promise<any>
+        runAgent: (request: any, context: { tabId: string; windowId?: number; runId?: string }) => Promise<any>
         executeAgentTools: (toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>, context: { tabId: string; windowId?: number }) => Promise<any>
         onAgentStep: (
-          callback: (step: { type: 'plan' | 'execute' | 'observe'; content: string }) => void
+          callback: (step: { type: 'plan' | 'execute' | 'observe'; content: string; runId?: string }) => void
         ) => () => void
         onAgentToolCall: (
           callback: (payload: {
@@ -212,12 +214,14 @@ declare global {
             preview: string
             requiresApproval: boolean
             origin?: string
+            runId?: string
           }) => void
         ) => () => void
         onAgentToolResult: (
           callback: (payload: {
             toolCall: any
             result: { success: boolean; result?: unknown; error?: string }
+            runId?: string
           }) => void
         ) => () => void
         onAgentHandoff: (
@@ -229,6 +233,7 @@ declare global {
             rect?: { x: number; y: number; width: number; height: number }
             tabId?: string
             url?: string
+            runId?: string
           }) => void
         ) => () => void
         onAgentSwarm: (callback: (event: any) => void) => () => void

@@ -628,6 +628,21 @@ export function docOutline(document: DocDocument): Array<{ id: string; label: st
     }))
 }
 
+/**
+ * Zero-based position of a numbered block inside its contiguous numbered run.
+ * The renderer displays `index + 1`, so the first item in a list is 1 even if
+ * the list starts after other blocks (the old reverse-findIndex logic showed 2).
+ */
+export function numberedListIndex(
+  blocks: Array<Pick<DocBlock, 'type'>>,
+  index: number
+): number {
+  if (blocks[index]?.type !== 'number') return -1
+  let count = 0
+  for (let cursor = index; cursor >= 0 && blocks[cursor]?.type === 'number'; cursor--) count += 1
+  return count - 1
+}
+
 const escapePipeCell = (value: string): string => value.replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim()
 
 /** One block as Markdown — the exact form the block-AI sends to / receives from the model. */

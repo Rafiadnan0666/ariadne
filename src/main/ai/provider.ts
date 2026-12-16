@@ -35,12 +35,21 @@ export interface ProviderAdapter {
   calculateCost(usage: TokenUsage, model: ModelMetadata): number | undefined;
 }
 
+interface ActiveRequestEntry {
+  controller: AbortController;
+  reason: 'timeout' | 'cancelled' | null;
+}
+
 export abstract class BaseProvider implements ProviderAdapter {
   readonly config: ProviderConfig;
   protected apiKeys: string[] = [];
   protected currentKeyIndex = 0;
   protected abortController: AbortController | null = null;
-  private abortReason: 'timeout' | 'cancelled' | null = null;
+  // Track every in-flight request separately. A single shared abort reason let
+  // an older request's timeout/cancel leak into a newer request and abort or
+  // misclassify it.
+  private activeRequests = new Set<ActiveRequestEntry>();
+  private lastCancelled = false;
 
   constructor(config: ProviderConfig) {
     this.config = config;
@@ -77,24 +86,26 @@ export abstract class BaseProvider implements ProviderAdapter {
     return this.apiKeys.length;
   }
 
-  /** True when the last request was aborted by the user (not by a timeout). */
+  /** True when cancelActiveRequest()/shutdown() was called. */
   wasCancelled(): boolean {
-    return this.abortReason === 'cancelled';
+    return this.lastCancelled;
   }
 
   /** Clear a stale cancellation so a new run can start fresh. */
   clearCancellation(): void {
-    this.abortReason = null;
+    this.lastCancelled = false;
   }
 
   async shutdown(): Promise<void> {
-    this.abortReason = 'cancelled';
-    this.abortController?.abort();
+    this.cancelActiveRequest();
   }
 
   cancelActiveRequest(): void {
-    this.abortReason = 'cancelled';
-    this.abortController?.abort();
+    this.lastCancelled = true;
+    for (const entry of this.activeRequests) {
+      entry.reason = 'cancelled';
+      entry.controller.abort();
+    }
   }
 
   abstract chatCompletion(request: ChatCompletionRequest): Promise<ChatCompletionResponse>;
@@ -138,16 +149,24 @@ export abstract class BaseProvider implements ProviderAdapter {
     options: RequestInit,
     timeoutMs: number
   ): Promise<Response> {
-    // Keep the controller local. Using `this.abortController` inside the
-    // timeout meant a slower request A could abort a newer request B when A's
-    // timer fired — the exact kind of cross-request abort that crashed long
-    // agent runs.
+    // Each request owns its controller and abort state. The caller's signal
+    // (per-request Stop / agent deadline) is linked to that local controller
+    // instead of sharing one mutable provider-wide flag.
     const controller = new AbortController()
+    const entry: ActiveRequestEntry = { controller, reason: null }
+    this.activeRequests.add(entry)
     this.abortController = controller
-    this.abortReason = null
+    const externalSignal = options.signal as AbortSignal | null | undefined
+    const onExternalAbort = () => {
+      entry.reason = 'cancelled'
+      controller.abort()
+    }
+    if (externalSignal?.aborted) onExternalAbort()
+    else externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
     let timedOut = false
     const timeoutId = setTimeout(() => {
       timedOut = true
+      entry.reason = 'timeout'
       controller.abort()
     }, timeoutMs)
 
@@ -163,13 +182,15 @@ export abstract class BaseProvider implements ProviderAdapter {
       // reaches retry/fallback logic or the renderer: an unclassified abort
       // used to escape a long agent run and crash the UI.
       if (error instanceof Error && error.name === 'AbortError') {
-        if (this.abortReason === 'cancelled') throw new Error('CANCELLED')
+        if (entry.reason === 'cancelled') throw new Error('CANCELLED')
         if (timedOut) throw new Error('Request timeout')
         throw new Error('Request cancelled')
       }
       throw error
     } finally {
       clearTimeout(timeoutId)
+      externalSignal?.removeEventListener('abort', onExternalAbort)
+      this.activeRequests.delete(entry)
       if (this.abortController === controller) this.abortController = null
     }
   }
@@ -181,11 +202,20 @@ export abstract class BaseProvider implements ProviderAdapter {
     timeoutMs: number
   ): Promise<void> {
     const controller = new AbortController()
+    const entry: ActiveRequestEntry = { controller, reason: null }
+    this.activeRequests.add(entry)
     this.abortController = controller
-    this.abortReason = null
+    const externalSignal = options.signal as AbortSignal | null | undefined
+    const onExternalAbort = () => {
+      entry.reason = 'cancelled'
+      controller.abort()
+    }
+    if (externalSignal?.aborted) onExternalAbort()
+    else externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
     let timedOut = false
     const timeoutId = setTimeout(() => {
       timedOut = true
+      entry.reason = 'timeout'
       controller.abort()
     }, timeoutMs)
 
@@ -230,13 +260,15 @@ export abstract class BaseProvider implements ProviderAdapter {
       }
     } catch (error) {
       if (error instanceof Error && (error.name === 'AbortError' || error.message === 'CANCELLED')) {
-        if (this.abortReason === 'cancelled' || error.message === 'CANCELLED') throw new Error('CANCELLED');
+        if (entry.reason === 'cancelled' || error.message === 'CANCELLED') throw new Error('CANCELLED');
         if (timedOut) throw new Error('Request timeout');
         throw new Error('Request cancelled');
       }
       throw this.transformStreamError(error);
     } finally {
       clearTimeout(timeoutId);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+      this.activeRequests.delete(entry);
       if (this.abortController === controller) this.abortController = null;
     }
   }
