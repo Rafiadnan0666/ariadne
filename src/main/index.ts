@@ -825,7 +825,41 @@ function createDetachedAiWindow(owner: WindowState): BrowserWindow {
 
   detachedAiWindows.set(chatWindow.id, { window: chatWindow, ownerWindowId: owner.id })
 
-  chatWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  chatWindow.webContents.setWindowOpenHandler(({ url, disposition }) => {
+    try {
+      const u = new URL(url)
+      const host = u.hostname
+      const allowedAuthHosts = [
+        'accounts.google.com',
+        'accounts.youtube.com',
+        'accounts.microsoft.com',
+        'login.microsoftonline.com',
+        'login.live.com',
+        'auth.atlassian.com',
+        'github.com/login',
+        'github.com/session',
+        'gitlab.com/users/sign_in',
+        'bitbucket.org/account/signin',
+        'discord.com/oauth2',
+        'slack.com/oauth',
+        'notion.site/login',
+        'figma.com/login',
+        'vercel.com/login',
+        'netlify.com/login',
+        'cloudflare.com/login',
+        'aws.amazon.com/signin',
+        'console.aws.amazon.com',
+        'auth.firebase.com',
+        'identitytoolkit.googleapis.com',
+        'securetoken.googleapis.com',
+      ]
+      const isAuthPopup = allowedAuthHosts.some((h) => host === h || host.endsWith('.' + h))
+      if (isAuthPopup && disposition === 'new-window') {
+        return { action: 'allow' }
+      }
+    } catch {}
+    return { action: 'deny' }
+  })
   chatWindow.webContents.on('will-navigate', (event, url) => {
     if (!url.startsWith('file://')) event.preventDefault()
   })
@@ -2062,9 +2096,43 @@ function createBrowserWindow(
     log.error('[renderer] load failed:', code, description, url)
   })
 
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.setWindowOpenHandler(({ url, frameName, disposition }) => {
+    try {
+      const u = new URL(url)
+      const host = u.hostname
+      const allowedAuthHosts = [
+        'accounts.google.com',
+        'accounts.youtube.com',
+        'accounts.microsoft.com',
+        'login.microsoftonline.com',
+        'login.live.com',
+        'auth.atlassian.com',
+        'github.com/login',
+        'github.com/session',
+        'gitlab.com/users/sign_in',
+        'bitbucket.org/account/signin',
+        'discord.com/oauth2',
+        'slack.com/oauth',
+        'notion.site/login',
+        'figma.com/login',
+        'vercel.com/login',
+        'netlify.com/login',
+        'cloudflare.com/login',
+        'aws.amazon.com/signin',
+        'console.aws.amazon.com',
+        'auth.firebase.com',
+        'identitytoolkit.googleapis.com',
+        'securetoken.googleapis.com',
+      ]
+      const isAuthPopup = allowedAuthHosts.some((h) => host === h || host.endsWith('.' + h))
+      if (isAuthPopup && disposition === 'new-window') {
+        return { action: 'allow' }
+      }
+    } catch {}
+    return { action: 'deny' }
+  })
   window.webContents.on('will-navigate', (event, url) => {
-    if (!url.startsWith('file://')) event.preventDefault()
+    if (!isAllowedGuestUrl(url)) event.preventDefault()
   })
 
   window.once('ready-to-show', () => {

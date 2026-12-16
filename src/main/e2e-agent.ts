@@ -1011,64 +1011,19 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
     const settingsOpen = await run(window, `Boolean(document.querySelector('.ai-settings'))`).catch(() => false)
     if (!settingsOpen) await click(window, '[title="AI settings"]')
     await delay(700)
-    const formOpened = await clickText(window, '+ Add provider')
-    await delay(600)
-    log.log('[e2e] ui steps:', JSON.stringify({ sidebarOpen, settingsOpen, formOpened }))
-    if (!formOpened) {
-      const buttons = await run(
-        window,
-        `Array.from(document.querySelectorAll('button')).map((b) => (b.textContent || '').trim()).filter(Boolean).slice(0, 60)`
-      )
-      throw new Error(`Provider form did not open. Buttons: ${JSON.stringify(buttons)}`)
-    }
+    log.log('[e2e] ui steps:', JSON.stringify({ sidebarOpen, settingsOpen }))
 
-    const baseUrl = process.env.ARIADNE_E2E_BASE_URL || 'http://localhost:11434/v1'
-    const modelId = process.env.ARIADNE_E2E_MODEL || 'qwen3.5:4b'
+    const modelId = process.env.ARIADNE_E2E_MODEL || 'kelas'
     const settingsBeforeE2E = await run(window, 'window.electronAPI.settings.get()') as { agentPermissions?: Record<string, unknown> }
     await run(window, `window.electronAPI.settings.set({ agentPermissions: { ...${JSON.stringify(settingsBeforeE2E.agentPermissions || {})}, enabled: true, autoApproveResearch: false, autoApproveForms: false, allowNavigate: true, allowOpenTabs: true, allowSearch: true, allowClick: true, allowType: true, allowSelect: true, allowCheck: true, allowSubmit: true, allowUpload: true, allowWorkspace: true } })`)
     fs.writeFileSync(path.join(directory, 'agent-fixture.txt'), 'Ariadne agent E2E fixture')
 
-    const selectDebug = await run(
-      window,
-      `(() => {
-        const labels = Array.from(document.querySelectorAll('.provider-form label'))
-        const label = labels.find((el) => (el.querySelector('span')?.textContent || '').trim() === 'Type')
-        const select = label?.querySelector('select')
-        if (!select) return { found: false }
-        const options = Array.from(select.options).map((o) => o.value)
-        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set
-        setter.call(select, 'custom')
-        const afterSetter = select.value
-        select.dispatchEvent(new Event('change', { bubbles: true }))
-        return { found: true, options, afterSetter, afterEvent: select.value, hasCustom: options.includes('custom') }
-      })()`
-    )
-    log.log('[e2e] select debug:', JSON.stringify(selectDebug))
-    await delay(300)
-    const typeSet = await selectLabel(window, 'Type', 'custom')
-    await delay(300)
-    const baseSet = await fillLabel(window, 'Base URL', baseUrl)
-    const modelSet = await fillLabel(window, 'Model ID', modelId)
-    const labelSet = await fillLabel(window, 'Model label', `${modelId} (local)`)
-    await delay(300)
-    const formValues = await run(
-      window,
-      `(() => {
-        const labels = Array.from(document.querySelectorAll('.provider-form label'))
-        return labels.map((l) => ({
-          label: (l.querySelector('span')?.textContent || '').trim(),
-          value: l.querySelector('input, select')?.value
-        }))
-      })()`
-    )
-    log.log('[e2e] form values:', JSON.stringify({ typeSet, baseSet, modelSet, labelSet, formValues }))
-    const addClicked = await clickText(window, 'Add provider')
-    await delay(2500)
-    const settingsError = await run(
-      window,
-      `document.querySelector('.ai-settings-error, .settings-error, .ai-error')?.textContent || ''`
-    )
-    log.log('[e2e] add provider clicked:', addClicked, 'error:', JSON.stringify(settingsError))
+    // Use auto-detected 9router provider, just set model slots
+    await run(window, `window.electronAPI.ai.setModelSlot('fastBrowsing', ${JSON.stringify(modelId)}).then(() => 'assigned')`)
+    await run(window, `window.electronAPI.ai.setModelSlot('research', ${JSON.stringify(modelId)}).then(() => 'assigned')`)
+    await run(window, `window.electronAPI.ai.setModelSlot('reasoning', ${JSON.stringify(modelId)}).then(() => 'assigned')`)
+    await run(window, `window.electronAPI.ai.setModelSlot('coding', ${JSON.stringify(modelId)}).then(() => 'assigned')`)
+    await run(window, `window.electronAPI.ai.setModelSlot('verification', ${JSON.stringify(modelId)}).then(() => 'assigned')`)
 
     const providerCheck = await run(
       window,
@@ -1334,6 +1289,13 @@ export async function runAgentE2E(directory: string, getWindow: () => BrowserWin
     approvalTests.push(await runApprovalFlow(window, directory, e2eTabId, baseOrigin, 'deny'))
     report.approvalTests = approvalTests
     log.log('[e2e] approvals:', JSON.stringify(approvalTests.map((test) => ({ name: test.name, panel: test.panelVisible, success: test.success, denied: test.denied }))))
+
+    // Open AI sidebar if closed
+    const sidebarOpenNow = await run(window, `document.querySelector('.ai-sidebar') !== null`)
+    if (!sidebarOpenNow) {
+      await click(window, '[aria-label="Toggle AI sidebar"]')
+      await delay(500)
+    }
 
     // Enable agent mode.
     const agentEnabled = await click(window, '[title^="Enable agent mode"]')

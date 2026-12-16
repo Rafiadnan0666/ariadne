@@ -54,18 +54,6 @@ const SEARCH_ENGINES: Array<{
         score: result.score,
       })),
   },
-  {
-    name: 'DuckDuckGo',
-    url: (q: string) => `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`,
-    parse: (html, baseUrl, query) =>
-      parseSearchResultsFromHtml(html, baseUrl, query, { limit: 12 }).map((result) => ({
-        title: result.title,
-        url: result.url,
-        snippet: result.snippet || '',
-        source: 'DuckDuckGo',
-        score: result.score,
-      })),
-  },
 ];
 
 function fetchUrl(url: string, redirects = 3): Promise<string> {

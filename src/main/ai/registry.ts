@@ -511,12 +511,22 @@ export class ProviderRegistry {
   }
 
   async getModelById(modelId: string): Promise<{ provider: ProviderAdapter; model: ModelMetadata } | null> {
+    // Collect all matching providers and sort by priority
+    const matches: Array<{ provider: ProviderAdapter; model: ModelMetadata; priority: number }> = [];
     for (const provider of this.providers.values()) {
       const config = this.configs.get(provider.config.id);
-      const model = config?.models.find((m) => m.id === modelId);
-      if (model) return { provider, model };
+      if (!config) continue;
+      const model = config.models.find((m) => m.id === modelId);
+      if (model) {
+        // Prefer 9router type, then by fallbackPriority (lower = higher priority)
+        const typePriority = config.type === '9router' ? 0 : 1;
+        const fallbackPriority = config.fallbackPriority ?? 100;
+        matches.push({ provider, model, priority: typePriority * 1000 + fallbackPriority });
+      }
     }
-    return null;
+    if (matches.length === 0) return null;
+    matches.sort((a, b) => a.priority - b.priority);
+    return { provider: matches[0].provider, model: matches[0].model };
   }
 
   setModelSlot(slot: ModelSlot, modelId: string): void {
@@ -535,11 +545,18 @@ export class ProviderRegistry {
   getModelForSlot(slot: ModelSlot): ModelMetadata | null {
     const modelId = this.modelSlots[slot];
     if (!modelId) return null;
+    const matches: Array<{ model: ModelMetadata; priority: number }> = [];
     for (const config of this.configs.values()) {
       const model = config.models.find((m) => m.id === modelId);
-      if (model) return model;
+      if (model) {
+        const typePriority = config.type === '9router' ? 0 : 1;
+        const fallbackPriority = config.fallbackPriority ?? 100;
+        matches.push({ model, priority: typePriority * 1000 + fallbackPriority });
+      }
     }
-    return null;
+    if (matches.length === 0) return null;
+    matches.sort((a, b) => a.priority - b.priority);
+    return matches[0].model;
   }
 
   // Error classification for retry/fallback decisions

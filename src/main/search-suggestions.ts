@@ -8,12 +8,12 @@ import { log } from './safe-logger'
 const SUGGEST_ENDPOINTS: Record<string, (query: string) => string> = {
   google: (query) =>
     `https://suggestqueries.google.com/complete/search?client=firefox&hl=en&q=${encodeURIComponent(query)}`,
-  duckduckgo: (query) =>
-    `https://duckduckgo.com/ac/?q=${encodeURIComponent(query)}&type=list`,
   bing: (query) =>
     `https://api.bing.com/osjson.aspx?query=${encodeURIComponent(query)}&market=en-US`,
   brave: (query) =>
     `https://search.brave.com/api/suggest?q=${encodeURIComponent(query)}&source=web`,
+  duckduckgo: (query) =>
+    `https://duckduckgo.com/ac/?q=${encodeURIComponent(query)}&type=list`,
 }
 
 const cache = new Map<string, { at: number; values: string[] }>()
