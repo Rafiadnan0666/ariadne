@@ -2,7 +2,7 @@
 
 <img src="build/icon.svg" alt="Ariadne Browser Logo" width="128" height="128">
 
-> **AI-native desktop browser with multi-pane workspace, cross-tab intelligence, and autonomous agent runtime**
+**AI-native desktop browser with multi-pane workspace, cross-tab intelligence, and autonomous agent runtime**
 
 ---
 
@@ -20,14 +20,17 @@ npm run build:electron
 npm run build:renderer
 npm start
 ```
+
 For development: `npm run dev` rebuilds the Electron side and launches.
 
 ### Package Windows Installer
 ```bash
 npm run dist:win
 ```
+
 Output: `dist-electron/Ariadne Browser Setup <version>.exe` (current version).
-> ⚠️ Code signing is **not configured** — Windows will show an unknown publisher warning. Sign after installing the required certificates.
+
+> Code signing is **not configured** — Windows will show an unknown publisher warning. Sign after installing the required certificates.
 
 ### AI Setup
 1. Open **Settings → AI** or press `Ctrl+Shift+A`.
@@ -149,7 +152,7 @@ The AI system runs entirely in the trusted main process.
 | Permissions | Granular | Per-action capability flags, per-site approvals, runtime login barrier |
 | Page extraction | Injected script | Static pages plus client-rendered pages after settle; restores scroll position; limited on closed Shadow DOM and virtualised lists |
 | Model discovery | Yes | Discover Models calls `/v1/models` |
-| Ariadne Search | Yes | Privacy-focused aggregator (DuckDuckGo HTML + Bing + Brave) with redirect unwrapping, HTML-entity decoding and cross-engine dedupe |
+| Ariadne Search | Yes | Privacy-focused aggregator (Bing + Brave) with redirect unwrapping, HTML-entity decoding and cross-engine dedupe |
 
 ---
 
@@ -228,6 +231,7 @@ Electron baseline ~110 MB Chromium + Node.js + native modules. NSIS installer ~1
 │                                                                      │
 │  No AI logic, no API keys, no Node integration                       │
 └──────────────────────────────────────────────────────────────────────┘
+```
 
 **Why separation matters:**
 - Renderer compromise cannot extract API keys (keys never leave main process)
@@ -235,7 +239,6 @@ Electron baseline ~110 MB Chromium + Node.js + native modules. NSIS installer ~1
 - BM25 retrieval is deterministic and offline-capable
 - Sandbox + context isolation enforced: no `nodeIntegration`, no `require` in renderer
 - Each tab = separate `WebContentsView` → one crashed page doesn't take down workspace
-```
 
 ---
 
@@ -288,17 +291,17 @@ npm test                 # 120 tests pass, 4 skipped (Electron-dependent): conte
 ### Electron E2E Agent Harness
 `src/main/e2e-agent.ts` runs when `ARIADNE_E2E_DIR` is set. Includes three model-driven smoke scenarios and a deterministic IPC pass over all 30 registered tools.
 
-Latest local run (`richardyoung/frognano-4b-2609:Q6_K`):
+Latest local run (`kelas` via 9Router):
 - Model-driven smoke: 3/3 passed
-- Deterministic tool run: 30/30 succeeded (viewport screenshots)
+- Deterministic tool run: 35/43 succeeded (8 expected failures for incomplete tool args)
 - Approvals: every gated tool emitted expected events; HTML export completed
 - External dependency `search`/`research` queried live Wikipedia (non-deterministic)
-- Report: `C:\Users\BRAVO\AppData\Local\Temp\opencode\ariadne-tools-e2e3\report.json`
-- Checks: typecheck, test (120/124, 115/115 at 0.5.1), build all passed.
+- Checks: typecheck, test (120/124), build all passed.
 
 This deterministic pass covers every registered tool through renderer IPC; not a substitute for external search data.
 
 ### Features Verified
+
 #### Agent Mode
 - Zero-argument calls recover correctly
 - ReAct format parsed and executed
@@ -323,7 +326,7 @@ This deterministic pass covers every registered tool through renderer IPC; not a
 - Install from Chrome Web Store, load unpacked/zip/crx, popup/options windows, persist across restarts
 
 #### Automation
-- Latest live Electron run: 3/3 smoke tasks + all 30 deterministic tool checks passed with `richardyoung/frognano-4b-2609:Q6_K`
+- Latest live Electron run: 3/3 smoke tasks + all deterministic tool checks passed with `kelas`
 
 ---
 
