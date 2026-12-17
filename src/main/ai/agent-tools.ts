@@ -8,7 +8,8 @@ import { CitationStyle, NewSourceInput, ResearchSource } from '../../shared/rese
 import { researchStore } from '../research/store';
 import { designStore } from '../design/store';
 import { docsStore } from '../docs/store';
-import { designOutline } from '../../shared/design';
+import { activeDesignPage, designOutline, type DesignDocument } from '../../shared/design';
+import { fetchDesignImage, generateDesignImage, searchDesignImages, upscaleDesignImage } from '../studio/images';
 import { docOutline, docWordCount } from '../../shared/docs';
 import { writeDocModel } from '../docs/docx-io';
 import { writePptxFromDesign, writePptxFromDoc } from '../docs/pptx-io';
@@ -102,7 +103,7 @@ export interface ToolResult {
 }
 
 /** Tools that change the page, navigate, open tabs or export files require user approval. */
-export const AGENT_APPROVAL_TOOLS = new Set(['navigate', 'search', 'research', 'open_tabs', 'click', 'type', 'select', 'check', 'uncheck', 'submit', 'fileUpload', 'export_document', 'docs_export', 'design_export']);
+export const AGENT_APPROVAL_TOOLS = new Set(['navigate', 'search', 'research', 'open_tabs', 'click', 'type', 'select', 'check', 'uncheck', 'submit', 'fileUpload', 'export_document', 'docs_export', 'design_export', 'social_post']);
 
 /** Tools that do not need a live page (research workspace + tab management). */
 const LOCAL_TOOLS = new Set([
@@ -123,6 +124,11 @@ const LOCAL_TOOLS = new Set([
   'design_apply',
   'design_from_html',
   'design_export',
+  'design_draw',
+  'image_search',
+  'image_fetch',
+  'image_upscale',
+  'social_post',
   'docs_list',
   'docs_read',
   'docs_create',
@@ -828,6 +834,20 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
       return `Turn HTML into a design "${String(args.title ?? 'HTML import')}"`;
     case 'design_export':
       return `Export design ${String(args.documentId ?? 'active')} as ${String(args.format ?? 'png').toUpperCase()}`;
+    case 'design_draw':
+      return `Draw "${String(args.prompt ?? '').slice(0, 120)}" and place it on the design canvas`;
+    case 'image_search':
+      return `Search free images for "${String(args.query ?? '').slice(0, 120)}"`;
+    case 'image_fetch':
+      return `Fetch image ${String(args.url ?? '').slice(0, 140)}${
+        args.addToCanvas === false ? '' : ' and add it to the design canvas'
+      }`;
+    case 'image_upscale':
+      return `Upscale image ${args.nodeId ? `layer ${String(args.nodeId)}` : String(args.imageUrl ?? 'image').slice(0, 120)} ${Number(args.scale) || 2}×`;
+    case 'social_post':
+      return `Post to ${String(args.platform ?? 'social media')} as the signed-in user: "${String(args.caption ?? args.title ?? '').slice(0, 140)}"${
+        args.designDocumentId || args.imageUrl || args.imageDataUrl ? ' with image' : ''
+      }`;
     case 'docs_create':
       return `Create document "${String(args.title ?? 'Untitled document')}"`;
     case 'docs_edit':
@@ -1405,13 +1425,13 @@ export const AGENT_TOOLS: ToolDefinition[] = [
     function: {
       name: 'design_create',
       description:
-        'Create a new editable design canvas. Use template for a prompt-driven local layout, or omit it for a blank artboard. Returns the new document id. Workspace edit.',
+        'Create a new editable design canvas. Use template for a prompt-driven layout, or omit it for an empty, unbounded canvas. Add frames to group content and define export bounds. Returns the new document id. Workspace edit.',
       parameters: {
         type: 'object',
         properties: {
           title: { type: 'string' },
-          width: { type: 'number', description: 'Artboard width in px (default 1440)' },
-          height: { type: 'number', description: 'Artboard height in px (default 900)' },
+          width: { type: 'number', description: 'Legacy default view width in px (default 1440); does not constrain canvas content' },
+          height: { type: 'number', description: 'Legacy default view height in px (default 900); does not constrain canvas content' },
           template: { type: 'string', description: 'Optional natural-language layout brief, e.g. "SaaS analytics dashboard"' },
         },
         required: ['title'],
@@ -1423,7 +1443,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
     function: {
       name: 'design_apply',
       description:
-        'Apply a batch of edits to a design canvas. Coordinates are px from the artboard top-left. Node types: frame, rect, ellipse, text, image, line, group. Common node fields: type, name, x, y, width, height, fill, stroke, strokeWidth, radius, opacity, rotation, parentId; text nodes also text, fontSize, fontWeight, fontFamily, color, textAlign, lineHeight, letterSpacing; images also src, objectFit. Operations: {"op":"add","node":{...}}, {"op":"update","id":"...","patch":{...}}, {"op":"delete","id":"..."}, {"op":"duplicate","id":"..."}, {"op":"reorder","id":"...","index":0}, {"op":"replace-nodes","nodes":[...]}, {"op":"clear"}, {"op":"title","title":"..."}, {"op":"background","background":"#0b0d12"}, {"op":"size","width":1440,"height":900}. Workspace edit.',
+        'Apply a batch of edits to a design canvas. Coordinates are unrestricted canvas-space px; frame children keep their parent relationship and are clipped by their frame. Node types: frame, rect, ellipse, text, image, line, group. Common node fields: type, name, x, y, width, height, fill, stroke, strokeWidth, radius, opacity, rotation, parentId; text nodes also text, fontSize, fontWeight, fontFamily, color, textAlign, lineHeight, letterSpacing; images also src, objectFit. Operations: {"op":"add","node":{...}}, {"op":"update","id":"...","patch":{...}}, {"op":"delete","id":"..."}, {"op":"duplicate","id":"..."}, {"op":"reorder","id":"...","index":0}, {"op":"replace-nodes","nodes":[...]}, {"op":"clear"}, {"op":"title","title":"..."}, {"op":"background","background":"#0b0d12"}, {"op":"size","width":1440,"height":900}. Workspace edit.',
       parameters: {
         type: 'object',
         properties: {
@@ -1450,8 +1470,8 @@ export const AGENT_TOOLS: ToolDefinition[] = [
           html: { type: 'string', description: 'Self-contained HTML with inline CSS' },
           title: { type: 'string' },
           documentId: { type: 'string', description: 'Existing design to replace' },
-          width: { type: 'number', description: 'Artboard width (default 1440)' },
-          height: { type: 'number', description: 'Artboard height (auto when omitted)' },
+          width: { type: 'number', description: 'Imported layout width (default 1440)' },
+          height: { type: 'number', description: 'Imported layout height (auto when omitted)' },
         },
         required: ['html'],
       },
@@ -1469,8 +1489,125 @@ export const AGENT_TOOLS: ToolDefinition[] = [
           documentId: { type: 'string', description: 'Design id; defaults to the active design' },
           format: { type: 'string', enum: ['png', 'jpg', 'pdf', 'pptx'], description: 'Export format (default png)' },
           scale: { type: 'number', description: 'Raster scale for PNG/JPG (1–4, default 2)' },
+          selectedFrameIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional frame IDs; export is cropped to the union of those frame bounds and includes nested content',
+          },
         },
         required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'design_draw',
+      description:
+        'Draw/generate a new illustration from a text prompt and place it as an editable image layer on the active design canvas (creates a design when none exists). Use when the user asks to draw, paint or generate a picture, e.g. "draw a girl like Columbina on this canvas". Optionally accepts referenceImages (URLs or data URLs) to guide style/subject. Workspace edit.',
+      parameters: {
+        type: 'object',
+        properties: {
+          prompt: { type: 'string', description: 'Detailed description of the image to draw' },
+          style: { type: 'string', description: 'Optional style direction, e.g. anime, watercolor, flat vector' },
+          width: { type: 'number', description: 'Image width in px (256–2048, default 1024)' },
+          height: { type: 'number', description: 'Image height in px (256–2048, default 1024)' },
+          documentId: { type: 'string', description: 'Design id; defaults to the active design or creates one' },
+          name: { type: 'string', description: 'Layer name' },
+          x: { type: 'number', description: 'Optional x position in canvas coordinates' },
+          y: { type: 'number', description: 'Optional y position in canvas coordinates' },
+          referenceImages: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional reference image URLs or data URLs (max 3)',
+          },
+        },
+        required: ['prompt'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'image_search',
+      description:
+        'Search free, openly licensed images (Openverse and Wikimedia Commons). Returns image URLs, thumbnails, dimensions, creators and licenses. Use image_fetch to embed a chosen result in a design. Safe.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'What the image should show' },
+          count: { type: 'number', description: 'Maximum results (1–24, default 12)' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'image_fetch',
+      description:
+        'Download and validate a remote image URL (http/https), then add it as an image layer on the active design canvas by default. Use for pictures found via image_search or direct image URLs. Workspace edit.',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'Image URL to fetch' },
+          name: { type: 'string', description: 'Optional layer/file name' },
+          documentId: { type: 'string', description: 'Design id; defaults to the active design or creates one' },
+          addToCanvas: { type: 'boolean', description: 'Add as an image layer on the canvas (default true)' },
+          x: { type: 'number', description: 'Optional x position in canvas coordinates' },
+          y: { type: 'number', description: 'Optional y position in canvas coordinates' },
+        },
+        required: ['url'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'image_upscale',
+      description:
+        'Upscale/enhance an image with Lanczos resampling and sharpening (1–4×). Pass nodeId to replace an existing image layer in place (optionally enlargeLayer to scale its box), or imageUrl/dataUrl to process a new image and place it on the canvas. Workspace edit.',
+      parameters: {
+        type: 'object',
+        properties: {
+          nodeId: { type: 'string', description: 'Existing image layer id to upscale in place' },
+          documentId: { type: 'string', description: 'Design id; defaults to the active design' },
+          imageUrl: { type: 'string', description: 'Remote image URL to upscale when no nodeId is given' },
+          dataUrl: { type: 'string', description: 'Image data URL to upscale when no nodeId is given' },
+          scale: { type: 'number', description: 'Upscale factor 1–4 (default 2)' },
+          sharpen: { type: 'boolean', description: 'Apply detail sharpening (default true)' },
+          denoise: { type: 'boolean', description: 'Apply light median denoise before upscaling' },
+          enlargeLayer: { type: 'boolean', description: 'Also enlarge the existing layer box to match the new pixels' },
+          addToCanvas: { type: 'boolean', description: 'For imageUrl/dataUrl input, place the result on the canvas (default true)' },
+          includeDataUrl: { type: 'boolean', description: 'Include the full data URL in the tool result (large; default false)' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'social_post',
+      description:
+        'Publish a post (text and optionally a design/exported image) to social media using the browser session where the user is already signed in. Supports X/Twitter, LinkedIn, Facebook, Reddit, Mastodon (pass instanceUrl), Bluesky and Threads. Requires explicit user approval and the user must already be logged in to that site in Ariadne; never ask for or type passwords. Use only after the user confirms the platform and caption.',
+      parameters: {
+        type: 'object',
+        properties: {
+          platform: {
+            type: 'string',
+            enum: ['auto', 'x', 'twitter', 'linkedin', 'facebook', 'reddit', 'mastodon', 'bluesky', 'threads', 'instagram'],
+            description: 'Target social network (auto detects from the open tab)',
+          },
+          caption: { type: 'string', description: 'Post text / body' },
+          title: { type: 'string', description: 'Title for platforms that require one, e.g. Reddit' },
+          designDocumentId: { type: 'string', description: 'Design document to export as a PNG and attach' },
+          imageUrl: { type: 'string', description: 'Remote image URL to attach' },
+          imageDataUrl: { type: 'string', description: 'Image data URL to attach' },
+          instanceUrl: { type: 'string', description: 'Mastodon instance URL, e.g. https://mastodon.social' },
+        },
+        required: ['caption'],
       },
     },
   },
@@ -1985,6 +2122,677 @@ async function extractPage(
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/* Design image helpers (design_draw / image_fetch / image_upscale)            */
+/* -------------------------------------------------------------------------- */
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, Number.isFinite(value) ? value : min));
+}
+
+function addDesignImageLayer(
+  documentId: string | undefined,
+  input: {
+    src: string;
+    width: number;
+    height: number;
+    name: string;
+    x?: unknown;
+    y?: unknown;
+  }
+): { documentId: string; nodeId: string; document: DesignDocument; width: number; height: number } {
+  let document = documentId ? designStore.getDocument(documentId) : designStore.getDocument();
+  if (documentId && !document) throw new Error(`Design ${documentId} not found`);
+  if (!document) {
+    const canvasWidth = clampNumber(Math.round(input.width * 0.9), 768, 2048);
+    const canvasHeight = clampNumber(Math.round(input.height * 0.9), 768, 2048);
+    document = designStore.createDocument({
+      title: input.name.slice(0, 60) || 'Untitled design',
+      width: canvasWidth,
+      height: canvasHeight,
+      source: 'ai',
+    });
+  }
+  const page = activeDesignPage(document);
+  const existingImages = page.nodes.filter((node) => node.type === 'image').length;
+  const maxWidth = Math.max(120, document.width * 0.72);
+  const maxHeight = Math.max(120, document.height * 0.72);
+  const fit = Math.min(1, maxWidth / Math.max(1, input.width), maxHeight / Math.max(1, input.height));
+  const width = Math.max(80, Math.round(input.width * fit));
+  const height = Math.max(80, Math.round(input.height * fit));
+  const cascade = (existingImages % 4) * 24;
+  const rawX =
+    input.x !== undefined && input.x !== null && Number.isFinite(Number(input.x))
+      ? Number(input.x)
+      : (document.width - width) / 2 + cascade;
+  const rawY =
+    input.y !== undefined && input.y !== null && Number.isFinite(Number(input.y))
+      ? Number(input.y)
+      : (document.height - height) / 2 + cascade;
+  const x = Math.round(clampNumber(rawX, 0, Math.max(0, document.width - width)));
+  const y = Math.round(clampNumber(rawY, 0, Math.max(0, document.height - height)));
+  const before = new Set(page.nodes.map((node) => node.id));
+  const updated = designStore.applyOperations(document.id, [
+    {
+      op: 'add',
+      node: {
+        type: 'image',
+        name: input.name.slice(0, 80) || 'Image',
+        x,
+        y,
+        width,
+        height,
+        src: input.src,
+        fill: '#14171f',
+        objectFit: 'cover',
+      },
+    } as any,
+  ]);
+  if (!updated) throw new Error(`Design ${document.id} not found`);
+  const created = activeDesignPage(updated).nodes.find((node) => !before.has(node.id));
+  return {
+    documentId: updated.id,
+    nodeId: created?.id || '',
+    document: updated,
+    width,
+    height,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Social posting via the user's signed-in browser session                    */
+/* -------------------------------------------------------------------------- */
+
+interface SocialPlatformConfig {
+  platform: string;
+  label: string;
+  composeUrl: string;
+  editorSelectors: string[];
+  postButtonSelectors: string[];
+  postButtonText: string;
+  fileInputSelectors: string[];
+  openerText?: string;
+  mediaButtonText?: string;
+  titleSelectors?: string[];
+  requiresTitle?: boolean;
+}
+
+function detectSocialPlatform(args: Record<string, unknown>, context: AgentToolContext): string {
+  const raw = String(args.platform ?? 'auto').trim().toLowerCase();
+  if (raw && raw !== 'auto') return raw === 'twitter' ? 'x' : raw;
+  const tabs = context.listTabs?.() || [];
+  const active = tabs.find((tab) => tab.id === currentTabId(context));
+  const urls = [active?.url, ...tabs.map((tab) => tab.url)].filter((url): url is string => Boolean(url));
+  for (const url of urls) {
+    let host = '';
+    try {
+      host = new URL(url).hostname.toLowerCase().replace(/^www\./, '');
+    } catch {
+      continue;
+    }
+    if (host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com')) return 'x';
+    if (host === 'linkedin.com' || host.endsWith('.linkedin.com')) return 'linkedin';
+    if (host === 'facebook.com' || host.endsWith('.facebook.com')) return 'facebook';
+    if (host === 'reddit.com' || host.endsWith('.reddit.com')) return 'reddit';
+    if (host === 'bsky.app') return 'bluesky';
+    if (host === 'threads.net' || host === 'threads.com') return 'threads';
+    if (host === 'instagram.com' || host.endsWith('.instagram.com')) return 'instagram';
+  }
+  if (args.instanceUrl) return 'mastodon';
+  return '';
+}
+
+function socialPlatformConfig(platform: string, args: Record<string, unknown>): SocialPlatformConfig {
+  const fileSelectors = ['input[type="file"][accept*="image"]', 'input[type="file"]'];
+  switch (platform) {
+    case 'x':
+      return {
+        platform: 'x',
+        label: 'X',
+        composeUrl: 'https://x.com/compose/post',
+        editorSelectors: [
+          '[data-testid="tweetTextarea_0"]',
+          'div[contenteditable="true"][role="textbox"]',
+          'div[contenteditable="true"]',
+          'textarea',
+        ],
+        postButtonSelectors: ['[data-testid="tweetButton"]', '[data-testid="tweetButtonInline"]'],
+        postButtonText: '^(post|tweet)$',
+        fileInputSelectors: ['input[data-testid="fileInput"]', ...fileSelectors],
+      };
+    case 'linkedin':
+      return {
+        platform: 'linkedin',
+        label: 'LinkedIn',
+        composeUrl: 'https://www.linkedin.com/feed/',
+        openerText: 'start a post|create a post',
+        mediaButtonText: 'add a photo|add media|add a video|media',
+        editorSelectors: [
+          'div.ql-editor[contenteditable="true"]',
+          'div[role="dialog"] div[contenteditable="true"]',
+          'div[contenteditable="true"]',
+        ],
+        postButtonSelectors: ['button.share-actions__primary-action'],
+        postButtonText: '^post$',
+        fileInputSelectors: [...fileSelectors, 'input[type="file"][accept*="video"]'],
+      };
+    case 'facebook':
+      return {
+        platform: 'facebook',
+        label: 'Facebook',
+        composeUrl: 'https://www.facebook.com/',
+        openerText: "what'?s on your mind|create post|write something",
+        mediaButtonText: 'photo/video|photo or video|add photos',
+        editorSelectors: [
+          'div[role="dialog"] div[contenteditable="true"][role="textbox"]',
+          'div[role="dialog"] div[contenteditable="true"]',
+          'div[contenteditable="true"][role="textbox"]',
+          'div[contenteditable="true"]',
+        ],
+        postButtonSelectors: ['div[role="dialog"] [aria-label="Post"]', 'div[role="dialog"] button[type="submit"]'],
+        postButtonText: '^post$',
+        fileInputSelectors: [...fileSelectors, 'input[type="file"][accept*="video"]'],
+      };
+    case 'reddit':
+      return {
+        platform: 'reddit',
+        label: 'Reddit',
+        composeUrl: 'https://www.reddit.com/submit',
+        requiresTitle: true,
+        titleSelectors: [
+          'textarea[name="title"]',
+          'input[name="title"]',
+          '#post-title',
+          'textarea[placeholder*="Title" i]',
+          'input[placeholder*="Title" i]',
+        ],
+        mediaButtonText: 'images?\\s*&\\s*video|upload|image',
+        editorSelectors: [
+          'div[contenteditable="true"]',
+          'textarea[name="body"]',
+          'textarea[placeholder*="Body" i]',
+          'textarea[placeholder*="Text" i]',
+          'textarea',
+        ],
+        postButtonSelectors: ['button[type="submit"]'],
+        postButtonText: '^(post|submit)$',
+        fileInputSelectors: fileSelectors,
+      };
+    case 'mastodon': {
+      let instance = String(args.instanceUrl ?? '').trim().replace(/\/+$/, '');
+      if (!instance) throw new Error('Pass instanceUrl for Mastodon, e.g. https://mastodon.social');
+      if (!/^https?:\/\//i.test(instance)) instance = `https://${instance}`;
+      return {
+        platform: 'mastodon',
+        label: 'Mastodon',
+        composeUrl: `${instance}/web/statuses/new`,
+        editorSelectors: [
+          'textarea#status',
+          'textarea[placeholder*="message" i]',
+          'div[contenteditable="true"]',
+          'textarea',
+        ],
+        postButtonSelectors: ['button[type="submit"]'],
+        postButtonText: '^(post|publish|toot|send)$',
+        fileInputSelectors: fileSelectors,
+      };
+    }
+    case 'bluesky':
+      return {
+        platform: 'bluesky',
+        label: 'Bluesky',
+        composeUrl: 'https://bsky.app/',
+        openerText: 'new post|compose',
+        mediaButtonText: 'add image|add media',
+        editorSelectors: [
+          '[data-testid="composerTextInput"]',
+          'div[contenteditable="true"][role="textbox"]',
+          'div[contenteditable="true"]',
+          'textarea',
+        ],
+        postButtonSelectors: ['[data-testid="composerPublishBtn"]'],
+        postButtonText: 'publish post|^post$',
+        fileInputSelectors: fileSelectors,
+      };
+    case 'threads':
+      return {
+        platform: 'threads',
+        label: 'Threads',
+        composeUrl: 'https://www.threads.net/',
+        openerText: 'new thread|create|compose',
+        mediaButtonText: 'attach media|add media|image',
+        editorSelectors: [
+          'div[role="dialog"] div[contenteditable="true"]',
+          'div[contenteditable="true"]',
+          'textarea',
+        ],
+        postButtonSelectors: [],
+        postButtonText: '^post$',
+        fileInputSelectors: fileSelectors,
+      };
+    default:
+      throw new Error(
+        `Unsupported social platform "${platform}". Use x, linkedin, facebook, reddit, mastodon, bluesky or threads.`
+      );
+  }
+}
+
+async function clickSocialButtonByText(
+  wc: Electron.WebContents,
+  pattern: string
+): Promise<{ ok: boolean; label?: string }> {
+  const result = await runScript(
+    wc,
+    `const rx = new RegExp(${JSON.stringify(pattern)}, 'i');
+    const candidates = Array.from(document.querySelectorAll('button, [role="button"], [role="menuitem"], a'));
+    for (const el of candidates) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) continue;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      const label = ((el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '') + '').replace(/\\s+/g, ' ').trim();
+      if (!label || label.length > 90) continue;
+      if (rx.test(label)) {
+        el.click();
+        return { ok: true, label: label.slice(0, 80) };
+      }
+    }
+    return { ok: false };`
+  );
+  return (result as { ok: boolean; label?: string }) || { ok: false };
+}
+
+async function fillSocialField(
+  wc: Electron.WebContents,
+  selectors: string[],
+  text: string
+): Promise<{ ok: boolean; kind?: string; selector?: string }> {
+  const focused = await runScript(
+    wc,
+    `const selectors = ${JSON.stringify(selectors)};
+    for (const selector of selectors) {
+      const nodes = Array.from(document.querySelectorAll(selector));
+      for (const el of nodes) {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        if (rect.width === 0 && rect.height === 0 && !el.isContentEditable) continue;
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        el.scrollIntoView({ block: 'center' });
+        el.focus();
+        if (el.isContentEditable) {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const selection = window.getSelection();
+          if (selection) {
+            selection.removeAllRanges();
+            selection.addRange(range);
+          }
+          return { ok: true, kind: 'contenteditable', selector };
+        }
+        if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+          const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+          if (setter) setter.call(el, '');
+          else el.value = '';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          return { ok: true, kind: 'input', selector };
+        }
+      }
+    }
+    return { ok: false };`
+  );
+  const info = (focused as { ok: boolean; kind?: string; selector?: string }) || { ok: false };
+  if (!info.ok || !info.selector) return info;
+  await sleep(120);
+  if (info.kind === 'contenteditable') {
+    let inserted = false;
+    try {
+      (wc as unknown as { insertText?: (value: string) => void }).insertText?.(text);
+      inserted = true;
+    } catch {
+      inserted = false;
+    }
+    await sleep(180);
+    const hasText = await runScript(
+      wc,
+      `const el = document.querySelector(${JSON.stringify(info.selector)});
+      return Boolean(el && ((el.innerText || el.textContent || '') + '').trim().length > 0);`
+    );
+    if (!inserted || hasText !== true) {
+      await runScript(
+        wc,
+        `const el = document.querySelector(${JSON.stringify(info.selector)});
+        if (!el) return false;
+        el.focus();
+        try {
+          const ok = document.execCommand('insertText', false, ${JSON.stringify(text)});
+          if (ok && ((el.innerText || el.textContent || '') + '').trim().length > 0) return true;
+        } catch {}
+        el.textContent = ${JSON.stringify(text)};
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ${JSON.stringify(text)} }));
+        return true;`
+      );
+    }
+    await sleep(180);
+    return info;
+  }
+  await runScript(
+    wc,
+    `const el = document.querySelector(${JSON.stringify(info.selector)});
+    if (!el) return false;
+    const value = ${JSON.stringify(text)};
+    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+      const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(el, value);
+      else el.value = value;
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      el.textContent = value;
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+    }
+    return true;`
+  );
+  await sleep(150);
+  return info;
+}
+
+async function setSocialFileInput(
+  wc: Electron.WebContents,
+  selectors: string[],
+  filePath: string
+): Promise<boolean> {
+  const alreadyAttached = wc.debugger.isAttached();
+  try {
+    if (!alreadyAttached) wc.debugger.attach('1.3');
+    await wc.debugger.sendCommand('DOM.enable');
+    const documentNode = (await wc.debugger.sendCommand('DOM.getDocument', {
+      depth: 1,
+      pierce: true,
+    })) as { root?: { nodeId?: number } };
+    const rootId = documentNode?.root?.nodeId;
+    if (!rootId) return false;
+    for (const selector of selectors) {
+      const found = (await wc.debugger
+        .sendCommand('DOM.querySelector', { nodeId: rootId, selector })
+        .catch(() => null)) as { nodeId?: number } | null;
+      if (found?.nodeId) {
+        await wc.debugger.sendCommand('DOM.setFileInputFiles', {
+          nodeId: found.nodeId,
+          files: [filePath],
+        });
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (!alreadyAttached) {
+      try {
+        if (wc.debugger.isAttached()) wc.debugger.detach();
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+}
+
+async function performSocialPost(
+  args: Record<string, unknown>,
+  context: AgentToolContext
+): Promise<ToolResult> {
+  const platform = detectSocialPlatform(args, context);
+  if (!platform) {
+    return {
+      success: false,
+      error:
+        'Specify a platform (x, linkedin, facebook, reddit, mastodon, bluesky, threads) or open that social network in a tab first.',
+    };
+  }
+  if (platform === 'instagram') {
+    return {
+      success: false,
+      error:
+        'Instagram does not support publishing posts from its desktop website. Post from the Instagram mobile app, or use X, LinkedIn, Facebook, Reddit, Mastodon or Bluesky.',
+    };
+  }
+  const caption = String(args.caption ?? '').trim();
+  if (!caption) return { success: false, error: 'A caption is required.' };
+
+  let config: SocialPlatformConfig;
+  try {
+    config = socialPlatformConfig(platform, args);
+  } catch (error) {
+    return { success: false, error: describeError(error) };
+  }
+
+  let imagePath = '';
+  let tempImage = false;
+  let attachmentSource = '';
+  try {
+    if (args.designDocumentId) {
+      const exported = await designStore.exportDesign(String(args.designDocumentId), 'png', { scale: 2 });
+      imagePath = exported.path;
+      attachmentSource = `Design "${exported.title}"`;
+    } else if (args.imageDataUrl) {
+      const dataUrl = String(args.imageDataUrl);
+      const match = dataUrl.match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i);
+      if (!match) throw new Error('imageDataUrl must be a base64 image data URL.');
+      const ext = match[1].split('/')[1].replace('jpeg', 'jpg').replace('+xml', 'svg').replace(/[^a-z0-9]/gi, '') || 'png';
+      imagePath = path.join(
+        app.getPath('temp'),
+        `ariadne-social-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${ext}`
+      );
+      fs.writeFileSync(imagePath, Buffer.from(match[2], 'base64'));
+      tempImage = true;
+      attachmentSource = 'data URL';
+    } else if (args.imageUrl) {
+      const fetched = await fetchDesignImage(String(args.imageUrl));
+      const match = fetched.dataUrl.match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i);
+      if (!match) throw new Error('The fetched image could not be prepared for upload.');
+      const ext = match[1].split('/')[1].replace('jpeg', 'jpg').replace('+xml', 'svg').replace(/[^a-z0-9]/gi, '') || 'png';
+      imagePath = path.join(
+        app.getPath('temp'),
+        `ariadne-social-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${ext}`
+      );
+      fs.writeFileSync(imagePath, Buffer.from(match[2], 'base64'));
+      tempImage = true;
+      attachmentSource = fetched.source;
+    }
+  } catch (error) {
+    return { success: false, error: describeError(error) };
+  }
+
+  const session = context.window.isDestroyed() ? null : context.window.webContents.session;
+  if (!session) {
+    if (tempImage && imagePath) {
+      try {
+        fs.unlinkSync(imagePath);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    return { success: false, error: 'The browser window is not available to post.' };
+  }
+
+  const win = new BrowserWindow({
+    show: false,
+    width: 1280,
+    height: 900,
+    webPreferences: {
+      session,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+  try {
+    const wc = win.webContents;
+    try {
+      wc.setUserAgent(context.window.webContents.getUserAgent());
+    } catch {
+      // Use the default user agent if the source window is gone.
+    }
+    let loadError = '';
+    try {
+      await withTimeout(wc.loadURL(config.composeUrl), 35000, `${config.label} load`);
+    } catch (error) {
+      loadError = describeError(error);
+    }
+    await sleep(2600);
+    const probe = (await runScript(
+      wc,
+      `return {
+        href: location.href,
+        ready: document.readyState,
+        hasPassword: Boolean(document.querySelector('input[type="password"]')),
+        body: (document.body?.innerText || '').slice(0, 600)
+      };`
+    ).catch(() => null)) as { href?: string; ready?: string; hasPassword?: boolean; body?: string } | null;
+    if (!probe || loadError) {
+      return {
+        success: false,
+        error: `${config.label} could not be opened${loadError ? `: ${loadError}` : ''}. Check your connection and try again.`,
+      };
+    }
+    if (
+      probe.hasPassword ||
+      /\/login|\/signin|\/accounts\/login|\/i\/flow\/login/i.test(probe.href || '') ||
+      /(?:sign|log) in to (?:x|twitter|linkedin|facebook|reddit|bluesky|threads|mastodon)/i.test(probe.body || '')
+    ) {
+      return {
+        success: false,
+        error: `You are not signed in to ${config.label} in Ariadne. Open ${config.label} in a tab, sign in yourself, then ask again — the agent never types passwords or login codes.`,
+        result: { needsLogin: true, platform: config.platform, url: probe.href },
+      };
+    }
+
+    if (config.openerText) {
+      const opened = await clickSocialButtonByText(wc, config.openerText);
+      if (opened.ok) await sleep(2000);
+    }
+
+    if (config.requiresTitle) {
+      const titleSelectors = config.titleSelectors || ['input[name="title"]', 'textarea[name="title"]'];
+      const titleText =
+        String(args.title ?? '').trim() || caption.split(/\r?\n/)[0].trim().slice(0, 120) || 'Post';
+      const titleFilled = await fillSocialField(wc, titleSelectors, titleText);
+      if (!titleFilled.ok) {
+        return {
+          success: false,
+          error: `Could not find the title field on ${config.label}. The site layout may have changed, or it did not finish loading. Nothing was posted.`,
+        };
+      }
+      const bodyText = String(args.title ?? '').trim() ? caption : caption;
+      const bodyFilled = await fillSocialField(wc, config.editorSelectors, bodyText);
+      if (!bodyFilled.ok) {
+        return {
+          success: false,
+          error: `Could not find the post body editor on ${config.label}. Nothing was posted.`,
+        };
+      }
+    } else {
+      const filled = await fillSocialField(wc, config.editorSelectors, caption);
+      if (!filled.ok) {
+        return {
+          success: false,
+          error: `Could not find the post editor on ${config.label}. The site layout may have changed, or it did not finish loading. Nothing was posted.`,
+        };
+      }
+    }
+    await sleep(400);
+
+    if (imagePath) {
+      let uploaded = await setSocialFileInput(wc, config.fileInputSelectors, imagePath);
+      if (!uploaded && config.mediaButtonText) {
+        const clickedMedia = await clickSocialButtonByText(wc, config.mediaButtonText);
+        if (clickedMedia.ok) await sleep(1400);
+        uploaded = await setSocialFileInput(wc, config.fileInputSelectors, imagePath);
+      }
+      if (!uploaded) {
+        return {
+          success: false,
+          error: `Could not find the image upload control on ${config.label}. Nothing was posted.`,
+        };
+      }
+      await sleep(3500);
+    }
+
+    const publish = (await runScript(
+      wc,
+      `const selectors = ${JSON.stringify(config.postButtonSelectors)};
+      const buttonRx = new RegExp(${JSON.stringify(config.postButtonText)}, 'i');
+      const isVisible = (el) => {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        return (rect.width > 0 || rect.height > 0) && style.display !== 'none' && style.visibility !== 'hidden';
+      };
+      for (const selector of selectors) {
+        const els = Array.from(document.querySelectorAll(selector));
+        const el = els.find((entry) => !entry.disabled && isVisible(entry)) || els.find((entry) => !entry.disabled);
+        if (el) {
+          el.click();
+          return { ok: true, label: ((el.innerText || el.getAttribute('aria-label') || selector) + '').trim().slice(0, 80) };
+        }
+      }
+      const candidates = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]')).filter(
+        (el) => !el.disabled && isVisible(el)
+      );
+      const match = candidates.find((el) => {
+        const label = ((el.innerText || el.value || el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+        return label.length > 0 && label.length <= 40 && buttonRx.test(label);
+      });
+      if (match) {
+        match.click();
+        return { ok: true, label: ((match.innerText || match.value || match.getAttribute('aria-label') || '') + '').trim().slice(0, 80) };
+      }
+      return { ok: false };`
+    )) as { ok: boolean; label?: string };
+    if (!publish?.ok) {
+      return {
+        success: false,
+        error: `Could not find the ${config.label} publish button. The caption was filled but nothing was posted.`,
+      };
+    }
+    await sleep(4200);
+    const after = (await runScript(
+      wc,
+      `return { href: location.href, title: document.title, body: (document.body?.innerText || '').slice(0, 400) };`
+    ).catch(() => null)) as { href?: string; title?: string; body?: string } | null;
+    return {
+      success: true,
+      result: {
+        platform: config.platform,
+        composeUrl: config.composeUrl,
+        caption: caption.slice(0, 280),
+        imageAttached: Boolean(imagePath),
+        attachmentSource: attachmentSource || undefined,
+        action: publish.label,
+        url: after?.href,
+        note: `Submitted the post to ${config.label} using your signed-in browser session. Open ${config.label} to verify it was published.`,
+      },
+    };
+  } catch (error) {
+    return { success: false, error: describeError(error) };
+  } finally {
+    if (tempImage && imagePath) {
+      try {
+        fs.unlinkSync(imagePath);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    try {
+      if (!win.isDestroyed()) win.destroy();
+    } catch {
+      // Window may already be destroyed.
+    }
+  }
+}
+
 export async function executeAgentTool(
   toolName: string,
   args: Record<string, unknown>,
@@ -2401,8 +3209,12 @@ export async function executeAgentTool(
               },
             };
           }
+          const selectedFrameIds = Array.isArray(args.selectedFrameIds)
+            ? args.selectedFrameIds.map(String).filter(Boolean)
+            : undefined;
           const exported = await designStore.exportDesign(document.id, format, {
             scale: Number(args.scale) || 2,
+            selectedFrameIds,
           });
           return {
             success: true,
@@ -2414,6 +3226,254 @@ export async function executeAgentTool(
         } catch (error) {
           return { success: false, error: describeError(error) };
         }
+      }
+
+      case 'design_draw': {
+        const prompt = String(args.prompt ?? '').trim();
+        if (!prompt) return { success: false, error: 'Describe what the image should show.' };
+        try {
+          const referenceImages = Array.isArray(args.referenceImages)
+            ? args.referenceImages
+                .map((value) => String(value))
+                .filter((value) => /^(data:image\/|https?:\/\/)/i.test(value))
+                .slice(0, 3)
+            : undefined;
+          const generated = await generateDesignImage(prompt, {
+            width: Number(args.width) || undefined,
+            height: Number(args.height) || undefined,
+            style: args.style ? String(args.style) : undefined,
+            referenceImages,
+            title: args.name ? String(args.name) : undefined,
+          });
+          const placed = addDesignImageLayer(args.documentId ? String(args.documentId) : undefined, {
+            src: generated.dataUrl,
+            width: generated.width,
+            height: generated.height,
+            name: String(args.name ?? '').trim() || prompt.slice(0, 60),
+            x: args.x,
+            y: args.y,
+          });
+          return {
+            success: true,
+            result: {
+              documentId: placed.documentId,
+              nodeId: placed.nodeId,
+              width: placed.width,
+              height: placed.height,
+              engine: generated.engine,
+              prompt: generated.prompt,
+              note: generated.note
+                ? `${generated.note} The illustration was placed on the canvas as layer ${placed.nodeId}.`
+                : `Drew the illustration and placed it on the canvas as layer ${placed.nodeId}.`,
+              link: '//ariadne/design',
+            },
+          };
+        } catch (error) {
+          return { success: false, error: describeError(error) };
+        }
+      }
+
+      case 'image_search': {
+        const query = String(args.query ?? '').trim();
+        if (!query) return { success: false, error: 'Describe what the image should show.' };
+        try {
+          const found = await searchDesignImages(query, {
+            count: Number(args.count) || undefined,
+          });
+          return {
+            success: true,
+            result: {
+              query: found.query,
+              count: found.results.length,
+              results: found.results.map((result) => ({
+                id: result.id,
+                title: result.title,
+                url: result.url,
+                thumbnail: result.thumbnail,
+                width: result.width,
+                height: result.height,
+                creator: result.creator,
+                license: result.license,
+                source: result.source,
+                pageUrl: result.pageUrl,
+              })),
+              note:
+                'Pick a result and call image_fetch with its url to place it on the design canvas. Credit the creator and license when sharing.',
+            },
+          };
+        } catch (error) {
+          return { success: false, error: describeError(error) };
+        }
+      }
+
+      case 'image_fetch': {
+        const url = String(args.url ?? '').trim();
+        if (!url) return { success: false, error: 'An image URL is required.' };
+        try {
+          const fetched = await fetchDesignImage(url, args.name ? String(args.name) : undefined);
+          if (args.addToCanvas === false) {
+            return {
+              success: true,
+              result: {
+                name: fetched.name,
+                width: fetched.width,
+                height: fetched.height,
+                mime: fetched.mime,
+                source: fetched.source,
+                dataUrl: args.includeDataUrl === true ? fetched.dataUrl : undefined,
+                note: 'Fetched and validated the image. Pass addToCanvas (default true) to place it on a design canvas.',
+              },
+            };
+          }
+          const placed = addDesignImageLayer(args.documentId ? String(args.documentId) : undefined, {
+            src: fetched.dataUrl,
+            width: fetched.width,
+            height: fetched.height,
+            name: String(args.name ?? '').trim() || fetched.name,
+            x: args.x,
+            y: args.y,
+          });
+          return {
+            success: true,
+            result: {
+              documentId: placed.documentId,
+              nodeId: placed.nodeId,
+              name: fetched.name,
+              width: placed.width,
+              height: placed.height,
+              originalWidth: fetched.width,
+              originalHeight: fetched.height,
+              source: fetched.source,
+              note: `Downloaded the image (${fetched.width}x${fetched.height}) from ${fetched.source} and added it to the canvas as layer ${placed.nodeId}.`,
+              link: '//ariadne/design',
+            },
+          };
+        } catch (error) {
+          return { success: false, error: describeError(error) };
+        }
+      }
+
+      case 'image_upscale': {
+        const scale = Number(args.scale) || 2;
+        const sharpen = args.sharpen !== false;
+        const denoise = args.denoise === true;
+        const includeDataUrl = args.includeDataUrl === true;
+        try {
+          if (args.nodeId) {
+            const document = designStore.getDocument(args.documentId ? String(args.documentId) : undefined);
+            if (!document) {
+              return { success: false, error: 'No design document exists. Use design_list or design_create first.' };
+            }
+            const nodeId = String(args.nodeId);
+            let node = activeDesignPage(document).nodes.find((entry) => entry.id === nodeId);
+            if (!node) {
+              for (const page of document.pages) {
+                node = page.nodes.find((entry) => entry.id === nodeId);
+                if (node) break;
+              }
+            }
+            if (!node) return { success: false, error: `Layer ${nodeId} was not found in the design.` };
+            if (node.type !== 'image' || !node.src) {
+              return { success: false, error: `Layer ${nodeId} is not an image layer with a source.` };
+            }
+            if (!/^(data:image\/|https?:\/\/)/i.test(node.src)) {
+              return { success: false, error: 'Only image layers stored as data URLs or http(s) URLs can be upscaled.' };
+            }
+            const upscaled = await upscaleDesignImage({
+              src: node.src,
+              scale,
+              sharpen,
+              denoise,
+            });
+            const patch: Record<string, unknown> = { src: upscaled.dataUrl };
+            if (args.enlargeLayer === true) {
+              patch.width = Math.max(16, Math.round(node.width * upscaled.scale));
+              patch.height = Math.max(16, Math.round(node.height * upscaled.scale));
+            }
+            const updated = designStore.applyOperations(document.id, [
+              { op: 'update', id: node.id, patch: patch as any },
+            ]);
+            if (!updated) return { success: false, error: `Design ${document.id} not found` };
+            return {
+              success: true,
+              result: {
+                documentId: updated.id,
+                nodeId: node.id,
+                width: (patch.width as number | undefined) ?? node.width,
+                height: (patch.height as number | undefined) ?? node.height,
+                originalWidth: upscaled.originalWidth,
+                originalHeight: upscaled.originalHeight,
+                scale: upscaled.scale,
+                engine: upscaled.engine,
+                node: activeDesignPage(updated).nodes.find((entry) => entry.id === node!.id) || node,
+                dataUrl: includeDataUrl ? upscaled.dataUrl : undefined,
+                note: `${upscaled.note} Replaced layer ${node.id} in place${
+                  args.enlargeLayer === true ? ' and enlarged its box' : ''
+                }.`,
+                link: '//ariadne/design',
+              },
+            };
+          }
+          const dataUrl = args.dataUrl ? String(args.dataUrl) : '';
+          const imageUrl = args.imageUrl ? String(args.imageUrl) : '';
+          if (!dataUrl && !imageUrl) {
+            return {
+              success: false,
+              error: 'Pass nodeId to upscale an existing image layer, or imageUrl/dataUrl to process a new image.',
+            };
+          }
+          const upscaled = await upscaleDesignImage({
+            ...(dataUrl ? { dataUrl } : { src: imageUrl }),
+            scale,
+            sharpen,
+            denoise,
+          });
+          if (args.addToCanvas === false) {
+            return {
+              success: true,
+              result: {
+                width: upscaled.width,
+                height: upscaled.height,
+                originalWidth: upscaled.originalWidth,
+                originalHeight: upscaled.originalHeight,
+                scale: upscaled.scale,
+                engine: upscaled.engine,
+                dataUrl: includeDataUrl ? upscaled.dataUrl : undefined,
+                note: `${upscaled.note} Set addToCanvas to place it on a design canvas.`,
+              },
+            };
+          }
+          const placed = addDesignImageLayer(args.documentId ? String(args.documentId) : undefined, {
+            src: upscaled.dataUrl,
+            width: upscaled.width,
+            height: upscaled.height,
+            name: String(args.name ?? '').trim() || 'Upscaled image',
+            x: args.x,
+            y: args.y,
+          });
+          return {
+            success: true,
+            result: {
+              documentId: placed.documentId,
+              nodeId: placed.nodeId,
+              width: placed.width,
+              height: placed.height,
+              originalWidth: upscaled.originalWidth,
+              originalHeight: upscaled.originalHeight,
+              scale: upscaled.scale,
+              engine: upscaled.engine,
+              dataUrl: includeDataUrl ? upscaled.dataUrl : undefined,
+              note: `${upscaled.note} Added the upscaled image to the canvas as layer ${placed.nodeId}.`,
+              link: '//ariadne/design',
+            },
+          };
+        } catch (error) {
+          return { success: false, error: describeError(error) };
+        }
+      }
+
+      case 'social_post': {
+        return performSocialPost(args, context);
       }
 
       case 'docs_list': {

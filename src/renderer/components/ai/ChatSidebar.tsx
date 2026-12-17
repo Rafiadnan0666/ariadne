@@ -123,6 +123,13 @@ interface RagResult {
   totalChunks: number
 }
 
+interface ChatAttachment {
+  name: string
+  type: string
+  data: string
+  size: number
+}
+
 interface ChatMessage {
   id: string
   role: 'user' | 'assistant' | 'system' | 'tool'
@@ -134,6 +141,44 @@ interface ChatMessage {
   toolCalls?: ToolCall[]
   toolResults?: ToolResultEntry[]
   steps?: AgentStep[]
+  attachments?: ChatAttachment[]
+  timestamp?: number
+}
+
+interface SavedChatSummary {
+  id: string
+  title: string
+  createdAt: number
+  updatedAt: number
+  messageCount?: number
+  preview?: string
+}
+
+function timeAgo(timestamp: number): string {
+  const diff = Math.max(0, Date.now() - timestamp)
+  const minutes = Math.floor(diff / 60000)
+  if (minutes < 1) return 'just now'
+  if (minutes < 60) return `${minutes}m ago`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours}h ago`
+  const days = Math.floor(hours / 24)
+  if (days < 7) return `${days}d ago`
+  return new Date(timestamp).toLocaleDateString()
+}
+
+/** Returns '' when the text is only punctuation/symbols (e.g. "}"). */
+import { isGarbageAssistantText, trimRepetition } from '../../../shared/output-guard'
+
+function cleanFinalReply(text: string): string {
+  let value = trimRepetition(String(text || '')).trim()
+  if (!value) return ''
+  // Drop stray symbol-only lines at the very start (e.g. a leading "}").
+  const lines = value.split('\n')
+  while (lines.length > 1 && /^[}\]>{\[)(;:,.!?\\/|-]{1,3}$/.test(lines[0].trim())) lines.shift()
+  value = trimRepetition(lines.join('\n')).trim()
+  if (!value) return ''
+  if (isGarbageAssistantText(value)) return ''
+  return value
 }
 
 interface ToolResultEntry {
@@ -327,8 +372,15 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const [loading, setLoading] = useState(false)
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
   const [editInput, setEditInput] = useState('')
-  const [attachments, setAttachments] = useState<Array<{ name: string; type: string; data: string; size: number }>>([])
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([])
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const [chatSessions, setChatSessions] = useState<SavedChatSummary[]>([])
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
+  const [showHistory, setShowHistory] = useState(false)
+  const activeSessionIdRef = useRef<string | null>(null)
+  const chatSessionsRef = useRef<SavedChatSummary[]>([])
+  const historyRestoredRef = useRef(false)
+  chatSessionsRef.current = chatSessions
   const [models, setModels] = useState<ModelInfoDTO[]>([])
   const [slots, setSlots] = useState<Record<ModelSlot, string>>({
     fastBrowsing: '',
@@ -386,6 +438,8 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const [ragInfo, setRagInfo] = useState<{ sources: number; chunks: number } | null>(null)
   const [ragError, setRagError] = useState('')
   const messagesRef = useRef<ChatMessage[]>([])
+
+  activeSessionIdRef.current = activeSessionId
 
   // Agent events arrive faster than React state updates; refs keep the final
   // message complete even when the loop finishes during a render.
@@ -463,6 +517,132 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
     // Only reload when the panel opens or the page changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen])
+
+  // Saved chat sessions ------------------------------------------------------
+  const refreshSessionList = useCallback(async () => {
+    try {
+      const list = await window.electronAPI.ai.listChatSessions()
+      setChatSessions(
+        (Array.isArray(list) ? list : []).map((entry: any) => ({
+          id: String(entry.id),
+          title: String(entry.title || 'New chat'),
+          createdAt: Number(entry.createdAt) || Date.now(),
+          updatedAt: Number(entry.updatedAt) || Date.now(),
+          messageCount: Number(entry.messageCount) || 0,
+          preview: typeof entry.preview === 'string' ? entry.preview : '',
+        }))
+      )
+    } catch {
+      /* history is best-effort */
+    }
+  }, [])
+
+  const openSavedSession = useCallback(async (sessionId: string) => {
+    try {
+      const session = await window.electronAPI.ai.getChatSession(sessionId)
+      if (!session) return
+      const restored: ChatMessage[] = (Array.isArray(session.messages) ? session.messages : []).map((message: any) => ({
+        ...message,
+        id: typeof message.id === 'string' ? message.id : `${sessionId}-${Math.random().toString(36).slice(2)}`,
+        streaming: false,
+        stopped: false,
+      }))
+      activeSessionIdRef.current = session.id
+      setActiveSessionId(session.id)
+      setMessages(restored)
+      setAgentSteps([])
+      setPendingToolCalls([])
+      setAgentHandoff(null)
+      setSwarmTasks([])
+      if (session.agentMode === true) setAgentMode(true)
+      setShowHistory(false)
+      void window.electronAPI.ai.setActiveChatSession(session.id).catch(() => undefined)
+    } catch (error) {
+      notify(`Could not open the saved chat: ${errorText(error)}`, 'error')
+    }
+  }, [notify])
+
+  const deleteSavedSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        await window.electronAPI.ai.deleteChatSession(sessionId)
+        if (activeSessionIdRef.current === sessionId) {
+          activeSessionIdRef.current = null
+          setActiveSessionId(null)
+          setMessages([])
+        }
+        await refreshSessionList()
+      } catch (error) {
+        notify(`Could not delete the chat: ${errorText(error)}`, 'error')
+      }
+    },
+    [notify, refreshSessionList]
+  )
+
+  useEffect(() => {
+    if (!isOpen) return
+    void refreshSessionList()
+    if (historyRestoredRef.current) return
+    historyRestoredRef.current = true
+    let cancelled = false
+    void window.electronAPI.ai
+      .getChatSessionState()
+      .then((state: any) => {
+        if (cancelled || !state) return
+        const sessions = Array.isArray(state.sessions) ? state.sessions : []
+        const active = sessions.find((session: any) => session.id === state.activeSessionId) || sessions[0]
+        if (!active || !Array.isArray(active.messages) || active.messages.length === 0) return
+        activeSessionIdRef.current = active.id
+        setActiveSessionId(active.id)
+        setMessages(
+          active.messages.map((message: any) => ({
+            ...message,
+            streaming: false,
+            stopped: false,
+          }))
+        )
+        if (active.agentMode === true) setAgentMode(true)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [isOpen, refreshSessionList])
+
+  // Persist the active conversation whenever an exchange settles. While a
+  // reply is streaming we wait so partial/garbled text is never saved.
+  useEffect(() => {
+    if (!isOpen || loading || agentRunning) return
+    if (messages.length === 0) return
+    if (!messages.some((message) => message.role === 'user')) return
+    const timer = window.setTimeout(() => {
+      const sessionId = activeSessionIdRef.current
+      const firstUser = messages.find((message) => message.role === 'user')
+      const payload = {
+        id: sessionId || undefined,
+        title:
+          chatSessionsRef.current.find((entry) => entry.id === sessionId)?.title ||
+          (firstUser?.content || 'New chat').replace(/\s+/g, ' ').trim().slice(0, 64) ||
+          'New chat',
+        messages: messages.map((message) => ({ ...message, streaming: false })),
+        modelId: slots[selectedSlot] || undefined,
+        agentMode,
+      }
+      const request = sessionId
+        ? window.electronAPI.ai.saveChatSession(payload)
+        : window.electronAPI.ai.createChatSession(payload)
+      void request
+        .then((saved: any) => {
+          if (saved?.id && !activeSessionIdRef.current) {
+            activeSessionIdRef.current = saved.id
+            setActiveSessionId(saved.id)
+          }
+          return refreshSessionList()
+        })
+        .catch(() => undefined)
+    }, 400)
+    return () => window.clearTimeout(timer)
+  }, [messages, loading, agentRunning, isOpen, agentMode, slots, selectedSlot, refreshSessionList])
 
   // Retrieval-augmented generation is opt-in and persisted with the rest of
   // the browser settings, so the same choice follows docked and detached use.
@@ -739,15 +919,26 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const budgetRatio = Math.min(1, usedTokens / contextWindow)
 
   const buildRequest = useCallback(
-    (text: string, history: ChatMessage[], ragContext?: string, currentAttachments?: Array<{ name: string; type: string; data: string; size: number }>) => {
+    async (text: string, history: ChatMessage[], ragContext?: string, currentAttachments?: ChatAttachment[]) => {
       if (!currentModel) return null
       const chatMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string | Array<{ type: 'text' | 'image_url'; text?: string; image_url?: { url: string } }> }> = []
       if (systemPrompt.trim()) chatMessages.push({ role: 'system', content: systemPrompt.trim() })
+      // Compact behavioural reminder so custom system prompts still avoid
+      // repetition loops and stray-symbol replies.
+      chatMessages.push({
+        role: 'system',
+        content:
+          'Output rules: never repeat the same sentence, paragraph, email or form value; write each section once and move on. Always produce complete, readable text, never a lone symbol like "}". If a request is ambiguous, ask one brief question.',
+      })
+
+      // Token budget: the model context is shared between the system prompt,
+      // page/rag context, conversation history and the reply.
+      const replyReserve = Math.max(700, Math.floor(contextWindow * 0.22))
+      const contextBudget = Math.max(1200, contextWindow - replyReserve - Math.ceil(systemPrompt.length / 4) - 260)
 
       if (includePage && pageContext) {
-        const reserve = Math.max(1200, Math.floor(contextWindow * 0.3))
-        const available = Math.max(1200, contextWindow - reserve - historyTokens - systemTokens)
-        const pageText = pageContext.readableText.slice(0, available * 4)
+        const pageBudget = Math.max(600, Math.floor(contextBudget * 0.4))
+        const pageText = pageContext.readableText.slice(0, pageBudget * 4)
         chatMessages.push({
           role: 'system',
           content: [
@@ -765,20 +956,54 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       }
 
       if (ragContext && ragContext.trim()) {
+        const ragBudget = Math.max(500, Math.floor(contextBudget * 0.3))
         chatMessages.push({
           role: 'system',
           content: [
             'The following passages were retrieved from the tabs the user explicitly scoped for this question.',
             'Prefer them when they answer the question, and cite the source title or URL. Say when they do not contain the answer.',
-            ragContext,
+            ragContext.slice(0, ragBudget * 4),
           ].join('\n\n'),
         })
       }
 
-      for (const message of history) {
-        if (!message.content.trim() || message.error) continue
-        if (message.role !== 'user' && message.role !== 'assistant') continue
-        chatMessages.push({ role: message.role, content: message.content })
+      // Windowed history + deterministic compaction of older turns. Keeping the
+      // newest exchanges verbatim and summarising the rest prevents small
+      // context models from being overloaded while preserving continuity.
+      const candidates = history.filter(
+        (message) =>
+          (message.role === 'user' || message.role === 'assistant') &&
+          message.content.trim().length > 0 &&
+          !message.error
+      )
+      const historyBudget = Math.max(900, Math.floor(contextBudget * 0.55))
+      const kept: ChatMessage[] = []
+      let keptTokens = 0
+      let cutIndex = candidates.length
+      for (let index = candidates.length - 1; index >= 0; index--) {
+        const message = candidates[index]
+        const tokens = Math.ceil(message.content.length / 4) + 8
+        if (kept.length >= 2 && keptTokens + tokens > historyBudget) break
+        kept.unshift(message)
+        keptTokens += tokens
+        cutIndex = index
+      }
+      const older = candidates.slice(0, cutIndex)
+      if (older.length > 0) {
+        const summaryBudget = Math.max(1000, Math.min(5000, Math.floor(historyBudget * 4 * 0.3)))
+        const lines = older.map((message) => {
+          const compact = message.content.replace(/\s+/g, ' ').trim().slice(0, 220)
+          return `${message.role === 'user' ? 'User' : 'Ariadne'}: ${compact}`
+        })
+        let summary = lines.join('\n')
+        if (summary.length > summaryBudget) summary = summary.slice(summary.length - summaryBudget)
+        chatMessages.push({
+          role: 'system',
+          content: `Summary of earlier conversation (compacted to fit the model context; ${older.length} earlier messages):\n${summary}`,
+        })
+      }
+      for (const message of kept) {
+        chatMessages.push({ role: message.role as 'user' | 'assistant', content: message.content })
       }
 
       // Build user message with optional attachments
@@ -796,11 +1021,35 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
             const suffix = att.data.length > 16000 ? '\n…[truncated]' : ''
             textParts.push(`\n\n--- Attached file: ${att.name} (${att.type}, ${(att.size / 1024).toFixed(1)} KB) ---\n${snippet}${suffix}`)
           } else {
-            textParts.push(`\n\n--- Attached file: ${att.name} (${att.type}, ${(att.size / 1024).toFixed(1)} KB) ---\n[Binary file attached; ask user for a local path if it needs to be uploaded or parsed as a template.]`)
+            // Binary attachment (PDF/DOCX/ZIP/...): persist it to disk so the
+            // agent's fileUpload / docs import tools can use a real path.
+            let savedPath = ''
+            try {
+              const comma = att.data.indexOf(',')
+              const base64 = comma >= 0 ? att.data.slice(comma + 1) : att.data
+              const saved = await window.electronAPI.ai.saveAttachment({
+                name: att.name,
+                type: att.type,
+                dataBase64: base64,
+              })
+              savedPath = saved?.path || ''
+            } catch {
+              savedPath = ''
+            }
+            textParts.push(
+              `\n\n--- Attached file: ${att.name} (${att.type}, ${(att.size / 1024).toFixed(1)} KB) ---\n` +
+                (savedPath
+                  ? `[Binary file saved at: ${savedPath}. Use this filePath for fileUpload, docs import or design image tools.]`
+                  : '[Binary file attached.]')
+            )
           }
         }
         if (hasImages) {
-          parts.unshift({ type: 'text', text: textParts.join('') })
+          const imageCount = parts.filter((part) => part.type === 'image_url').length
+          parts.unshift({
+            type: 'text',
+            text: textParts.join('') + (imageCount > 0 ? `\n\n[${imageCount} attached image(s) follow.]` : ''),
+          })
           chatMessages.push({ role: 'user', content: parts })
         } else {
           chatMessages.push({ role: 'user', content: textParts.join('') })
@@ -816,7 +1065,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         stream: true,
       }
     },
-    [currentModel, systemPrompt, includePage, pageContext, contextWindow, historyTokens, systemTokens, attachments]
+    [currentModel, systemPrompt, includePage, pageContext, contextWindow, attachments]
   )
 
   const sendMessage = useCallback(
@@ -829,13 +1078,27 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         return
       }
 
+      // Snapshot attachments before the composer is cleared so the message
+      // bubble and saved history show what was sent.
+      const pendingAttachments: ChatAttachment[] = attachments.map((att) => ({
+        name: att.name,
+        type: att.type,
+        size: att.size,
+        data: att.type.startsWith('image/') ? att.data : '',
+      }))
       const rag = await retrieveRag(trimmed)
-      const request = buildRequest(trimmed, baseMessages, rag?.context || undefined)
+      const request = await buildRequest(trimmed, baseMessages, rag?.context || undefined)
       if (!request) return
 
       const assistantId = uid()
       const requestId = uid()
-      const userMessage: ChatMessage = { id: uid(), role: 'user', content: trimmed }
+      const userMessage: ChatMessage = {
+        id: uid(),
+        role: 'user',
+        content: trimmed,
+        attachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
+        timestamp: Date.now(),
+      }
       const sourceMap = new Map<string, { tabId: string; title: string; url: string }>()
       if (includePage && pageContext) {
         sourceMap.set(pageContext.tabId, { tabId: pageContext.tabId, title: pageContext.title, url: pageContext.url })
@@ -848,6 +1111,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         role: 'assistant',
         content: '',
         streaming: true,
+        timestamp: Date.now(),
         sources: sourceMap.size > 0 ? Array.from(sourceMap.values()) : undefined,
       }
 
@@ -922,15 +1186,19 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
             }
           } else {
             setMessages((current) =>
-              current.map((message) =>
-                message.id === assistantId
-                  ? {
-                      ...message,
-                      streaming: false,
-                      content: message.content || '(The model returned an empty response.)',
-                    }
-                  : message
-              )
+              current.map((message) => {
+                if (message.id !== assistantId) return message
+                const cleaned = cleanFinalReply(message.content)
+                return {
+                  ...message,
+                  streaming: false,
+                  content:
+                    cleaned ||
+                    (message.content.trim()
+                      ? '(The model returned an unusable fragment instead of a complete answer. Try again or switch models in Settings → AI.)'
+                      : '(The model returned an empty response.)'),
+                }
+              })
             )
           }
         }
@@ -959,7 +1227,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         }
       }
     },
-    [loading, ragBusy, currentModel, buildRequest, retrieveRag, includePage, pageContext, notify]
+    [loading, ragBusy, currentModel, buildRequest, retrieveRag, includePage, pageContext, attachments, notify]
   )
 
   const stopGeneration = useCallback(async () => {
@@ -1041,12 +1309,24 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         return
       }
 
+      const pendingAttachments: ChatAttachment[] = attachments.map((att) => ({
+        name: att.name,
+        type: att.type,
+        size: att.size,
+        data: att.type.startsWith('image/') ? att.data : '',
+      }))
       const rag = await retrieveRag(trimmed)
-      const request = buildRequest(trimmed, baseMessages, rag?.context || undefined)
+      const request = await buildRequest(trimmed, baseMessages, rag?.context || undefined)
       if (!request) return
 
       const assistantId = uid()
-      const userMessage: ChatMessage = { id: uid(), role: 'user', content: trimmed }
+      const userMessage: ChatMessage = {
+        id: uid(),
+        role: 'user',
+        content: trimmed,
+        attachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
+        timestamp: Date.now(),
+      }
       const toolModeNote = currentModel.capabilities?.supportsTools === false ? ' · text tool protocol' : ''
       const assistantMessage: ChatMessage = {
         id: assistantId,
@@ -1095,13 +1375,18 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
 
         // Final response plus the complete execution trace. Keeping the trace
         // on the message makes the run reviewable after the live panel hides.
+        const cleanedFinal = cleanFinalReply(finalContent)
         setMessages((current) =>
           current.map((message) =>
             message.id === assistantId
               ? {
                   ...message,
                   streaming: false,
-                  content: finalContent || 'Agent completed.',
+                  content:
+                    cleanedFinal ||
+                    (finalContent.trim()
+                      ? '(The model returned an unusable fragment instead of a complete answer. Try again or switch models in Settings → AI.)'
+                      : 'Agent completed.'),
                   toolCalls: finalToolCalls,
                   toolResults: finalToolResults,
                   steps: finalSteps,
@@ -1132,7 +1417,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         setAgentRunning(false)
       }
     },
-    [loading, ragBusy, currentModel, buildRequest, retrieveRag, activeTab, isPrivate, notify]
+    [loading, ragBusy, currentModel, buildRequest, retrieveRag, activeTab, isPrivate, attachments, notify]
   )
 
   // Agent: handle tool approval
@@ -1168,6 +1453,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
     setAgentHandoff(null)
     setSwarmTasks([])
     setAgentMode(false)
+    activeSessionIdRef.current = null
+    setActiveSessionId(null)
+    setShowHistory(false)
+    void window.electronAPI.ai.setActiveChatSession(null).catch(() => undefined)
   }, [])
 
   const savePrompt = useCallback(async () => {
@@ -1403,6 +1692,18 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         </div>
         <div className="ai-header-actions">
           <button
+            className={`icon-btn ${showHistory ? 'active' : ''}`}
+            onClick={() => {
+              setShowHistory((open) => !open)
+              void refreshSessionList()
+            }}
+            title="Saved chats"
+            aria-label="Saved chats"
+            aria-expanded={showHistory}
+          >
+            <Icon name="history" size={15} />
+          </button>
+          <button
             className="icon-btn"
             onClick={clearChat}
             title="New chat"
@@ -1474,6 +1775,52 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           </button>
         </div>
       </header>
+
+      {showHistory && (
+        <div className="ai-session-panel">
+          <div className="ai-session-panel-head">
+            <strong>Saved chats</strong>
+            <button className="text-btn" onClick={clearChat}>
+              New chat
+            </button>
+          </div>
+          <div className="ai-session-list">
+            {chatSessions.length === 0 && (
+              <div className="ai-muted">No saved chats yet. Conversations are saved automatically.</div>
+            )}
+            {chatSessions.map((session) => (
+              <div
+                key={session.id}
+                className={`ai-session-item ${session.id === activeSessionId ? 'active' : ''}`}
+              >
+                <button
+                  className="ai-session-open"
+                  onClick={() => void openSavedSession(session.id)}
+                  title={session.title}
+                >
+                  <strong>{session.title}</strong>
+                  <span>
+                    {timeAgo(session.updatedAt)}
+                    {session.messageCount ? ` · ${session.messageCount} messages` : ''}
+                  </span>
+                  {session.preview && <span className="ai-session-preview">{session.preview}</span>}
+                </button>
+                <button
+                  className="icon-btn"
+                  title="Delete chat"
+                  aria-label={`Delete chat ${session.title}`}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    void deleteSavedSession(session.id)
+                  }}
+                >
+                  <Icon name="trash" size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {showDockBar && !windowed && (
         <div className="ai-dock-bar">
@@ -2105,6 +2452,27 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                       message.streaming ? <span className="ai-typing">...</span> : ''
                     )}
                     {message.streaming && <span className="ai-caret" />}
+                  </div>
+                )}
+                {message.attachments && message.attachments.length > 0 && (
+                  <div className="ai-message-attachments">
+                    {message.attachments.map((att, idx) =>
+                      att.type.startsWith('image/') && att.data?.startsWith('data:image/') ? (
+                        <img
+                          key={`${att.name}-${idx}`}
+                          className="ai-message-image"
+                          src={att.data}
+                          alt={att.name}
+                          title={att.name}
+                        />
+                      ) : (
+                        <span key={`${att.name}-${idx}`} className="ai-attachment-chip">
+                          <Icon name="paperclip" size={11} />
+                          {att.name}
+                          {att.size ? ` (${(att.size / 1024).toFixed(1)} KB)` : ''}
+                        </span>
+                      )
+                    )}
                   </div>
                 )}
                 {message.steps && message.steps.length > 0 ? (

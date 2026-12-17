@@ -1012,7 +1012,18 @@ export function extractDocxTemplate(filePath: string): DocTemplate {
 }
 
 export function readDocx(filePath: string): DocDocument {
-  const buffer = fs.readFileSync(filePath)
+  return readDocxBuffer(fs.readFileSync(filePath), {
+    name: path.basename(filePath),
+    filePath,
+  })
+}
+
+/** Parse a DOCX package from an uploaded buffer (drag & drop / file input). */
+export function readDocxBuffer(
+  buffer: Buffer,
+  options: { name?: string; filePath?: string } = {}
+): DocDocument {
+  const displayName = options.name || (options.filePath ? path.basename(options.filePath) : 'Untitled document')
   const entries = readZip(buffer)
   const documentXml = entries.get('word/document.xml')?.toString('utf-8')
   if (!documentXml) throw new Error('This .docx file has no word/document.xml part')
@@ -1070,15 +1081,17 @@ export function readDocx(filePath: string): DocDocument {
     blocks.push(createDocBlock({ type, html }))
   }
 
+  const baseName = path.basename(displayName, path.extname(displayName)) || 'Untitled document'
   if (blocks.length === 0) {
-    blocks.push(createDocBlock({ type: 'title', html: escapeDocHtml(path.basename(filePath, '.docx')) }))
+    blocks.push(createDocBlock({ type: 'title', html: escapeDocHtml(baseName) }))
     blocks.push(createDocBlock({ type: 'paragraph', html: '' }))
   }
-  const template = extractTemplateFromParts(filePath, entries, documentXml, relsXml)
+  const templateSource = options.filePath || displayName
+  const template = extractTemplateFromParts(templateSource, entries, documentXml, relsXml)
   const document = createDocDocument(titleFromBlocks(blocks), {
     blocks,
     source: 'docx',
-    originalPath: filePath,
+    originalPath: options.filePath,
     template: template || undefined,
   })
   if (template?.pageSize) document.page.size = template.pageSize

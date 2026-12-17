@@ -11,6 +11,7 @@ import {
   IpcMainInvokeEvent,
   Menu,
   Notification,
+  safeStorage,
   session,
   Session,
   shell,
@@ -57,6 +58,7 @@ import {
   type TabState,
 } from './tabs'
 import { aiSystem } from './ai'
+import { chatSessionStore } from './ai/chat-sessions'
 import { getAgentRunTimeoutMs } from './ai/registry'
 import { type AgentTabInfo, type AgentToolContext } from './ai/agent-tools'
 import { initToolApprovals, isToolAllowed, setToolAllowed, getToolApprovalDecisions, clearToolApprovals } from './ai/tool-approvals'
@@ -121,6 +123,12 @@ import {
   improveDocBlock,
   reviseDesign,
 } from './studio/generate'
+import {
+  fetchDesignImage,
+  generateDesignImage,
+  searchDesignImages,
+  upscaleDesignImage,
+} from './studio/images'
 import { collabHub } from './collab/hub'
 import { personalityVault } from './personality/vault'
 import { writeDocx, writeShareHtml, type DocumentExportInput } from './research/docx'
@@ -597,9 +605,83 @@ function applyDnsSettings(settings: AppSettings): void {
   }
 }
 
+// Preferences are persisted in a single JSON file. Anything credential-like
+// (API keys, tokens, secrets, passwords) is encrypted with the OS keystore via
+// Electron safeStorage before it touches disk; older plaintext values are
+// migrated transparently on read.
+const SENSITIVE_SETTING_KEY = /(api[-_]?key|secret|token|password|passphrase|credential|private[-_]?key|access[-_]?key)/i
+const ENC_PREFIX = 'enc:v1:'
+
+function canEncryptSettings(): boolean {
+  try {
+    return safeStorage.isEncryptionAvailable()
+  } catch {
+    return false
+  }
+}
+
+function encryptSettingValue(value: string): string {
+  if (!value || value.startsWith(ENC_PREFIX) || !canEncryptSettings()) return value
+  try {
+    return ENC_PREFIX + safeStorage.encryptString(value).toString('base64')
+  } catch (error) {
+    log.warn('[Settings] Could not encrypt a sensitive preference:', error)
+    return value
+  }
+}
+
+function decryptSettingValue(value: string): string {
+  if (!value.startsWith(ENC_PREFIX)) return value
+  try {
+    return safeStorage.decryptString(Buffer.from(value.slice(ENC_PREFIX.length), 'base64'))
+  } catch (error) {
+    log.warn('[Settings] Could not decrypt a sensitive preference:', error)
+    return ''
+  }
+}
+
+function transformSensitiveSettings(
+  value: unknown,
+  transform: (secret: string, key: string) => string,
+  key = ''
+): unknown {
+  if (typeof value === 'string') {
+    return key && SENSITIVE_SETTING_KEY.test(key) ? transform(value, key) : value
+  }
+  if (Array.isArray(value)) return value.map((entry) => transformSensitiveSettings(entry, transform, key))
+  if (value && typeof value === 'object') {
+    const result: Record<string, unknown> = {}
+    for (const [entryKey, entryValue] of Object.entries(value as Record<string, unknown>)) {
+      result[entryKey] = transformSensitiveSettings(entryValue, transform, entryKey)
+    }
+    return result
+  }
+  return value
+}
+
 export function getSettings(): AppSettings {
   const stored = settingsStore.get('settings')
-  const merged = { ...DEFAULT_SETTINGS, ...(stored && typeof stored === 'object' ? stored : {}) } as AppSettings
+  const decrypted = transformSensitiveSettings(stored, (secret) => decryptSettingValue(secret))
+  // Migrate legacy plaintext secrets to encrypted storage once.
+  if (
+    stored &&
+    typeof stored === 'object' &&
+    canEncryptSettings() &&
+    JSON.stringify(decrypted) !== JSON.stringify(stored)
+  ) {
+    try {
+      settingsStore.set(
+        'settings',
+        transformSensitiveSettings(decrypted, (secret) => encryptSettingValue(secret))
+      )
+    } catch (error) {
+      log.warn('[Settings] Could not migrate sensitive preferences:', error)
+    }
+  }
+  const merged = {
+    ...DEFAULT_SETTINGS,
+    ...(decrypted && typeof decrypted === 'object' ? decrypted : {}),
+  } as AppSettings
   merged.customSearchEngines = sanitizeSearchEngines(merged.customSearchEngines)
   merged.agentPermissions = normalizeAgentPermissions(merged.agentPermissions)
   if (!merged.downloadPath) {
@@ -640,7 +722,8 @@ function saveSettings(patch: Partial<AppSettings>): AppSettings {
     next.dnsOverHttps !== current.dnsOverHttps || next.dnsProvider !== current.dnsProvider
   const safeBrowsingChanged =
     next.safeBrowsing !== current.safeBrowsing || next.safeBrowsingApiKey !== current.safeBrowsingApiKey
-  settingsStore.set('settings', next)
+  const persisted = transformSensitiveSettings(next, (secret) => encryptSettingValue(secret)) as AppSettings
+  settingsStore.set('settings', persisted)
   applySettings(next)
   if (dnsChanged) applyDnsSettings(next)
   if (safeBrowsingChanged) initSafeBrowsing()
@@ -826,38 +909,8 @@ function createDetachedAiWindow(owner: WindowState): BrowserWindow {
   detachedAiWindows.set(chatWindow.id, { window: chatWindow, ownerWindowId: owner.id })
 
   chatWindow.webContents.setWindowOpenHandler(({ url, disposition }) => {
-    try {
-      const u = new URL(url)
-      const host = u.hostname
-      const allowedAuthHosts = [
-        'accounts.google.com',
-        'accounts.youtube.com',
-        'accounts.microsoft.com',
-        'login.microsoftonline.com',
-        'login.live.com',
-        'auth.atlassian.com',
-        'github.com/login',
-        'github.com/session',
-        'gitlab.com/users/sign_in',
-        'bitbucket.org/account/signin',
-        'discord.com/oauth2',
-        'slack.com/oauth',
-        'notion.site/login',
-        'figma.com/login',
-        'vercel.com/login',
-        'netlify.com/login',
-        'cloudflare.com/login',
-        'aws.amazon.com/signin',
-        'console.aws.amazon.com',
-        'auth.firebase.com',
-        'identitytoolkit.googleapis.com',
-        'securetoken.googleapis.com',
-      ]
-      const isAuthPopup = allowedAuthHosts.some((h) => host === h || host.endsWith('.' + h))
-      if (isAuthPopup && disposition === 'new-window') {
-        return { action: 'allow' }
-      }
-    } catch {}
+    const popup = allowAuthPopup(chatWindow.webContents, url, disposition)
+    if (popup) return popup
     return { action: 'deny' }
   })
   chatWindow.webContents.on('will-navigate', (event, url) => {
@@ -1067,7 +1120,9 @@ function tabWindowId(tabId: string): number | undefined {
 function wireTabContents(tabId: string, view: WebContentsView): void {
   const contents = view.webContents
 
-  contents.setWindowOpenHandler(({ url }) => {
+  contents.setWindowOpenHandler(({ url, disposition }) => {
+    const popup = allowAuthPopup(contents, url, disposition)
+    if (popup) return popup
     const route = parseInternalRoute(url)
     if (route) {
       sendToWindow(tabWindowId(tabId), 'open-internal', route)
@@ -1077,8 +1132,9 @@ function wireTabContents(tabId: string, view: WebContentsView): void {
       if (/^(mailto|tel):/i.test(url)) void shell.openExternal(url)
       return { action: 'deny' }
     }
-    // Multi-tab research is intentional. A link that wants a new window opens
-    // a real browser tab, including while the agent is driving a session.
+    // Multi-tab research is intentional. A regular link that wants a new
+    // window opens a real browser tab, including while the agent is driving a
+    // session. OAuth/GSI popups are handled above so window.opener survives.
     openUrlInNewTab(contents, url)
     return { action: 'deny' }
   })
@@ -1476,6 +1532,170 @@ function attachTabEvents(tabId: string, contents: Electron.WebContents): void {
 
   contents.on('destroyed', () => {
     tabContents.delete(contents.id)
+  })
+}
+
+/**
+ * Hosts that commonly open OAuth / single-sign-on popups. Those popups must be
+ * real windows with a live `window.opener`: opening them in a separate tab
+ * breaks Google Identity Services (it waits forever on a postMessage to the
+ * opener, freezing on accounts.google.com/gsi/transform) and every other
+ * OAuth provider that relies on a popup handshake.
+ */
+const AUTH_POPUP_HOSTS = [
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'myaccount.google.com',
+  'gsi.google.com',
+  'apis.google.com',
+  'content.googleapis.com',
+  'oauth2.googleapis.com',
+  'docs.google.com',
+  'drive.google.com',
+  'play.google.com',
+  'accounts.microsoft.com',
+  'login.microsoftonline.com',
+  'login.live.com',
+  'appleid.apple.com',
+  'github.com',
+  'gitlab.com',
+  'bitbucket.org',
+  'discord.com',
+  'slack.com',
+  'notion.site',
+  'notion.so',
+  'figma.com',
+  'vercel.com',
+  'netlify.com',
+  'cloudflare.com',
+  'auth.firebase.com',
+  'identitytoolkit.googleapis.com',
+  'securetoken.googleapis.com',
+  'auth0.com',
+  'okta.com',
+  'facebook.com',
+  'instagram.com',
+  'x.com',
+  'twitter.com',
+  'linkedin.com',
+  'reddit.com',
+  'tiktok.com',
+  'pinterest.com',
+  'twitch.tv',
+  'spotify.com',
+  'dropbox.com',
+  'openai.com',
+  'chatgpt.com',
+  'claude.ai',
+  'anthropic.com',
+  'canva.com',
+  'paypal.com',
+  'stripe.com',
+  'amazon.com',
+  'aws.amazon.com',
+]
+
+function isAuthPopupUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return false
+    const host = url.hostname.toLowerCase()
+    if (AUTH_POPUP_HOSTS.some((allowed) => host === allowed || host.endsWith('.' + allowed))) return true
+    // Google Identity Services uses several regional / gstatic helper hosts.
+    return /(^|\.)google\.com$/.test(host) && /\/(gsi|oauth|signin|servicelogin|accountchooser)/i.test(url.pathname)
+  } catch {
+    return false
+  }
+}
+
+interface PopupDecision {
+  action: 'allow'
+  overrideBrowserWindowOptions: Electron.BrowserWindowConstructorOptions
+}
+
+const popupOpenersWired = new WeakSet<Electron.WebContents>()
+
+function authPopupOptions(sourceContents: Electron.WebContents): Electron.BrowserWindowConstructorOptions {
+  let partition: string | undefined
+  try {
+    const tabId = tabContents.get(sourceContents.id)
+    const tab = tabId ? getTabById(tabId) : undefined
+    const state = tab?.windowId !== undefined ? windows.get(tab.windowId) : undefined
+    partition = state?.partition
+  } catch {
+    partition = undefined
+  }
+  return {
+    width: 540,
+    height: 700,
+    minWidth: 380,
+    minHeight: 440,
+    show: true,
+    autoHideMenuBar: true,
+    backgroundColor: '#111215',
+    title: 'Sign in',
+    webPreferences: {
+      ...(partition ? { partition } : { session: sourceContents.session }),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      spellcheck: true,
+    },
+  }
+}
+
+function allowAuthPopup(
+  sourceContents: Electron.WebContents,
+  url: string,
+  disposition?: string
+): PopupDecision | null {
+  const isAuth = isAuthPopupUrl(url)
+  // GSI and some OAuth SDKs open an empty popup first and then navigate it to
+  // the identity provider. Treat a user-gesture about:blank popup as auth too.
+  const isBlankPopup = !url || url === 'about:blank' || url === 'about:srcdoc'
+  if (!isAuth && !isBlankPopup) return null
+  if (isBlankPopup && disposition === 'background-tab') return null
+  wirePopupOpener(sourceContents)
+  return { action: 'allow', overrideBrowserWindowOptions: authPopupOptions(sourceContents) }
+}
+
+function wirePopupOpener(sourceContents: Electron.WebContents): void {
+  if (popupOpenersWired.has(sourceContents)) return
+  popupOpenersWired.add(sourceContents)
+  sourceContents.on('did-create-window', (child, details) => {
+    try {
+      const userAgent = sourceContents.getUserAgent()
+      if (userAgent) child.webContents.setUserAgent(userAgent)
+      child.setMenuBarVisibility(false)
+      if (!child.getTitle() || child.getTitle() === 'Electron') {
+        child.setTitle(details.url && isAuthPopupUrl(details.url) ? 'Sign in' : 'Ariadne')
+      }
+      child.webContents.setWindowOpenHandler(({ url, disposition }) => {
+        const nested = allowAuthPopup(child.webContents, url, disposition)
+        if (nested) return nested
+        if (/^(mailto|tel):/i.test(url)) {
+          void shell.openExternal(url)
+          return { action: 'deny' }
+        }
+        // OAuth flows sometimes open consent/help pages in another popup.
+        // Keep them in the same popup window family rather than silently
+        // dropping them.
+        if (isAllowedGuestUrl(url)) {
+          return {
+            action: 'allow',
+            overrideBrowserWindowOptions: authPopupOptions(child.webContents),
+          }
+        }
+        return { action: 'deny' }
+      })
+      child.webContents.on('will-navigate', (event, url) => {
+        if (!isAllowedGuestUrl(url)) event.preventDefault()
+      })
+    } catch (error) {
+      log.warn('[popup] Could not configure auth popup:', error)
+    }
   })
 }
 
@@ -2096,39 +2316,9 @@ function createBrowserWindow(
     log.error('[renderer] load failed:', code, description, url)
   })
 
-  window.webContents.setWindowOpenHandler(({ url, frameName, disposition }) => {
-    try {
-      const u = new URL(url)
-      const host = u.hostname
-      const allowedAuthHosts = [
-        'accounts.google.com',
-        'accounts.youtube.com',
-        'accounts.microsoft.com',
-        'login.microsoftonline.com',
-        'login.live.com',
-        'auth.atlassian.com',
-        'github.com/login',
-        'github.com/session',
-        'gitlab.com/users/sign_in',
-        'bitbucket.org/account/signin',
-        'discord.com/oauth2',
-        'slack.com/oauth',
-        'notion.site/login',
-        'figma.com/login',
-        'vercel.com/login',
-        'netlify.com/login',
-        'cloudflare.com/login',
-        'aws.amazon.com/signin',
-        'console.aws.amazon.com',
-        'auth.firebase.com',
-        'identitytoolkit.googleapis.com',
-        'securetoken.googleapis.com',
-      ]
-      const isAuthPopup = allowedAuthHosts.some((h) => host === h || host.endsWith('.' + h))
-      if (isAuthPopup && disposition === 'new-window') {
-        return { action: 'allow' }
-      }
-    } catch {}
+  window.webContents.setWindowOpenHandler(({ url, disposition }) => {
+    const popup = allowAuthPopup(window.webContents, url, disposition)
+    if (popup) return popup
     return { action: 'deny' }
   })
   window.webContents.on('will-navigate', (event, url) => {
@@ -3559,6 +3749,19 @@ function registerIpc(): void {
     return { success: true };
   })
 
+  // Chat history persistence ------------------------------------------------
+  handle('ai:chat:session:list', async () => chatSessionStore.list())
+  handle('ai:chat:session:state', async () => chatSessionStore.getState())
+  handle('ai:chat:session:get', async (_event, sessionId: string) => chatSessionStore.get(sessionId))
+  handle('ai:chat:session:create', async (_event, input: any) => chatSessionStore.create(input || {}))
+  handle('ai:chat:session:save', async (_event, session: any) => chatSessionStore.save(session || {}))
+  handle('ai:chat:session:delete', async (_event, sessionId: string) => chatSessionStore.delete(sessionId))
+  handle('ai:chat:session:set-active', async (_event, sessionId: string | null) => chatSessionStore.setActive(sessionId))
+  handle('ai:chat:session:rename', async (_event, sessionId: string, title: string) => chatSessionStore.rename(sessionId, title))
+  handle('ai:chat:attachment:save', async (_event, payload: { name?: string; type?: string; dataBase64: string }) =>
+    chatSessionStore.saveTempAttachment(payload || { dataBase64: '' })
+  )
+
   // Research workspace -------------------------------------------------------
   handle('research:state', async () => researchStore.getState())
   handle('research:get', async (_event, sessionId?: string) => researchStore.getSession(sessionId))
@@ -3745,32 +3948,68 @@ function registerIpc(): void {
   )
   handle('design:delete', async (_event, documentId: string) => designStore.deleteDocument(String(documentId)))
   handle('design:duplicate', async (_event, documentId: string) => designStore.duplicateDocument(String(documentId)))
-  handle('design:generate', async (_event, prompt: string, options?: { title?: string; width?: number; height?: number }) =>
-    generateDesign(String(prompt || ''), options || {})
+  handle('design:generate', async (
+    _event,
+    prompt: string,
+    options?: { title?: string; width?: number; height?: number; referenceImages?: string[] }
+  ) => generateDesign(String(prompt || ''), options || {})
   )
   handle('design:generate-page', async (
     _event,
-    payload: { documentId?: string; prompt?: string; width?: number; height?: number; pageName?: string }
+    payload: { documentId?: string; prompt?: string; width?: number; height?: number; pageName?: string; referenceImages?: string[] }
   ) => {
     if (!payload?.documentId) throw new Error('Open a design first, then generate a page into it.')
     return generateDesignPageInPlace(String(payload.documentId), String(payload.prompt || ''), {
       width: payload.width ? Number(payload.width) : undefined,
       height: payload.height ? Number(payload.height) : undefined,
       pageName: payload.pageName ? String(payload.pageName) : undefined,
+      referenceImages: Array.isArray(payload.referenceImages) ? payload.referenceImages.map(String) : undefined,
     })
   })
   handle('design:revise', async (
     _event,
-    payload: { documentId?: string; instruction?: string; targetNodeIds?: string[]; pageId?: string }
+    payload: { documentId?: string; instruction?: string; targetNodeIds?: string[]; pageId?: string; referenceImages?: string[] }
   ) => {
     if (!payload?.documentId) throw new Error('Open a design first.')
     return reviseDesign(
       String(payload.documentId),
       String(payload.instruction || ''),
       Array.isArray(payload.targetNodeIds) ? payload.targetNodeIds.map(String) : [],
-      payload.pageId ? String(payload.pageId) : undefined
+      payload.pageId ? String(payload.pageId) : undefined,
+      Array.isArray(payload.referenceImages) ? payload.referenceImages.map(String) : []
     )
   })
+  handle('design:image:generate', async (
+    _event,
+    payload: { prompt?: string; width?: number; height?: number; style?: string; referenceImages?: string[]; title?: string } = {}
+  ) =>
+    generateDesignImage(String(payload?.prompt || ''), {
+      width: payload?.width ? Number(payload.width) : undefined,
+      height: payload?.height ? Number(payload.height) : undefined,
+      style: payload?.style ? String(payload.style) : undefined,
+      referenceImages: Array.isArray(payload?.referenceImages) ? payload.referenceImages.map(String) : undefined,
+      title: payload?.title ? String(payload.title) : undefined,
+    })
+  )
+  handle('design:image:search', async (_event, payload: { query?: string; count?: number } = {}) =>
+    searchDesignImages(String(payload?.query || ''), { count: payload?.count ? Number(payload.count) : undefined })
+  )
+  handle('design:image:fetch', async (_event, payload: { url?: string; name?: string } = {}) => {
+    if (!payload?.url) throw new Error('An image URL is required.')
+    return fetchDesignImage(String(payload.url), payload?.name ? String(payload.name) : undefined)
+  })
+  handle('design:image:upscale', async (
+    _event,
+    payload: { dataUrl?: string; src?: string; scale?: number; sharpen?: boolean; denoise?: boolean } = {}
+  ) =>
+    upscaleDesignImage({
+      dataUrl: payload?.dataUrl ? String(payload.dataUrl) : undefined,
+      src: payload?.src ? String(payload.src) : undefined,
+      scale: payload?.scale ? Number(payload.scale) : undefined,
+      sharpen: payload?.sharpen,
+      denoise: payload?.denoise,
+    })
+  )
   handle('design:breakdown', async (_event, payload: { documentId?: string; nodeId?: string }) => {
     if (!payload?.documentId || !payload?.nodeId) throw new Error('Select an image layer first, then press Break down.')
     return breakdownDesignImage(String(payload.documentId), String(payload.nodeId))
@@ -3819,12 +4058,24 @@ function registerIpc(): void {
   handle('docs:import', async (event) => {
     const owner = ownerWindow(event)
     const result = await dialog.showOpenDialog(owner.window, {
-      title: 'Open a Word document',
+      title: 'Open a document',
       properties: ['openFile'],
-      filters: [{ name: 'Word document', extensions: ['docx'] }],
+      filters: [
+        { name: 'Documents', extensions: ['docx', 'txt', 'md', 'markdown'] },
+        { name: 'Word document', extensions: ['docx'] },
+        { name: 'Markdown or text', extensions: ['txt', 'md', 'markdown'] },
+      ],
     })
     if (result.canceled || result.filePaths.length === 0) return { canceled: true }
-    const document = docsStore.importDocx(result.filePaths[0])
+    const document = docsStore.importFile(result.filePaths[0])
+    return { canceled: false, document }
+  })
+  handle('docs:import-buffer', async (_event, payload: { name?: string; dataBase64?: string }) => {
+    const raw = String(payload?.dataBase64 || '')
+    if (!raw) throw new Error('No file data received.')
+    const data = Buffer.from(raw.replace(/^data:[^,]*,/, ''), 'base64')
+    if (data.length > 60 * 1024 * 1024) throw new Error('File is too large (max 60 MB).')
+    const document = docsStore.importFileBuffer(String(payload?.name || 'Upload'), data)
     return { canceled: false, document }
   })
   handle('docs:import-template', async (event, documentId?: string) => {

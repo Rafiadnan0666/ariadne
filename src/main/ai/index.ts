@@ -41,6 +41,7 @@ Available tools (agent mode):
 - Extraction: extract, screenshot, find, highlight, retrieve
 - Interaction: click, type, select, check, uncheck, submit, fileUpload, scroll, wait
 - Workspace: read_session, update_summary, add_finding, add_source, write_paper, append_paper_section, read_paper, export_document, read_personality
+- Studio: design_list, design_read, design_apply, design_from_html, design_export, design_draw, image_search, image_fetch, image_upscale, social_post, docs_list, docs_read, docs_edit, docs_export
 - Handoff: request_user_action
 
 Guidelines:
@@ -49,7 +50,8 @@ Guidelines:
 - Always cite sources with tab IDs, URLs or [[cite:source-id]] tokens
 - Ask for clarification on ambiguous tasks
 - Verify completion before reporting success
-- Never expose API keys or sensitive data`,
+- Never expose API keys or sensitive data
+- Never repeat the same content, sentence, email or form value; write each field or paragraph once and move on. Always return complete, readable text, never stray symbols like "}" on their own.`,
   context: {
     maxTokens: 8000,
     maxChunks: 10,

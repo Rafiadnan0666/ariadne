@@ -8,7 +8,11 @@ import {
   breakdownToNodes,
   buildDesignTemplate,
   createDesignDocument,
+  designExportBounds,
+  designRootAncestor,
+  designViewportPoint,
   extractJsonValue,
+  snapDesignRect,
 } from '../src/shared/design'
 import { htmlToDesign } from '../src/shared/design'
 import {
@@ -33,6 +37,52 @@ import { extractDocxTemplate, readDocx, writeDocModel } from '../src/main/docs/d
 test('design operations add, update, duplicate, reorder and delete nodes', () => {
   const document = createDesignDocument('Test board', {
     nodes: [{ type: 'text', text: 'Hello', x: 10, y: 20, fill: 'transparent' }],
+  })
+
+  test('free-canvas snapping ignores the document origin and only aligns to layers', () => {
+    const freelyPlaced = snapDesignRect({ x: -220, y: -140, width: 40, height: 30 }, [])
+    assert.deepEqual(freelyPlaced, { x: -220, y: -140, guides: [] })
+
+    const aligned = snapDesignRect(
+      { x: 24, y: 30, width: 20, height: 10 },
+      [{ x: 45, y: 30, width: 30, height: 10 }]
+    )
+    assert.equal(aligned.x, 25, 'aligns against nearby layer edges')
+    assert.equal(aligned.y, 30, 'aligns to nearby layer edges')
+  })
+
+  test('exports derive bounds from visible layers or selected frames', () => {
+    const document = createDesignDocument('Free canvas', {
+      nodes: [
+        { id: 'frame-1', type: 'frame', x: -100, y: 80, width: 500, height: 300 },
+        { type: 'rect', parentId: 'frame-1', x: 0, y: 100, width: 20, height: 20 },
+        { type: 'rect', parentId: 'frame-1', x: 350, y: 300, width: 500, height: 400 },
+        { type: 'rect', x: -2000, y: -10, width: 30, height: 40 },
+        { id: 'hidden-frame', type: 'frame', x: -5000, y: -5000, width: 100, height: 100, visible: false },
+        { type: 'rect', parentId: 'hidden-frame', x: -10000, y: -10000, width: 20, height: 20 },
+      ],
+    })
+    const page = document.pages[0]
+    assert.deepEqual(designExportBounds(page, ['frame-1']), { x: -100, y: 80, width: 500, height: 300 })
+    assert.deepEqual(designExportBounds(page), { x: -2000, y: -10, width: 2400, height: 390 })
+  })
+
+  test('frame children remain individually selectable while groups select as a unit', () => {
+    const nodes = [
+      { id: 'frame', type: 'frame' as const, parentId: null },
+      { id: 'child', type: 'rect' as const, parentId: 'frame' },
+      { id: 'group', type: 'group' as const, parentId: 'frame' },
+      { id: 'group-child', type: 'rect' as const, parentId: 'group' },
+    ]
+    assert.equal(designRootAncestor(nodes, 'child'), 'child')
+    assert.equal(designRootAncestor(nodes, 'group-child'), 'group')
+  })
+
+  test('pointer coordinates account for viewport position, pan and zoom', () => {
+    assert.deepEqual(
+      designViewportPoint(520, 380, { left: 100, top: 60 }, { x: 40, y: 20 }, 2),
+      { x: 190, y: 150 }
+    )
   })
   const first = document.pages[0].nodes[0]
   assert.equal(first.text, 'Hello')
@@ -204,13 +254,53 @@ test('template brand names come from the prompt', () => {
   }
 })
 
-test('mobile layout stays a phone screen even on a desktop artboard', () => {
+test('mobile layout is nested in an exportable frame on a larger canvas', () => {
   const built = buildDesignTemplate('A mobile app screen for a banking app', { width: 1440, height: 1024 })
   assert.equal(built.kind, 'mobile')
   assertNodesInside(built.nodes, 1440, 1024, 'centred phone')
+  const frame = built.nodes[0]
+  assert.equal(frame.type, 'frame')
+  assert.equal(frame.clipContent, true)
+  assert.ok(built.nodes.slice(1).every((node) => node.parentId === frame.id))
   const phone = built.nodes.find((node) => node.name === 'Screen')!
-  assert.ok((phone.width ?? 0) <= 390.5, 'phone mock-up is not stretched across the artboard')
+  assert.ok((phone.width ?? 0) <= 390.5, 'phone mock-up is not stretched across the frame')
   assert.ok((phone.x ?? 0) > 400, 'phone mock-up is centred horizontally')
+})
+
+test('templates never fall back to the Northstar brand', () => {
+  const built = buildDesignTemplate('A simple pricing page with three plans', { width: 1440, height: 1024 })
+  assert.ok(!built.nodes.some((node) => node.text === 'Northstar'), 'no hardcoded Northstar brand')
+  assert.ok(built.nodes.some((node) => node.text === 'Your Brand'), 'uses a neutral brand fallback')
+})
+
+test('design nodes sanitize effects and animations', () => {
+  const document = createDesignDocument('Effects', {
+    nodes: [
+      {
+        type: 'rect',
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 80,
+        strokeStyle: 'dashed',
+        blur: 999,
+        backdropBlur: 12,
+        animation: { type: 'slide-up', duration: 900, delay: -5, easing: 'nope' as never, loop: true, trigger: 'hover' },
+      },
+      { type: 'frame', width: 300, height: 200 },
+    ],
+  })
+  const rect = document.pages[0].nodes[0]
+  assert.equal(rect.strokeStyle, 'dashed')
+  assert.equal(rect.blur, 200)
+  assert.equal(rect.backdropBlur, 12)
+  assert.equal(rect.animation?.type, 'slide-up')
+  assert.equal(rect.animation?.duration, 900)
+  assert.equal(rect.animation?.delay, 0)
+  assert.equal(rect.animation?.easing, 'ease')
+  assert.equal(rect.animation?.trigger, 'hover')
+  const frame = document.pages[0].nodes[1]
+  assert.equal(frame.clipContent, true)
 })
 
 /* -------------------------------------------------------------------- docs -- */

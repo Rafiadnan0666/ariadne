@@ -6,19 +6,28 @@ import React, {
   useState,
 } from 'react'
 import type {
+  DesignAnimation,
+  DesignAnimationEasing,
+  DesignAnimationTrigger,
+  DesignAnimationType,
   DesignDocument,
   DesignGuide,
   DesignNode,
   DesignNodeType,
   DesignOperation,
+  DesignPage,
   DesignRect,
   DesignState,
+  DesignStrokeStyle,
 } from '../../../shared/design'
 import {
   activeDesignPage,
   designBounds,
   designDescendantIds,
+  designExportBounds,
+  designNodeIsVisible,
   designRootAncestor,
+  designViewportPoint,
   resizeDesignRect,
   snapDesignRect,
 } from '../../../shared/design'
@@ -204,8 +213,222 @@ const LockGlyph: React.FC<{ open?: boolean }> = ({ open }) => (
   </svg>
 )
 
+interface ImageSearchResult {
+  id: string
+  title: string
+  url: string
+  thumbnail: string
+  width?: number
+  height?: number
+  creator?: string
+  license?: string
+  source?: string
+  pageUrl?: string
+}
+
+interface ReferenceImage {
+  id: string
+  dataUrl: string
+  name: string
+}
+
+const FONT_FAMILIES = [
+  'Inter, "Segoe UI Variable", "Segoe UI", sans-serif',
+  'system-ui, -apple-system, "Segoe UI", sans-serif',
+  '"Segoe UI", sans-serif',
+  'Georgia, "Times New Roman", serif',
+  '"Playfair Display", Georgia, serif',
+  '"Times New Roman", serif',
+  '"Courier New", ui-monospace, monospace',
+  'ui-monospace, "Cascadia Code", Consolas, monospace',
+  '"Trebuchet MS", sans-serif',
+  'Verdana, sans-serif',
+  '"Comic Sans MS", cursive',
+]
+
+const ANIMATION_TYPES: DesignAnimationType[] = [
+  'none',
+  'fade-in',
+  'slide-up',
+  'slide-down',
+  'slide-left',
+  'slide-right',
+  'zoom-in',
+  'pop',
+  'float',
+  'pulse',
+  'spin',
+  'blink',
+]
+
+const ANIMATION_EASINGS: DesignAnimationEasing[] = ['ease', 'ease-in', 'ease-out', 'ease-in-out', 'linear']
+const ANIMATION_TRIGGERS: DesignAnimationTrigger[] = ['load', 'hover', 'click']
+
+const ANIMATION_KEYFRAMES: Record<Exclude<DesignAnimationType, 'none'>, string> = {
+  'fade-in': 'design-fade-in',
+  'slide-up': 'design-slide-up',
+  'slide-down': 'design-slide-down',
+  'slide-left': 'design-slide-left',
+  'slide-right': 'design-slide-right',
+  'zoom-in': 'design-zoom-in',
+  pop: 'design-pop',
+  float: 'design-float',
+  pulse: 'design-pulse',
+  spin: 'design-spin',
+  blink: 'design-blink',
+}
+
+const LOOPING_ANIMATIONS = new Set<DesignAnimationType>(['float', 'pulse', 'spin', 'blink'])
+
+function makeAnimation(type: DesignAnimationType, existing?: DesignAnimation | null): DesignAnimation | null {
+  if (type === 'none') return null
+  const base = existing || {
+    type,
+    duration: LOOPING_ANIMATIONS.has(type) ? 2400 : 600,
+    delay: 0,
+    easing: 'ease' as DesignAnimationEasing,
+    loop: LOOPING_ANIMATIONS.has(type),
+    trigger: 'load' as DesignAnimationTrigger,
+  }
+  return { ...base, type, loop: existing ? base.loop : LOOPING_ANIMATIONS.has(type) }
+}
+
+function patchAnimation(node: DesignNode, patch: Partial<DesignAnimation>): DesignAnimation | null {
+  const base = node.animation || makeAnimation('fade-in')
+  if (!base) return null
+  const merged = { ...base, ...patch }
+  return {
+    ...merged,
+    duration: clamp(Math.round(merged.duration), 100, 20000),
+    delay: clamp(Math.round(merged.delay), 0, 10000),
+  }
+}
+
+function shadowPresetActive(
+  shadow: DesignNode['shadow'] | undefined,
+  preset: DesignNode['shadow'] | undefined
+): boolean {
+  if (!shadow && !preset) return true
+  if (!shadow || !preset) return false
+  return (
+    shadow.x === preset.x &&
+    shadow.y === preset.y &&
+    shadow.blur === preset.blur &&
+    shadow.spread === preset.spread &&
+    shadow.color === preset.color
+  )
+}
+
+const SHADOW_PRESETS: Array<{ label: string; shadow: DesignNode['shadow'] }> = [
+  { label: 'None', shadow: null },
+  { label: 'Soft', shadow: { x: 0, y: 18, blur: 48, spread: -12, color: 'rgba(0,0,0,0.45)' } },
+  { label: 'Lifted', shadow: { x: 0, y: 30, blur: 70, spread: -18, color: 'rgba(0,0,0,0.55)' } },
+  { label: 'Crisp', shadow: { x: 0, y: 8, blur: 16, spread: -4, color: 'rgba(0,0,0,0.35)' } },
+  { label: 'Glow', shadow: { x: 0, y: 0, blur: 44, spread: 0, color: 'rgba(122,162,247,0.55)' } },
+]
+
+const DRAW_INTENT_RE = /\b(draw|paint|illustrate|sketch|doodle)\b/i
+const MAKE_IMAGE_INTENT_RE =
+  /\b(?:generate|create|make|add|insert|put|render|give me|show me)\s+(?:me\s+)?(?:an?\s+|some\s+|the\s+)?(?:image|picture|photo|photograph|illustration|artwork|drawing|graphic|portrait|poster|wallpaper)\b/i
+const IMAGE_OF_INTENT_RE =
+  /\b(?:image|picture|photo|photograph|illustration|artwork|drawing|portrait|poster|wallpaper)\s+of\b/i
+const SEARCH_IMAGE_INTENT_RE =
+  /\b(?:find|search|fetch|look up|get)\b[^.\n]*\b(?:images?|pictures?|photos?|illustrations?)\b/i
+const UPSCALE_INTENT_RE = /\b(upscale|upscaler|super[- ]resolution|higher[- ]resolution)\b/i
+
+function isDrawIntent(prompt: string): boolean {
+  return DRAW_INTENT_RE.test(prompt) || MAKE_IMAGE_INTENT_RE.test(prompt) || IMAGE_OF_INTENT_RE.test(prompt)
+}
+
+function extractImageSubject(prompt: string): string {
+  let text = String(prompt || '').trim()
+  text = text.replace(/^(?:please\s+)?(?:can you\s+|could you\s+|would you\s+)?/i, '')
+  let previous = ''
+  while (previous !== text) {
+    previous = text
+    text = text.replace(
+      /^(?:draw|paint|illustrate|sketch|doodle|generate|create|make|add|insert|put|render|give me|show me|find|search for|search|fetch|look up|get)\s+(?:me\s+)?/i,
+      ''
+    )
+    text = text.replace(
+      /^(?:an?|some|the)\s+(?:image|picture|photo|photograph|illustration|artwork|drawing|graphic|vector|portrait|poster|wallpaper)\s+(?:of\s+)?/i,
+      ''
+    )
+    text = text.replace(/^(?:image|picture|photo|photograph|illustration|artwork|drawing)\s+of\s+/i, '')
+    text = text.replace(/\b(?:on|onto|in|into)\s+(?:this|the|my|current)\s+(?:canvas|page|design)\b/gi, '')
+    text = text.replace(/^[\s,:;-]+|[\s,:;-]+$/g, '')
+  }
+  return text || String(prompt || '').trim()
+}
+
+function strokeLineStyle(style?: DesignStrokeStyle): 'solid' | 'dashed' | 'dotted' {
+  return style === 'dashed' || style === 'dotted' ? style : 'solid'
+}
+
+function clipPathForNode(node: DesignNode, page: DesignPage): string | undefined {
+  let parentId = node.parentId
+  const guard = new Set<string>()
+  let clip: { x: number; y: number; width: number; height: number; radius: number } | null = null
+  while (parentId && !guard.has(parentId)) {
+    guard.add(parentId)
+    const parent = page.nodes.find((entry) => entry.id === parentId)
+    if (!parent) break
+    if (parent.type === 'frame' && parent.clipContent !== false) {
+      if (!clip) {
+        clip = { x: parent.x, y: parent.y, width: parent.width, height: parent.height, radius: Math.max(0, parent.radius) }
+      } else {
+        const x = Math.max(clip.x, parent.x)
+        const y = Math.max(clip.y, parent.y)
+        const right = Math.min(clip.x + clip.width, parent.x + parent.width)
+        const bottom = Math.min(clip.y + clip.height, parent.y + parent.height)
+        clip = {
+          x,
+          y,
+          width: Math.max(1, right - x),
+          height: Math.max(1, bottom - y),
+          radius: Math.min(clip.radius, Math.max(0, parent.radius)),
+        }
+      }
+    }
+    parentId = parent.parentId
+  }
+  if (!clip) return undefined
+  const top = Math.max(0, clip.y - node.y)
+  const left = Math.max(0, clip.x - node.x)
+  const right = Math.max(0, node.x + node.width - (clip.x + clip.width))
+  const bottom = Math.max(0, node.y + node.height - (clip.y + clip.height))
+  return `inset(${top}px ${right}px ${bottom}px ${left}px round ${clip.radius}px)`
+}
+
+function clippedFrameBounds(
+  node: DesignNode,
+  page: DesignPage
+): { x: number; y: number; width: number; height: number; radius: number } | null {
+  let rect: { x: number; y: number; width: number; height: number; radius: number } | null = null
+  let parentId = node.parentId
+  const guard = new Set<string>()
+  while (parentId && !guard.has(parentId)) {
+    guard.add(parentId)
+    const parent = page.nodes.find((entry) => entry.id === parentId)
+    if (!parent) break
+    if (parent.type === 'frame' && parent.clipContent !== false) {
+      if (!rect) {
+        rect = { x: parent.x, y: parent.y, width: parent.width, height: parent.height, radius: Math.max(0, parent.radius) }
+      } else {
+        const x1 = Math.max(rect.x, parent.x)
+        const y1 = Math.max(rect.y, parent.y)
+        const x2 = Math.min(rect.x + rect.width, parent.x + parent.width)
+        const y2 = Math.min(rect.y + rect.height, parent.y + parent.height)
+        rect = { x: x1, y: y1, width: Math.max(1, x2 - x1), height: Math.max(1, y2 - y1), radius: Math.min(rect.radius, Math.max(0, parent.radius)) }
+      }
+    }
+    parentId = parent.parentId
+  }
+  return rect
+}
+
 function nodeStyle(node: DesignNode): React.CSSProperties {
-  const style: React.CSSProperties = {
+  const style: React.CSSProperties & Record<string, string | number | undefined> = {
     left: node.x,
     top: node.y,
     width: node.width,
@@ -215,19 +438,40 @@ function nodeStyle(node: DesignNode): React.CSSProperties {
     background: node.fill,
     border:
       node.stroke && node.stroke !== 'transparent' && node.strokeWidth > 0
-        ? `${node.strokeWidth}px solid ${node.stroke}`
+        ? `${node.strokeWidth}px ${strokeLineStyle(node.strokeStyle)} ${node.stroke}`
         : undefined,
     borderRadius: node.type === 'ellipse' ? '50%' : node.radius,
     boxShadow: node.shadow
       ? `${node.shadow.x}px ${node.shadow.y}px ${node.shadow.blur}px ${node.shadow.spread}px ${node.shadow.color}`
       : undefined,
+    filter: node.blur && node.blur > 0 ? `blur(${node.blur}px)` : undefined,
+    backdropFilter: node.backdropBlur && node.backdropBlur > 0 ? `blur(${node.backdropBlur}px)` : undefined,
+    WebkitBackdropFilter: node.backdropBlur && node.backdropBlur > 0 ? `blur(${node.backdropBlur}px)` : undefined,
     display: node.visible ? undefined : 'none',
   }
+  if (node.animation && node.animation.type !== 'none') {
+    const animation = node.animation
+    style['--design-anim-name'] =
+      animation.type === 'none' ? 'design-fade-in' : ANIMATION_KEYFRAMES[animation.type] || 'design-fade-in'
+    style['--design-anim-duration'] = `${animation.duration}ms`
+    style['--design-anim-delay'] = `${animation.delay}ms`
+    style['--design-anim-easing'] = animation.easing
+    style['--design-anim-iteration'] = animation.loop ? 'infinite' : '1'
+  }
   if (node.type === 'line') {
-    style.background = node.stroke && node.stroke !== 'transparent' ? node.stroke : '#7aa2f7'
-    style.height = Math.max(1, node.strokeWidth || 1)
+    const color = node.stroke && node.stroke !== 'transparent' ? node.stroke : '#7aa2f7'
+    const thickness = Math.max(1, node.strokeWidth || 1)
+    style.height = thickness
     style.border = 'none'
     style.borderRadius = 0
+    if (node.strokeStyle === 'dashed' || node.strokeStyle === 'dotted') {
+      const dash = node.strokeStyle === 'dotted' ? thickness : Math.max(6, thickness * 4)
+      const gap = node.strokeStyle === 'dotted' ? thickness * 2 : Math.max(4, thickness * 3)
+      style.background = 'transparent'
+      style.backgroundImage = `repeating-linear-gradient(90deg, ${color} 0 ${dash}px, transparent ${dash}px ${dash + gap}px)`
+    } else {
+      style.background = color
+    }
   }
   if (node.type === 'text') {
     style.color = node.color || '#e6e8eb'
@@ -293,6 +537,28 @@ function wrapCanvasText(
   return lines
 }
 
+function isImageFile(file: File): boolean {
+  return file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg|bmp|avif)$/i.test(file.name || '')
+}
+
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(reader.error || new Error('Could not read the file'))
+    reader.readAsDataURL(file)
+  })
+}
+
+async function imageDimensionsFromSrc(src: string): Promise<{ width: number; height: number }> {
+  return new Promise<{ width: number; height: number }>((resolve) => {
+    const image = new Image()
+    image.onload = () => resolve({ width: image.naturalWidth || 640, height: image.naturalHeight || 400 })
+    image.onerror = () => resolve({ width: 640, height: 400 })
+    image.src = src
+  })
+}
+
 function loadImageForCanvas(src: string): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     if (!src) {
@@ -317,15 +583,14 @@ function loadImageForCanvas(src: string): Promise<HTMLImageElement | null> {
 async function renderDesignToPng(design: DesignDocument): Promise<{ dataUrl: string; skipped: number }> {
   const page = activeDesignPage(design)
   const scale = 2
+  const bounds = designExportBounds(page)
   const canvas = document.createElement('canvas')
-  canvas.width = Math.round(design.width * scale)
-  canvas.height = Math.round(design.height * scale)
+  canvas.width = Math.max(1, Math.round(bounds.width * scale))
+  canvas.height = Math.max(1, Math.round(bounds.height * scale))
   const context = canvas.getContext('2d')
   if (!context) throw new Error('Could not prepare the export canvas')
   context.scale(scale, scale)
-
-  context.fillStyle = page.background || '#101116'
-  context.fillRect(0, 0, design.width, design.height)
+  context.translate(-bounds.x, -bounds.y)
 
   const sources = Array.from(
     new Set(page.nodes.filter((node) => node.type === 'image' && node.src).map((node) => node.src as string))
@@ -339,14 +604,34 @@ async function renderDesignToPng(design: DesignDocument): Promise<{ dataUrl: str
   let skipped = 0
 
   for (const node of page.nodes) {
-    if (!node.visible || node.opacity <= 0) continue
+    if (!designNodeIsVisible(node, page)) continue
     context.save()
     context.globalAlpha = node.opacity
+    const clip = clippedFrameBounds(node, page)
+    if (clip) {
+      pathRoundRect(context, clip.x, clip.y, clip.width, clip.height, clip.radius)
+      context.clip()
+    }
+    if (node.blur && node.blur > 0) {
+      context.filter = `blur(${Math.min(200, node.blur)}px)`
+    }
     const centerX = node.x + node.width / 2
     const centerY = node.y + node.height / 2
     context.translate(centerX, centerY)
     if (node.rotation) context.rotate((node.rotation * Math.PI) / 180)
     context.translate(-centerX, -centerY)
+
+    const setDash = (strokeWidth: number) => {
+      if (node.strokeStyle === 'dashed') {
+        const dash = Math.max(4, strokeWidth * 3)
+        context.setLineDash([dash, dash * 0.7])
+      } else if (node.strokeStyle === 'dotted') {
+        const dot = Math.max(1, strokeWidth)
+        context.setLineDash([dot, Math.max(2, strokeWidth * 2)])
+      } else {
+        context.setLineDash([])
+      }
+    }
 
     if (node.shadow) {
       context.shadowColor = node.shadow.color
@@ -373,7 +658,9 @@ async function renderDesignToPng(design: DesignDocument): Promise<{ dataUrl: str
         )
         context.strokeStyle = node.stroke
         context.lineWidth = node.strokeWidth
+        setDash(node.strokeWidth)
         context.stroke()
+        context.setLineDash([])
       }
     }
 
@@ -394,13 +681,28 @@ async function renderDesignToPng(design: DesignDocument): Promise<{ dataUrl: str
       if (node.stroke && node.stroke !== 'transparent' && node.strokeWidth > 0) {
         context.strokeStyle = node.stroke
         context.lineWidth = node.strokeWidth
+        setDash(node.strokeWidth)
         context.stroke()
+        context.setLineDash([])
       }
     }
 
     if (node.type === 'line') {
-      context.fillStyle = node.stroke && node.stroke !== 'transparent' ? node.stroke : '#7aa2f7'
-      context.fillRect(node.x, node.y, node.width, Math.max(1, node.strokeWidth))
+      const color = node.stroke && node.stroke !== 'transparent' ? node.stroke : '#7aa2f7'
+      const thickness = Math.max(1, node.strokeWidth || 1)
+      if (node.strokeStyle === 'dashed' || node.strokeStyle === 'dotted') {
+        context.beginPath()
+        context.moveTo(node.x, node.y + thickness / 2)
+        context.lineTo(node.x + node.width, node.y + thickness / 2)
+        context.strokeStyle = color
+        context.lineWidth = thickness
+        setDash(thickness)
+        context.stroke()
+        context.setLineDash([])
+      } else {
+        context.fillStyle = color
+        context.fillRect(node.x, node.y, node.width, thickness)
+      }
     }
 
     if (node.type === 'image') {
@@ -599,9 +901,23 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   const [shareOpen, setShareOpen] = useState(false)
   const [showLeft, setShowLeft] = useState(true)
   const [showRight, setShowRight] = useState(true)
+  const [referenceImages, setReferenceImages] = useState<ReferenceImage[]>([])
+  const [imagePrompt, setImagePrompt] = useState('')
+  const [imagePreset, setImagePreset] = useState<'square' | 'portrait' | 'landscape' | 'canvas'>('square')
+  const [imageQuery, setImageQuery] = useState('')
+  const [imageResults, setImageResults] = useState<ImageSearchResult[]>([])
+  const [imageSearching, setImageSearching] = useState(false)
+  const [fetchingImageId, setFetchingImageId] = useState<string | null>(null)
+  const [drawingImage, setDrawingImage] = useState(false)
+  const [upscaling, setUpscaling] = useState(false)
+  const [upscaleScale, setUpscaleScale] = useState(2)
+  const [upscaleEnlarge, setUpscaleEnlarge] = useState(false)
+  const [playingAnimations, setPlayingAnimations] = useState<Record<string, number>>({})
+  const [activeFrameId, setActiveFrameId] = useState<string | null>(null)
+  const [framePath, setFramePath] = useState<DesignNode[]>([])
+  const [showExportMenu, setShowExportMenu] = useState(false)
 
   const viewportRef = useRef<HTMLDivElement | null>(null)
-  const artboardRef = useRef<HTMLDivElement | null>(null)
   const titleRef = useRef<HTMLInputElement | null>(null)
   const interactionRef = useRef<Interaction | null>(null)
   const spaceDownRef = useRef(false)
@@ -620,9 +936,12 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   const inspectorHistoryRef = useRef<DesignDocument | null>(null)
   const inspectorTimerRef = useRef<number | null>(null)
   const lastCursorSentRef = useRef(0)
+  const lastCanvasPointRef = useRef<Point | null>(null)
   const clipboardRef = useRef<DesignNode[]>([])
   const pasteCountRef = useRef(0)
   const imageInputRef = useRef<HTMLInputElement | null>(null)
+  const referenceInputRef = useRef<HTMLInputElement | null>(null)
+  const animationTimersRef = useRef<Map<string, number>>(new Map())
   const layerDragRef = useRef<string | null>(null)
   const dragDepthRef = useRef(0)
 
@@ -635,6 +954,14 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   editingTextRef.current = editingText
   historyRef.current = history
   futureRef.current = future
+
+  const pointerToCanvas = useCallback((clientX: number, clientY: number): Point => {
+    const rect = viewportRef.current?.getBoundingClientRect()
+    if (!rect) return { x: 0, y: 0 }
+    const point = designViewportPoint(clientX, clientY, rect, panRef.current, zoomRef.current)
+    lastCanvasPointRef.current = point
+    return point
+  }, [])
 
   const applyState = useCallback((next: DesignState) => {
     setState(next)
@@ -716,15 +1043,19 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     if (!viewport || !current) return
     const rect = viewport.getBoundingClientRect()
     if (rect.width < 40 || rect.height < 40) return
+    const nodes = activeDesignPage(current).nodes.filter((node) => node.visible)
+    const bounds = nodes.length > 0
+      ? designBounds(nodes)
+      : { x: 0, y: 0, width: current.width, height: current.height }
     const nextZoom = clamp(
-      Math.min((rect.width - 96) / current.width, (rect.height - 96) / current.height),
+      Math.min((rect.width - 96) / bounds.width, (rect.height - 96) / bounds.height),
       0.08,
       2
     )
     setZoom(nextZoom)
     setPan({
-      x: (rect.width - current.width * nextZoom) / 2,
-      y: (rect.height - current.height * nextZoom) / 2,
+      x: (rect.width - bounds.width * nextZoom) / 2 - bounds.x * nextZoom,
+      y: (rect.height - bounds.height * nextZoom) / 2 - bounds.y * nextZoom,
     })
   }, [])
 
@@ -755,14 +1086,6 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     }
     element.addEventListener('wheel', onWheel, { passive: false })
     return () => element.removeEventListener('wheel', onWheel)
-  }, [])
-
-  const artboardPoint = useCallback((clientX: number, clientY: number): Point | null => {
-    const element = artboardRef.current
-    if (!element) return null
-    const rect = element.getBoundingClientRect()
-    const currentZoom = zoomRef.current || 1
-    return { x: (clientX - rect.left) / currentZoom, y: (clientY - rect.top) / currentZoom }
   }, [])
 
   const previewNodes = useCallback(
@@ -1334,110 +1657,487 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     editingIdRef.current = null
   }, [])
 
+  const insertImageLayer = useCallback(
+    async (input: {
+      src: string
+      width: number
+      height: number
+      name?: string
+      dropPoint?: Point
+      parentId?: string | null
+    }) => {
+      const current = docRef.current
+      if (!current) return null
+      const currentPage = activeDesignPage(current)
+      const parent = input.parentId
+        ? currentPage.nodes.find((node) => node.id === input.parentId) || null
+        : null
+      const bounds = parent && parent.type === 'frame'
+        ? { x: parent.x, y: parent.y, width: parent.width, height: parent.height }
+        : null
+      const maxWidth = Math.min(bounds ? bounds.width * 0.8 : 720, 720)
+      const maxHeight = Math.min(bounds ? bounds.height * 0.8 : 720, 720)
+      const fit = Math.min(1, maxWidth / Math.max(1, input.width), maxHeight / Math.max(1, input.height))
+      const width = Math.max(24, Math.round(input.width * fit))
+      const height = Math.max(24, Math.round(input.height * fit))
+      const viewport = viewportRef.current?.getBoundingClientRect()
+      const center = input.dropPoint || lastCanvasPointRef.current || (viewport
+        ? pointerToCanvas(viewport.left + viewport.width / 2, viewport.top + viewport.height / 2)
+        : { x: 0, y: 0 })
+      const centerX = center.x - width / 2
+      const centerY = center.y - height / 2
+      const x = Math.round(bounds ? clamp(centerX, bounds.x, Math.max(bounds.x, bounds.x + bounds.width - width)) : centerX)
+      const y = Math.round(bounds ? clamp(centerY, bounds.y, Math.max(bounds.y, bounds.y + bounds.height - height)) : centerY)
+      const before = new Set(currentPage.nodes.map((node) => node.id))
+      const next = await applyOps([
+        {
+          op: 'add',
+          node: {
+            type: 'image',
+            name: input.name || 'Image',
+            x,
+            y,
+            width,
+            height,
+            src: input.src,
+            fill: '#14171f',
+            objectFit: 'cover',
+            parentId: parent && parent.type === 'frame' ? parent.id : null,
+          },
+        },
+      ])
+      if (!next) return null
+      const created = activeDesignPage(next).nodes.find((node) => !before.has(node.id)) || null
+      if (created) {
+        setSelected([created.id])
+        setInspectorTab('design')
+        setTool('select')
+      }
+      return created
+    },
+    [applyOps, pointerToCanvas]
+  )
+
   const addImage = useCallback(async () => {
     const src = window.prompt('Image URL (https://… or a data URL)')
     if (!src) return
     const current = docRef.current
-    if (!current) return
-    const next = await applyOps([
-      {
-        op: 'add',
-        node: {
-          type: 'image',
-          name: 'Image',
-          x: Math.round(current.width * 0.15),
-          y: Math.round(current.height * 0.2),
-          width: Math.round(current.width * 0.4),
-          height: Math.round(current.width * 0.25),
-          src,
-          fill: '#14171f',
-        },
-      },
-    ])
-    if (next) {
-      const last = activeDesignPage(next).nodes[activeDesignPage(next).nodes.length - 1]
-      if (last) setSelected([last.id])
-    }
-  }, [applyOps])
+    const parentId = current && selectedRef.current.length === 1
+      ? activeDesignPage(current).nodes.find((node) => node.id === selectedRef.current[0] && node.type === 'frame')?.id
+      : undefined
+    await insertImageLayer({ src, width: 1024, height: 768, name: 'Image', parentId })
+  }, [insertImageLayer])
 
   const addImageFile = useCallback(
     async (file: File, dropPoint?: Point) => {
-      if (!file.type.startsWith('image/')) {
+      if (!isImageFile(file)) {
         notify('Choose an image file (PNG, JPEG, WebP, GIF or SVG).', 'warning')
         return
       }
-      if (file.size > 8 * 1024 * 1024) {
-        notify('Images need to be under 8 MB so designs stay fast to sync.', 'warning')
+      if (file.size > 20 * 1024 * 1024) {
+        notify('Images need to be under 20 MB so designs stay fast to sync.', 'warning')
         return
       }
-      const src = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => resolve(String(reader.result || ''))
-        reader.onerror = () => reject(reader.error || new Error('Could not read the image'))
-        reader.readAsDataURL(file)
-      }).catch((error) => {
+      const src = await fileToDataUrl(file).catch((error) => {
         notify(error instanceof Error ? error.message : String(error), 'error')
         return ''
       })
       if (!src) return
       const current = docRef.current
       if (!current) return
-      const dimensions = await new Promise<{ width: number; height: number }>((resolve) => {
-        const image = new Image()
-        image.onload = () => resolve({ width: image.naturalWidth || 640, height: image.naturalHeight || 400 })
-        image.onerror = () => resolve({ width: 640, height: 400 })
-        image.src = src
+      const dimensions = await imageDimensionsFromSrc(src)
+      const selectedFrame =
+        selectedRef.current.length === 1
+          ? activeDesignPage(current).nodes.find((node) => node.id === selectedRef.current[0] && node.type === 'frame') || null
+          : null
+      await insertImageLayer({
+        src,
+        width: dimensions.width,
+        height: dimensions.height,
+        name: file.name.replace(/\.[^.]+$/, '') || 'Image',
+        dropPoint,
+        parentId: selectedFrame?.id || null,
       })
-      const maxWidth = Math.min(current.width * 0.6, 720)
-      const scale = Math.min(1, maxWidth / Math.max(1, dimensions.width))
-      const width = Math.max(24, Math.round(dimensions.width * scale))
-      const height = Math.max(24, Math.round(dimensions.height * scale))
-      const x = dropPoint
-        ? Math.round(clamp(dropPoint.x - width / 2, 0, Math.max(0, current.width - width)))
-        : Math.round((current.width - width) / 2)
-      const y = dropPoint
-        ? Math.round(clamp(dropPoint.y - height / 2, 0, Math.max(0, current.height - height)))
-        : Math.round((current.height - height) / 2)
-      const before = new Set(activeDesignPage(current).nodes.map((node) => node.id))
-      const next = await applyOps([
-        {
-          op: 'add',
-          node: {
-            type: 'image',
-            name: file.name.replace(/\.[^.]+$/, '') || 'Image',
-            x,
-            y,
-            width,
-            height,
-            src,
-            fill: '#14171f',
-            objectFit: 'cover',
-          },
-        },
-      ])
-      if (next) {
-        const created = activeDesignPage(next).nodes.find((node) => !before.has(node.id))
-        if (created) setSelected([created.id])
-        setTool('select')
-      }
     },
-    [applyOps, notify]
+    [insertImageLayer, notify]
   )
 
   const addImageFiles = useCallback(
     async (files: FileList | File[], dropPoint?: Point) => {
-      const images = Array.from(files).filter((file) => file.type.startsWith('image/'))
+      const images = Array.from(files).filter(isImageFile)
+      if (images.length === 0 && files.length > 0) {
+        notify('Drop image files onto the canvas to add them as layers.', 'warning')
+        return
+      }
       for (let index = 0; index < images.length; index++) {
         const offset = index === 0 ? { x: 0, y: 0 } : { x: 28 * index, y: 28 * index }
         await addImageFile(images[index], dropPoint ? { x: dropPoint.x + offset.x, y: dropPoint.y + offset.y } : undefined)
       }
     },
-    [addImageFile]
+    [addImageFile, notify]
+  )
+
+  const addReferenceFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const list = Array.from(files).filter(isImageFile).slice(0, 6)
+      if (list.length === 0) {
+        notify('Choose image files to use as references.', 'warning')
+        return
+      }
+      const next: ReferenceImage[] = []
+      for (const file of list) {
+        if (file.size > 12 * 1024 * 1024) {
+          notify(`${file.name} is over 12 MB and was skipped.`, 'warning')
+          continue
+        }
+        try {
+          const dataUrl = await fileToDataUrl(file)
+          next.push({
+            id: `ref-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            dataUrl,
+            name: file.name,
+          })
+        } catch (error) {
+          notify(error instanceof Error ? error.message : String(error), 'error')
+        }
+      }
+      if (next.length > 0) {
+        setReferenceImages((current) => [...current, ...next].slice(0, 4))
+      }
+    },
+    [notify]
   )
 
   const pushHistorySnapshot = useCallback((previous: DesignDocument) => {
     setHistory((entries) => [...entries.slice(-59), previous])
     setFuture([])
+  }, [])
+
+  const selectedFrameId = useCallback((): string | null => {
+    const current = docRef.current
+    if (!current || selectedRef.current.length !== 1) return null
+    const found = activeDesignPage(current).nodes.find(
+      (node) => node.id === selectedRef.current[0] && node.type === 'frame'
+    )
+    return found ? found.id : null
+  }, [])
+
+  const buildFramePath = useCallback((frameId: string | null): DesignNode[] => {
+    const current = docRef.current
+    if (!current || !frameId) return []
+    const page = activeDesignPage(current)
+    const path: DesignNode[] = []
+    let currentId: string | null = frameId
+    while (currentId) {
+      const node = page.nodes.find((n) => n.id === currentId)
+      if (!node) break
+      path.unshift(node)
+      currentId = node.parentId || null
+    }
+    return path
+  }, [])
+
+  const enterFrame = useCallback((frameId: string) => {
+    setActiveFrameId(frameId)
+    const path = buildFramePath(frameId)
+    setFramePath(path)
+  }, [buildFramePath])
+
+  const exitFrame = useCallback(() => {
+    if (!activeFrameId) return
+    const current = docRef.current
+    if (!current) return
+    const page = activeDesignPage(current)
+    const frame = page.nodes.find((n) => n.id === activeFrameId)
+    if (!frame) {
+      setActiveFrameId(null)
+      setFramePath([])
+      return
+    }
+    const parentId = frame.parentId || null
+    if (parentId) {
+      enterFrame(parentId)
+    } else {
+      setActiveFrameId(null)
+      setFramePath([])
+    }
+  }, [activeFrameId, enterFrame])
+
+  const imageSizeForPreset = useCallback((): { width: number; height: number } => {
+    if (imagePreset === 'portrait') return { width: 896, height: 1152 }
+    if (imagePreset === 'landscape') return { width: 1280, height: 720 }
+    if (imagePreset === 'canvas') {
+      const current = docRef.current
+      if (current) {
+        const longest = Math.max(current.width, current.height, 1)
+        const scale = Math.min(1, 1280 / longest)
+        return {
+          width: Math.max(256, Math.round(current.width * scale)),
+          height: Math.max(256, Math.round(current.height * scale)),
+        }
+      }
+    }
+    return { width: 1024, height: 1024 }
+  }, [imagePreset])
+
+  const drawWithAi = useCallback(
+    async (promptOverride?: string): Promise<boolean> => {
+      const clean = String(promptOverride ?? imagePrompt).trim()
+      if (!clean) {
+        notify('Describe the image you want Ariadne to draw.', 'warning')
+        return false
+      }
+      if (drawingImage) return false
+      setDrawingImage(true)
+      try {
+        const size = imageSizeForPreset()
+        const result = await window.electronAPI.design.imageGenerate({
+          prompt: clean,
+          width: size.width,
+          height: size.height,
+          referenceImages: referenceImages.map((entry) => entry.dataUrl),
+          title: clean.slice(0, 60),
+        })
+        if (!result?.dataUrl) throw new Error('The image generator returned no image.')
+        const current = docRef.current
+        if (!current) {
+          const created = await window.electronAPI.design.create({
+            title: clean.slice(0, 60) || 'Untitled design',
+            width: size.width,
+            height: size.height,
+          })
+          if (!created) throw new Error('Could not create a canvas for this image.')
+          docRef.current = created
+          setDoc(created)
+        }
+        const frameId = selectedFrameId()
+        await insertImageLayer({
+          src: result.dataUrl,
+          width: Number(result.width) || size.width,
+          height: Number(result.height) || size.height,
+          name: clean.slice(0, 48),
+          parentId: frameId,
+        })
+        notify(
+          result.engine === 'ai'
+            ? 'Ariadne drew a new image layer on the canvas.'
+            : result.note || 'A local vector illustration was added to the canvas.',
+          result.engine === 'ai' ? 'success' : 'info'
+        )
+        return true
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+        return false
+      } finally {
+        setDrawingImage(false)
+      }
+    },
+    [drawingImage, imagePrompt, imageSizeForPreset, insertImageLayer, notify, referenceImages, selectedFrameId]
+  )
+
+  const findImages = useCallback(
+    async (queryOverride?: string) => {
+      const clean = String(queryOverride ?? imageQuery).trim()
+      if (!clean) {
+        notify('Describe the image you want to find.', 'warning')
+        return
+      }
+      setImageSearching(true)
+      try {
+        const result = await window.electronAPI.design.imageSearch({ query: clean, count: 12 })
+        const results = Array.isArray(result?.results) ? (result.results as ImageSearchResult[]) : []
+        setImageResults(results)
+        if (results.length === 0) notify(`No images found for "${clean}".`, 'info')
+      } catch (error) {
+        setImageResults([])
+        notify(error instanceof Error ? error.message : String(error), 'error')
+      } finally {
+        setImageSearching(false)
+      }
+    },
+    [imageQuery, notify]
+  )
+
+  const insertImageResult = useCallback(
+    async (result: ImageSearchResult) => {
+      if (fetchingImageId) return
+      setFetchingImageId(result.id)
+      try {
+        const fetched = await window.electronAPI.design.imageFetch({ url: result.url, name: result.title })
+        if (!fetched?.dataUrl) throw new Error('Could not fetch that image.')
+        if (!docRef.current) {
+          const created = await window.electronAPI.design.create({
+            title: result.title?.slice(0, 60) || 'Untitled design',
+            width: 1440,
+            height: 1024,
+          })
+          if (!created) throw new Error('Open a design first.')
+          docRef.current = created
+          setDoc(created)
+        }
+        const frameId = selectedFrameId()
+        await insertImageLayer({
+          src: fetched.dataUrl,
+          width: Number(fetched.width) || 1024,
+          height: Number(fetched.height) || 1024,
+          name: fetched.name || result.title || 'Image',
+          parentId: frameId,
+        })
+        notify(`Added "${fetched.name || result.title || 'image'}" to the canvas.`, 'success')
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+      } finally {
+        setFetchingImageId(null)
+      }
+    },
+    [fetchingImageId, insertImageLayer, notify, selectedFrameId]
+  )
+
+  const upscaleImageNode = useCallback(
+    async (nodeId: string, scale = 2, enlarge = false): Promise<boolean> => {
+      const current = docRef.current
+      if (!current) return false
+      const node = activeDesignPage(current).nodes.find((entry) => entry.id === nodeId)
+      if (!node || node.type !== 'image' || !node.src) {
+        notify('Select an image layer first.', 'warning')
+        return false
+      }
+      if (upscaling) return false
+      setUpscaling(true)
+      try {
+        await flushInspector()
+        const previous = docRef.current || current
+        const result = await window.electronAPI.design.imageUpscale({ src: node.src, scale, sharpen: true })
+        if (!result?.dataUrl) throw new Error('Upscaling returned no image.')
+        const patch: Partial<DesignNode> = { src: result.dataUrl }
+        if (enlarge) {
+          const factor = Number(result.scale) || scale
+          patch.width = Math.max(1, Math.round(node.width * factor))
+          patch.height = Math.max(1, Math.round(node.height * factor))
+        }
+        pushHistorySnapshot(previous)
+        await applyOps([{ op: 'update', id: node.id, patch }], previous)
+        notify(result.note || 'Image upscaled.', 'success')
+        return true
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+        return false
+      } finally {
+        setUpscaling(false)
+      }
+    },
+    [applyOps, flushInspector, notify, pushHistorySnapshot, upscaling]
+  )
+
+  const addCanvasFrame = useCallback(
+    async (kind: 'desktop' | 'mobile' | 'square' = 'desktop') => {
+      const current = docRef.current
+      if (!current) {
+        const created = await window.electronAPI.design.create({ title: 'Untitled design' })
+        if (created) {
+          setDoc(created)
+          docRef.current = created
+        } else {
+          return
+        }
+      }
+      const active = docRef.current
+      if (!active) return
+      const activePage = activeDesignPage(active)
+      const existingFrames = activePage.nodes.filter((node) => node.type === 'frame')
+      let width = kind === 'mobile' ? 320 : kind === 'square' ? 480 : 680
+      let height = kind === 'mobile' ? 600 : kind === 'square' ? 480 : 480
+      if (kind === 'desktop') {
+        width = 680
+        height = 480
+      }
+      const gap = 24
+      const viewport = viewportRef.current?.getBoundingClientRect()
+      const centerX = viewport ? (viewport.width / 2 - panRef.current.x) / zoomRef.current : width / 2
+      const centerY = viewport ? (viewport.height / 2 - panRef.current.y) / zoomRef.current : height / 2
+      const originX = centerX - width / 2
+      const originY = centerY - height / 2
+      let slot = 0
+      const overlaps = (x: number, y: number) =>
+        existingFrames.some(
+          (frame) => x < frame.x + frame.width + 8 && x + width + 8 > frame.x && y < frame.y + frame.height + 8 && y + height + 8 > frame.y
+        )
+      let x = originX
+      let y = originY
+      while (slot < 50 && overlaps(x, y)) {
+        x += width + gap
+        if (x > originX + 4 * (width + gap)) {
+          x = originX
+          y += height + gap
+        }
+        slot++
+      }
+      const before = new Set(activePage.nodes.map((node) => node.id))
+      const next = await applyOps([
+        {
+          op: 'add',
+          node: {
+            type: 'frame',
+            name: `Frame ${existingFrames.length + 1}`,
+            x,
+            y,
+            width,
+            height,
+            fill: '#101116',
+            stroke: '#2a3040',
+            strokeWidth: 1,
+            radius: 12,
+            clipContent: true,
+          },
+        },
+      ])
+      if (next) {
+        const created = activeDesignPage(next).nodes.find((node) => !before.has(node.id))
+        if (created) {
+          setSelected([created.id])
+          setInspectorTab('design')
+        }
+      }
+    },
+    [applyOps]
+  )
+
+  const triggerClickAnimation = useCallback((node: DesignNode) => {
+    const animation = node.animation
+    if (!animation || animation.trigger !== 'click' || animation.type === 'none') return
+    const id = node.id
+    const existing = animationTimersRef.current.get(id)
+    if (existing) window.clearTimeout(existing)
+    const finish = () => {
+      animationTimersRef.current.delete(id)
+      setPlayingAnimations((current) => {
+        if (!(id in current)) return current
+        const copy = { ...current }
+        delete copy[id]
+        return copy
+      })
+    }
+    // Restart cleanly even if the animation is still playing from a previous click.
+    setPlayingAnimations((current) => {
+      if (!(id in current)) return current
+      const copy = { ...current }
+      delete copy[id]
+      return copy
+    })
+    const start = window.setTimeout(() => {
+      setPlayingAnimations((current) => ({ ...current, [id]: Date.now() }))
+      const timer = window.setTimeout(finish, animation.duration + animation.delay + 80)
+      animationTimersRef.current.set(id, timer)
+    }, 24)
+    animationTimersRef.current.set(id, start)
+  }, [])
+
+  useEffect(() => {
+    const timers = animationTimersRef.current
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer)
+      timers.clear()
+    }
   }, [])
 
   /** AI-revise the selected layers (or this page) in place — same design, same page. */
@@ -1463,6 +2163,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           instruction: clean,
           targetNodeIds: targetIds && targetIds.length > 0 ? targetIds : [...selectedRef.current],
           pageId: page.id,
+          referenceImages: referenceImages.map((entry) => entry.dataUrl),
         })
         if (result.document) {
           pushHistorySnapshot(previous)
@@ -1477,7 +2178,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         setBusy(null)
       }
     },
-    [flushInspector, notify, pushHistorySnapshot]
+    [flushInspector, notify, pushHistorySnapshot, referenceImages]
   )
 
   /** "Break down": replace an image layer with editable background + text/shape layers. */
@@ -1510,6 +2211,38 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
 
   const generateDesign = useCallback(async () => {
     const cleanPrompt = prompt.trim()
+    if (cleanPrompt) {
+      // Natural-language routing: upscale / find pictures / draw an image.
+      if (UPSCALE_INTENT_RE.test(cleanPrompt)) {
+        const currentDoc = docRef.current
+        const pageNodes = currentDoc ? activeDesignPage(currentDoc).nodes : []
+        const imageNode =
+          pageNodes.find((node) => selectedRef.current.includes(node.id) && node.type === 'image' && node.src) ||
+          pageNodes.find((node) => node.type === 'image' && node.src)
+        if (!imageNode) {
+          notify('Select an image layer to upscale first.', 'warning')
+          return
+        }
+        const scaleMatch = cleanPrompt.match(/\b([234])\s*x\b/i)
+        const scale = scaleMatch ? Number(scaleMatch[1]) : upscaleScale
+        const enlarge = /\b(enlarge|bigger|larger|resize|scale the layer)\b/i.test(cleanPrompt)
+        if (await upscaleImageNode(imageNode.id, scale, enlarge)) setPrompt('')
+        return
+      }
+      if (SEARCH_IMAGE_INTENT_RE.test(cleanPrompt)) {
+        const subject = extractImageSubject(cleanPrompt)
+        setImageQuery(subject)
+        setPrompt('')
+        setInspectorTab('ai')
+        void findImages(subject)
+        return
+      }
+      if (isDrawIntent(cleanPrompt)) {
+        const subject = extractImageSubject(cleanPrompt)
+        if (await drawWithAi(subject)) setPrompt('')
+        return
+      }
+    }
     if (aiMode === 'edit') {
       if (!cleanPrompt) {
         notify('Describe the change for the selected layer(s) or this page.', 'warning')
@@ -1530,6 +2263,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     try {
       const width = aiPreset === 'mobile' ? 390 : aiPreset === 'square' ? 1080 : 1440
       const height = aiPreset === 'mobile' ? 844 : aiPreset === 'square' ? 1080 : 1024
+      const refs = referenceImages.map((entry) => entry.dataUrl)
       if (aiMode === 'page') {
         const current = docRef.current
         if (!current) {
@@ -1544,6 +2278,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           width,
           height,
           pageName: cleanPrompt.slice(0, 60),
+          referenceImages: refs,
         })
         if (result.document) {
           pushHistorySnapshot(previous)
@@ -1561,6 +2296,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         title: cleanPrompt.slice(0, 70),
         width,
         height,
+        referenceImages: refs,
       })
       if (result.document) setDoc(result.document)
       notify(
@@ -1578,7 +2314,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     } finally {
       setBusy(null)
     }
-  }, [aiMode, aiPreset, flushInspector, notify, prompt, pushHistorySnapshot, reviseSelected])
+  }, [aiMode, aiPreset, drawWithAi, findImages, flushInspector, notify, prompt, pushHistorySnapshot, referenceImages, reviseSelected, upscaleImageNode, upscaleScale])
 
   const importHtml = useCallback(async () => {
     if (!htmlText.trim()) return
@@ -1626,6 +2362,65 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     }
   }, [notify])
 
+  const exportDesign = useCallback(async (format: 'png' | 'jpg' | 'pdf', selectedFrameIds?: string[]) => {
+    const current = docRef.current
+    if (!current) return
+    setBusy('png')
+    try {
+      const result = await window.electronAPI.design.exportDesign({
+        documentId: current.id,
+        format,
+        scale: 2,
+        selectedFrameIds,
+      })
+      if (!result.canceled) {
+        notify(`${format.toUpperCase()} exported to ${result.path}`, 'success')
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }, [notify])
+
+  const exportSelectedFrames = useCallback(async (format: 'png' | 'jpg' | 'pdf' = 'png') => {
+    const current = docRef.current
+    if (!current || selectedRef.current.length === 0) {
+      notify('Select one or more frames to export.', 'warning')
+      return
+    }
+    const frameIds = selectedRef.current.filter((id) => {
+      const node = activeDesignPage(current).nodes.find((n) => n.id === id)
+      return node && node.type === 'frame'
+    })
+    if (frameIds.length === 0) {
+      notify('No frames selected. Select frame layers to export.', 'warning')
+      return
+    }
+    setBusy('png')
+    try {
+      const result = await window.electronAPI.design.exportDesign({
+        documentId: current.id,
+        format,
+        scale: 2,
+        selectedFrameIds: frameIds,
+      })
+      if (!result.canceled) {
+        notify(
+          result.paths && result.paths.length > 1
+            ? `Exported ${result.paths.length} separate frame files as ${format.toUpperCase()} to Downloads.`
+            : `Exported frame as ${format.toUpperCase()} to ${result.path}`,
+          'success'
+        )
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+    setShowExportMenu(false)
+  }, [notify])
+
   // Auto-join an invite routed through ariadne://live.
   useEffect(() => {
     if (!active || !liveInvite || autoJoinRef.current === liveInvite) return
@@ -1664,8 +2459,8 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       if (!current) return
       if (activeTool === 'select') {
         if (target.closest('[data-node-id]')) return
-        const point = artboardPoint(event.clientX, event.clientY)
-        if (!point) return
+        try { event.currentTarget.setPointerCapture(event.pointerId) } catch {}
+        const point = pointerToCanvas(event.clientX, event.clientY)
         interactionRef.current = {
           kind: 'marquee',
           start: point,
@@ -1677,16 +2472,15 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         setMarquee({ x: point.x, y: point.y, width: 0, height: 0 })
         return
       }
-      const point = artboardPoint(event.clientX, event.clientY)
-      if (!point) return
-      if (point.x < 0 || point.y < 0 || point.x > current.width || point.y > current.height) return
+      try { event.currentTarget.setPointerCapture(event.pointerId) } catch {}
+      const point = pointerToCanvas(event.clientX, event.clientY)
       const type = activeTool as DesignNodeType
       const nextDraft = { x: point.x, y: point.y, width: 0, height: 0 }
       interactionRef.current = { kind: 'draw', start: point, type, draft: nextDraft }
       setDraft(nextDraft)
       setEditingId(null)
     },
-    [artboardPoint, startPan]
+    [pointerToCanvas, startPan]
   )
 
   const onNodePointerDown = useCallback(
@@ -1698,6 +2492,19 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       const current = docRef.current
       if (!current) return
       const currentPage = activeDesignPage(current)
+      const isFrame = node.type === 'frame'
+      // Enter frame on double-click (no modifier keys)
+      if (event.detail === 2 && isFrame && !event.altKey && !event.shiftKey && toolRef.current === 'select') {
+        if (!activeFrameId || node.id !== activeFrameId) {
+          enterFrame(node.id)
+          return
+        }
+        // Double-click root frame -> exit
+        if (activeFrameId && !node.parentId) {
+          exitFrame()
+          return
+        }
+      }
       const targetId = event.altKey ? node.id : designRootAncestor(currentPage.nodes, node.id)
       const target = currentPage.nodes.find((entry) => entry.id === targetId) || node
       let nextSelection = selectedRef.current
@@ -1710,6 +2517,8 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       }
       setSelected(nextSelection)
       setInspectorTab('design')
+      triggerClickAnimation(target)
+      if (node.id !== target.id) triggerClickAnimation(node)
       if (target.locked) return
       const roots = selectedRootIds(currentPage.nodes, nextSelection)
       const allIds = collectSubtreeIds(currentPage.nodes, roots)
@@ -1723,8 +2532,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         }
       }
       if (Object.keys(origins).length === 0) return
-      const point = artboardPoint(event.clientX, event.clientY)
-      if (!point) return
+      const point = pointerToCanvas(event.clientX, event.clientY)
       interactionRef.current = {
         kind: 'move',
         start: point,
@@ -1734,14 +2542,14 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         moved: false,
       }
     },
-    [artboardPoint, collectSubtreeIds, selectedRootIds]
+    [collectSubtreeIds, enterFrame, exitFrame, pointerToCanvas, selectedRootIds, triggerClickAnimation, activeFrameId]
   )
 
   const startResize = useCallback(
     (event: React.PointerEvent<HTMLSpanElement>, node: DesignNode, dir: string) => {
       event.preventDefault()
       event.stopPropagation()
-      const point = artboardPoint(event.clientX, event.clientY)
+      const point = pointerToCanvas(event.clientX, event.clientY)
       const current = docRef.current
       if (!point || !current) return
       const nodes = activeDesignPage(current).nodes
@@ -1760,14 +2568,14 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         members,
       }
     },
-    [artboardPoint]
+    [pointerToCanvas]
   )
 
   const startRotate = useCallback(
     (event: React.PointerEvent<HTMLSpanElement>, node: DesignNode) => {
       event.preventDefault()
       event.stopPropagation()
-      const point = artboardPoint(event.clientX, event.clientY)
+      const point = pointerToCanvas(event.clientX, event.clientY)
       const current = docRef.current
       if (!point || !current) return
       const center = { x: node.x + node.width / 2, y: node.y + node.height / 2 }
@@ -1780,7 +2588,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         moved: false,
       }
     },
-    [artboardPoint]
+    [pointerToCanvas]
   )
 
   useEffect(() => {
@@ -1794,8 +2602,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         })
         return
       }
-      const point = artboardPoint(event.clientX, event.clientY)
-      if (!point) return
+      const point = pointerToCanvas(event.clientX, event.clientY)
       if (interaction.kind === 'draw') {
         let x = Math.min(interaction.start.x, point.x)
         let y = Math.min(interaction.start.y, point.y)
@@ -1841,7 +2648,6 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           const snapped = snapDesignRect(
             { ...interaction.bounds, x: interaction.bounds.x + rawDx, y: interaction.bounds.y + rawDy },
             targets,
-            { width: current.width, height: current.height },
             threshold
           )
           dx = snapped.x - interaction.bounds.x
@@ -1953,8 +2759,9 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           width = Math.max(80, width)
           height = Math.max(32, height)
         }
-        const x = isClick ? interaction.start.x : drawn.x
-        const y = isClick ? interaction.start.y : drawn.y
+        const clickCentersShape = isClick && interaction.type !== 'text' && interaction.type !== 'line'
+        const x = clickCentersShape ? interaction.start.x - width / 2 : isClick ? interaction.start.x : drawn.x
+        const y = clickCentersShape ? interaction.start.y - height / 2 : isClick ? interaction.start.y : drawn.y
         const node: Partial<DesignNode> = {
           type: interaction.type,
           x,
@@ -1962,6 +2769,20 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           width,
           height,
           name: interaction.type === 'text' ? 'Text' : undefined,
+        }
+        const selectedFrame =
+          selectedRef.current.length === 1
+            ? activeDesignPage(current).nodes.find(
+                (entry) => entry.id === selectedRef.current[0] && entry.type === 'frame'
+              )
+            : null
+        const startsInsideSelectedFrame = selectedFrame &&
+          interaction.start.x >= selectedFrame.x &&
+          interaction.start.x <= selectedFrame.x + selectedFrame.width &&
+          interaction.start.y >= selectedFrame.y &&
+          interaction.start.y <= selectedFrame.y + selectedFrame.height
+        if (selectedFrame && startsInsideSelectedFrame) {
+          node.parentId = selectedFrame.id
         }
         if (interaction.type === 'text') {
           node.text = 'Double-click to edit'
@@ -1999,14 +2820,51 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         const current = docRef.current
         if (!current) return
         const currentPage = activeDesignPage(current)
+        const frameNodes = currentPage.nodes.filter((n) => n.type === 'frame')
         const operations: DesignOperation[] = []
+        const reparentOps: DesignOperation[] = []
         for (const [id, origin] of Object.entries(interaction.origins)) {
           const node = currentPage.nodes.find((entry) => entry.id === id)
-          if (node && (node.x !== origin.x || node.y !== origin.y)) {
+          if (!node || node.locked) continue
+          // Position already updated by previewNodes during drag
+          if (node.x !== origin.x || node.y !== origin.y) {
             operations.push({ op: 'update', id, patch: { x: node.x, y: node.y } })
           }
+          // Keep frame membership while the whole layer remains inside its parent.
+          if (node.parentId) {
+            const parent = currentPage.nodes.find((n) => n.id === node.parentId)
+            if (parent && parent.type === 'frame') {
+              const parentContains =
+                node.x >= parent.x && node.x + node.width <= parent.x + parent.width &&
+                node.y >= parent.y && node.y + node.height <= parent.y + parent.height
+              if (!parentContains) {
+                reparentOps.push({ op: 'update', id, patch: { parentId: null } })
+                continue
+              }
+            }
+          }
+          // If not inside a parent frame, find the smallest enclosing frame
+          if (!node.parentId) {
+            let bestFrame: DesignNode | null = null
+            let bestArea = Infinity
+            for (const frame of frameNodes) {
+              if (frame.id === node.id) continue // a frame cannot contain itself
+              if (node.x >= frame.x && node.x + node.width <= frame.x + frame.width &&
+                  node.y >= frame.y && node.y + node.height <= frame.y + frame.height) {
+                const area = frame.width * frame.height
+                if (area < bestArea) {
+                  bestArea = area
+                  bestFrame = frame
+                }
+              }
+            }
+            if (bestFrame) {
+              reparentOps.push({ op: 'update', id, patch: { parentId: bestFrame.id } })
+            }
+          }
         }
-        if (operations.length > 0) void applyOps(operations, interaction.history)
+        const allOps = [...operations, ...reparentOps]
+        if (allOps.length > 0) void applyOps(allOps, interaction.history)
         return
       }
       if (interaction.kind === 'resize' && interaction.moved) {
@@ -2051,7 +2909,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       window.removeEventListener('pointerup', onPointerUp)
       window.removeEventListener('pointercancel', onPointerUp)
     }
-  }, [applyOps, artboardPoint, previewNodes])
+  }, [applyOps, pointerToCanvas, previewNodes])
 
   useEffect(() => {
     if (!active) return
@@ -2153,7 +3011,9 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       if (event.key === 'Escape') {
         setContextMenu(null)
         if (editingIdRef.current) cancelText()
-        else {
+        else if (activeFrameId) {
+          exitFrame()
+        } else {
           setSelected([])
           setMarquee(null)
           setGuides([])
@@ -2259,15 +3119,14 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
 
   const onCanvasPointerMove = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
+      const point = pointerToCanvas(event.clientX, event.clientY)
       if (!live.session || interactionRef.current) return
       const now = Date.now()
       if (now - lastCursorSentRef.current < 70) return
-      const point = artboardPoint(event.clientX, event.clientY)
-      if (!point) return
       lastCursorSentRef.current = now
       live.sendCursor(point.x, point.y)
     },
-    [live, artboardPoint]
+    [live, pointerToCanvas]
   )
 
   const cursorList = useMemo(() => {
@@ -2317,10 +3176,10 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       const files = event.dataTransfer?.files
       if (!files || files.length === 0) return
       event.preventDefault()
-      const point = artboardPoint(event.clientX, event.clientY) || undefined
+      const point = pointerToCanvas(event.clientX, event.clientY)
       void addImageFiles(files, point)
     },
-    [addImageFiles, artboardPoint]
+    [addImageFiles, pointerToCanvas]
   )
 
   const toolButtons: Array<{ id: Tool; label: string; hint: string }> = [
@@ -2338,12 +3197,24 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       <input
         ref={imageInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,.png,.jpg,.jpeg,.webp,.gif,.svg,.bmp,.avif"
         multiple
         hidden
         onChange={(event) => {
           const files = event.target.files
           if (files && files.length > 0) void addImageFiles(files)
+          event.target.value = ''
+        }}
+      />
+      <input
+        ref={referenceInputRef}
+        type="file"
+        accept="image/*,.png,.jpg,.jpeg,.webp,.gif,.svg,.bmp,.avif"
+        multiple
+        hidden
+        onChange={(event) => {
+          const files = event.target.files
+          if (files && files.length > 0) void addReferenceFiles(files)
           event.target.value = ''
         }}
       />
@@ -2385,9 +3256,32 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
             aria-label="Design title"
             title={titleDraft || 'Untitled design'}
           />
-          <span className="studio-title-meta">
-            {doc ? `${doc.width} × ${doc.height}` : 'No design'} {page ? `· ${page.name}` : ''}
-          </span>
+          <span className="studio-title-meta">{doc ? page?.name || 'Canvas' : 'No design'}</span>
+          {activeFrameId && framePath.length > 0 && (
+            <div className="studio-frame-breadcrumb" role="navigation" aria-label="Frame hierarchy">
+              {framePath.map((frame, index) => (
+                <React.Fragment key={frame.id}>
+                  <button
+                    className="studio-breadcrumb-item"
+                    onClick={() => index === framePath.length - 1 ? exitFrame() : enterFrame(frame.id)}
+                    title={index === framePath.length - 1 ? 'Exit frame (Esc)' : `Enter ${frame.name}`}
+                    aria-label={index === framePath.length - 1 ? 'Exit frame' : `Enter ${frame.name}`}
+                  >
+                    {frame.name}
+                  </button>
+                  {index < framePath.length - 1 && <span className="studio-breadcrumb-sep">/</span>}
+                </React.Fragment>
+              ))}
+              <button
+                className="studio-breadcrumb-item studio-breadcrumb-root"
+                onClick={() => { setActiveFrameId(null); setFramePath([]); }}
+                title="Exit to page root"
+                aria-label="Exit to page root"
+              >
+                <Glyph name="frame" size={11} /> Page
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="studio-toolbar-group">
@@ -2416,6 +3310,15 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           </button>
           <button
             className="studio-tool"
+            onClick={() => void addCanvasFrame('desktop')}
+            title="New frame"
+            aria-label="New frame"
+          >
+            <Glyph name="frame" />
+            <span className="studio-tool-plus">+</span>
+          </button>
+          <button
+            className="studio-tool"
             onClick={() => setHtmlOpen(true)}
             title="Convert HTML into editable layers"
           >
@@ -2430,12 +3333,32 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           </button>
           <button
             className="studio-tool"
-            onClick={() => void exportPng()}
-            title="Export PNG"
+            onClick={(event) => {
+              if (event.shiftKey) void exportSelectedFrames()
+              else setShowExportMenu((value) => !value)
+            }}
+            title="Export (click: menu, Shift+click: export selected frames)"
+            aria-expanded={showExportMenu}
             disabled={busy === 'png' || !doc}
           >
             <Icon name="download" size={15} />
           </button>
+          {showExportMenu && doc && (
+            <div className="studio-export-menu">
+              <button onClick={() => { setShowExportMenu(false); void exportPng(); }}>Export canvas PNG</button>
+              <button onClick={() => { setShowExportMenu(false); void exportSelectedFrames(); }} disabled={selectedRef.current.length === 0}>
+                Export selected frames PNG
+              </button>
+              <button onClick={() => { setShowExportMenu(false); void exportSelectedFrames('jpg'); }} disabled={selectedRef.current.length === 0}>
+                Export selected frames JPG
+              </button>
+              <button onClick={() => { setShowExportMenu(false); void exportSelectedFrames('pdf'); }} disabled={selectedRef.current.length === 0}>
+                Export selected frames PDF
+              </button>
+              <button onClick={() => { setShowExportMenu(false); void exportDesign('jpg'); }}>Export canvas JPG</button>
+              <button onClick={() => { setShowExportMenu(false); void exportDesign('pdf'); }}>Export canvas PDF</button>
+            </div>
+          )}
           <button
             className={`studio-tool ${showLeft ? 'active' : ''}`}
             onClick={() => setShowLeft((value) => !value)}
@@ -2656,10 +3579,10 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                         <LockGlyph open={!node.locked} />
                       </button>
                     </div>
-                    )
-                  })}
+                  )
+                })}
                 {page && page.nodes.length === 0 && (
-                  <p className="studio-empty-note">Pick a shape and drag on the artboard to add the first layer.</p>
+                  <p className="studio-empty-note">Pick a tool and draw anywhere on the canvas.</p>
                 )}
               </div>
             </div>
@@ -2688,234 +3611,266 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                 style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
               >
                 <div
-                  ref={artboardRef}
-                  className="design-artboard"
-                  style={{
-                    width: doc.width,
-                    height: doc.height,
-                    background: page.background,
-                  }}
+                  className="design-node-layer"
+                  style={{ position: 'absolute', left: 0, top: 0 }}
                 >
-                  {page.nodes.map((node) => {
-                    // Visibility/lock cascade from ancestors: hiding or locking
-                    // a group affects everything inside it.
-                    let effectiveVisible = node.visible
-                    let effectiveLocked = node.locked
-                    {
-                      let parentId = node.parentId
-                      const guard = new Set<string>()
-                      while (parentId && !guard.has(parentId)) {
-                        guard.add(parentId)
-                        const parent = page.nodes.find((entry) => entry.id === parentId)
-                        if (!parent) break
-                        if (!parent.visible) effectiveVisible = false
-                        if (parent.locked) effectiveLocked = true
-                        parentId = parent.parentId
-                      }
-                    }
+                  {(() => {
+                    // Show all nodes always (like Figma - all frames visible simultaneously)
+                    // Frame navigation is handled via breadcrumb and Escape key
+                    const visibleNodes = page.nodes
                     return (
-                    <div
-                      key={node.id}
-                      data-node-id={node.id}
-                      className={`design-node design-node-${node.type} ${effectiveLocked ? 'is-locked' : ''} ${
-                        node.type === 'group' ? 'is-group' : ''
-                      }`}
-                      style={{ ...nodeStyle(node), display: effectiveVisible ? nodeStyle(node).display : 'none' }}
-                      onPointerDown={(event) => onNodePointerDown(event, node)}
-                      onContextMenu={(event) => {
-                        event.preventDefault()
-                        event.stopPropagation()
-                        const current = docRef.current
-                        if (!current) return
-                        const currentPage = activeDesignPage(current)
-                        const targetId = designRootAncestor(currentPage.nodes, node.id)
-                        if (!selectedRef.current.includes(targetId)) {
-                          setSelected([targetId])
-                          setInspectorTab('design')
-                        }
-                        setContextMenu({ x: event.clientX, y: event.clientY, nodeId: targetId })
-                      }}
-                      onDoubleClick={(event) => {
-                        if (node.type !== 'text') return
-                        event.stopPropagation()
-                        startEditing(node)
-                      }}
-                    >
-                      {node.type === 'image' ? (
-                        node.src ? (
-                          <img
-                            src={node.src}
-                            alt={node.name}
-                            draggable={false}
-                            style={{
-                              width: '100%',
-                              height: '100%',
-                              objectFit: node.objectFit || 'cover',
-                              display: 'block',
-                              borderRadius: 'inherit',
-                              pointerEvents: node.locked ? 'none' : 'auto',
-                              userSelect: 'none',
-                            }}
-                          />
-                        ) : (
-                          <span className="design-image-placeholder">
-                            <Icon name="layout" size={18} /> Image
-                          </span>
-                        )
-                      ) : (
-                        node.text
-                      )}
-                    </div>
-                    )
-                  })}
+                      <>
+                                    {visibleNodes.map((node) => {
+                                // Visibility/lock cascade from ancestors: hiding or locking
+                                // a group affects everything inside it.
+                                let effectiveVisible = node.visible
+                                let effectiveLocked = node.locked
+                                {
+                                  let parentId = node.parentId
+                                  const guard = new Set<string>()
+                                  while (parentId && !guard.has(parentId)) {
+                                    guard.add(parentId)
+                                    const parent = page.nodes.find((entry) => entry.id === parentId)
+                                    if (!parent) break
+                                    if (!parent.visible) effectiveVisible = false
+                                    if (parent.locked) effectiveLocked = true
+                                    parentId = parent.parentId
+                                  }
+                                }
+                                const baseStyle = nodeStyle(node)
+                                const clipPath = clipPathForNode(node, page)
+                                const animation = node.animation && node.animation.type !== 'none' ? node.animation : null
+                                const animationClass = animation
+                                  ? `design-anim design-anim-trigger-${animation.trigger}${
+                                      playingAnimations[node.id] ? ' is-anim-playing' : ''
+                                    }`
+                                  : ''
+                                const style: React.CSSProperties = {
+                                  ...baseStyle,
+                                  ...(clipPath ? { clipPath } : {}),
+                                  display: effectiveVisible ? baseStyle.display : 'none',
+                                }
+                                // Frames define export bounds and clip their nested content.
+                                const isFrame = node.type === 'frame'
+                                const frameStyle: React.CSSProperties = isFrame
+                                  ? {
+                                      overflow: 'hidden',
+                                      borderRadius: node.radius,
+                                      background: node.fill === 'transparent' ? undefined : node.fill,
+                                      border: node.stroke && node.stroke !== 'transparent' && node.strokeWidth > 0
+                                        ? `${node.strokeWidth}px ${strokeLineStyle(node.strokeStyle)} ${node.stroke}`
+                                        : undefined,
+                                      boxShadow: node.shadow
+                                        ? `${node.shadow.x}px ${node.shadow.y}px ${node.shadow.blur}px ${node.shadow.spread}px ${node.shadow.color}`
+                                        : undefined,
+                                    }
+                                  : {}
+                                return (
+                                  <div
+                                    key={node.id}
+                                    data-node-id={node.id}
+                                    className={`design-node design-node-${node.type} ${effectiveLocked ? 'is-locked' : ''} ${
+                                      node.type === 'group' ? 'is-group' : ''
+                                    }${isFrame ? ' design-frame' : ''} ${animationClass}`}
+                                    style={{ ...style, ...frameStyle }}
+                                    onPointerDown={(event) => onNodePointerDown(event, node)}
+                                    onContextMenu={(event) => {
+                                      event.preventDefault()
+                                      event.stopPropagation()
+                                      const current = docRef.current
+                                      if (!current) return
+                                      const currentPage = activeDesignPage(current)
+                                      const targetId = designRootAncestor(currentPage.nodes, node.id)
+                                      if (!selectedRef.current.includes(targetId)) {
+                                        setSelected([targetId])
+                                        setInspectorTab('design')
+                                      }
+                                      setContextMenu({ x: event.clientX, y: event.clientY, nodeId: targetId })
+                                    }}
+                                    onDoubleClick={(event) => {
+                                      if (node.type !== 'text') return
+                                      event.stopPropagation()
+                                      startEditing(node)
+                                    }}
+                                  >
+                                    {node.type === 'image' ? (
+                                      node.src ? (
+                                        <img
+                                          src={node.src}
+                                          alt={node.name}
+                                          draggable={false}
+                                          style={{
+                                            width: '100%',
+                                            height: '100%',
+                                            objectFit: node.objectFit || 'cover',
+                                            display: 'block',
+                                            borderRadius: 'inherit',
+                                            pointerEvents: node.locked ? 'none' : 'auto',
+                                            userSelect: 'none',
+                                          }}
+                                        />
+                                      ) : (
+                                        <span className="design-image-placeholder">
+                                          <Icon name="layout" size={18} /> Image
+                                        </span>
+                                      )
+                                    ) : (
+                                      node.text
+                                    )}
+                                  </div>
+                                )
+                              })}
 
-                  {selectedNodes.map((node) => (
-                    <div
-                      key={`selection-${node.id}`}
-                      className="design-selection"
-                      style={{
-                        left: node.x,
-                        top: node.y,
-                        width: node.width,
-                        height: node.height,
-                        transform: node.rotation ? `rotate(${node.rotation}deg)` : undefined,
-                        borderWidth: Math.max(0.6, 1.2 / zoom),
-                      }}
-                    >
-                      {selectedNodes.length === 1 &&
-                        !node.locked &&
-                        HANDLES.map((handle) => (
-                          <span
-                            key={handle.dir}
-                            data-handle={handle.dir}
-                            className="design-handle"
+                        {selectedNodes.map((node) => (
+                          <div
+                            key={`selection-${node.id}`}
+                            className="design-selection"
                             style={{
-                              left: `${handle.x * 100}%`,
-                              top: `${handle.y * 100}%`,
-                              width: Math.max(5, 9 / zoom),
-                              height: Math.max(5, 9 / zoom),
-                              cursor: handle.cursor,
+                              left: node.x,
+                              top: node.y,
+                              width: node.width,
+                              height: node.height,
+                              transform: node.rotation ? `rotate(${node.rotation}deg)` : undefined,
+                              borderWidth: Math.max(0.6, 1.2 / zoom),
                             }}
-                            onPointerDown={(event) => startResize(event, node, handle.dir)}
-                          />
+                          >
+                            {selectedNodes.length === 1 &&
+                              !node.locked &&
+                              HANDLES.map((handle) => (
+                                <span
+                                  key={handle.dir}
+                                  data-handle={handle.dir}
+                                  className="design-handle"
+                                  style={{
+                                    left: `${handle.x * 100}%`,
+                                    top: `${handle.y * 100}%`,
+                                    width: Math.max(5, 9 / zoom),
+                                    height: Math.max(5, 9 / zoom),
+                                    cursor: handle.cursor,
+                                  }}
+                                  onPointerDown={(event) => startResize(event, node, handle.dir)}
+                                />
+                              ))}
+                            {selectedNodes.length === 1 && !node.locked && (
+                              <>
+                                <span
+                                  className="design-rotate-stem"
+                                  style={{
+                                    height: Math.max(10, 20 / zoom),
+                                    width: Math.max(0.6, 1 / zoom),
+                                    top: -Math.max(10, 20 / zoom),
+                                  }}
+                                />
+                                <span
+                                  data-handle="rotate"
+                                  className="design-rotate-handle"
+                                  title="Drag to rotate (Shift snaps to 15°)"
+                                  style={{
+                                    left: '50%',
+                                    top: -Math.max(14, 28 / zoom),
+                                    width: Math.max(6, 10 / zoom),
+                                    height: Math.max(6, 10 / zoom),
+                                  }}
+                                  onPointerDown={(event) => startRotate(event, node)}
+                                />
+                              </>
+                            )}
+                          </div>
                         ))}
-                      {selectedNodes.length === 1 && !node.locked && (
-                        <>
-                          <span
-                            className="design-rotate-stem"
-                            style={{
-                              height: Math.max(10, 20 / zoom),
-                              width: Math.max(0.6, 1 / zoom),
-                              top: -Math.max(10, 20 / zoom),
-                            }}
-                          />
-                          <span
-                            data-handle="rotate"
-                            className="design-rotate-handle"
-                            title="Drag to rotate (Shift snaps to 15°)"
-                            style={{
-                              left: '50%',
-                              top: -Math.max(14, 28 / zoom),
-                              width: Math.max(6, 10 / zoom),
-                              height: Math.max(6, 10 / zoom),
-                            }}
-                            onPointerDown={(event) => startRotate(event, node)}
-                          />
-                        </>
-                      )}
-                    </div>
-                  ))}
 
-                  {guides.map((guide, index) =>
-                    guide.orientation === 'v' ? (
-                      <div
-                        key={`guide-v-${index}`}
-                        className="design-guide design-guide-v"
-                        style={{
-                          left: guide.position,
-                          top: guide.start,
-                          height: Math.max(1, guide.end - guide.start),
-                          width: Math.max(0.5, 1 / zoom),
-                        }}
-                      />
-                    ) : (
-                      <div
-                        key={`guide-h-${index}`}
-                        className="design-guide design-guide-h"
-                        style={{
-                          top: guide.position,
-                          left: guide.start,
-                          width: Math.max(1, guide.end - guide.start),
-                          height: Math.max(0.5, 1 / zoom),
-                        }}
-                      />
+                        {guides.map((guide, index) =>
+                          guide.orientation === 'v' ? (
+                            <div
+                              key={`guide-v-${index}`}
+                              className="design-guide design-guide-v"
+                              style={{
+                                left: guide.position,
+                                top: guide.start,
+                                height: Math.max(1, guide.end - guide.start),
+                                width: Math.max(0.5, 1 / zoom),
+                              }}
+                            />
+                          ) : (
+                            <div
+                              key={`guide-h-${index}`}
+                              className="design-guide design-guide-h"
+                              style={{
+                                top: guide.position,
+                                left: guide.start,
+                                width: Math.max(1, guide.end - guide.start),
+                                height: Math.max(0.5, 1 / zoom),
+                              }}
+                            />
+                          )
+                        )}
+
+                        {draft && (
+                          <div
+                            className="design-draft"
+                            style={{
+                              left: draft.x,
+                              top: draft.y,
+                              width: draft.width,
+                              height: draft.height,
+                              borderWidth: Math.max(0.5, 1 / zoom),
+                            }}
+                          />
+                        )}
+
+                        {editingNode && (
+                          <textarea
+                            className="design-text-editor"
+                            style={{
+                              left: editingNode.x,
+                              top: editingNode.y,
+                              width: Math.max(60, editingNode.width),
+                              height: Math.max(32, editingNode.height),
+                              fontFamily: editingNode.fontFamily,
+                              fontSize: editingNode.fontSize,
+                              fontWeight: editingNode.fontWeight,
+                              lineHeight: editingNode.lineHeight,
+                              letterSpacing: editingNode.letterSpacing,
+                              color: editingNode.color,
+                              textAlign: editingNode.textAlign,
+                              transform: editingNode.rotation ? `rotate(${editingNode.rotation}deg)` : undefined,
+                            }}
+                            value={editingText}
+                            onChange={(event) => {
+                              setEditingText(event.target.value)
+                              editingTextRef.current = event.target.value
+                            }}
+                            onBlur={() => commitText()}
+                            onKeyDown={(event) => {
+                              if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                                event.preventDefault()
+                                commitText()
+                              }
+                              if (event.key === 'Escape') {
+                                event.preventDefault()
+                                cancelText()
+                              }
+                              event.stopPropagation()
+                            }}
+                            autoFocus
+                            spellCheck={false}
+                          />
+                        )}
+                      </>
                     )
-                  )}
-
-                  {draft && (
+                  })()}
+                  {marquee && (
                     <div
-                      className="design-draft"
+                      className="design-marquee"
                       style={{
-                        left: draft.x,
-                        top: draft.y,
-                        width: draft.width,
-                        height: draft.height,
+                        left: marquee.x,
+                        top: marquee.y,
+                        width: marquee.width,
+                        height: marquee.height,
                         borderWidth: Math.max(0.5, 1 / zoom),
                       }}
                     />
                   )}
-
-                  {editingNode && (
-                    <textarea
-                      className="design-text-editor"
-                      style={{
-                        left: editingNode.x,
-                        top: editingNode.y,
-                        width: Math.max(60, editingNode.width),
-                        height: Math.max(32, editingNode.height),
-                        fontFamily: editingNode.fontFamily,
-                        fontSize: editingNode.fontSize,
-                        fontWeight: editingNode.fontWeight,
-                        lineHeight: editingNode.lineHeight,
-                        letterSpacing: editingNode.letterSpacing,
-                        color: editingNode.color,
-                        textAlign: editingNode.textAlign,
-                        transform: editingNode.rotation ? `rotate(${editingNode.rotation}deg)` : undefined,
-                      }}
-                      value={editingText}
-                      onChange={(event) => {
-                        setEditingText(event.target.value)
-                        editingTextRef.current = event.target.value
-                      }}
-                      onBlur={() => commitText()}
-                      onKeyDown={(event) => {
-                        if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-                          event.preventDefault()
-                          commitText()
-                        }
-                        if (event.key === 'Escape') {
-                          event.preventDefault()
-                          cancelText()
-                        }
-                        event.stopPropagation()
-                      }}
-                      autoFocus
-                      spellCheck={false}
-                    />
-                  )}
                 </div>
-                {marquee && (
-                  <div
-                    className="design-marquee"
-                    style={{
-                      left: marquee.x,
-                      top: marquee.y,
-                      width: marquee.width,
-                      height: marquee.height,
-                      borderWidth: Math.max(0.5, 1 / zoom),
-                    }}
-                  />
-                )}
               </div>
             ) : (
               <div className="studio-canvas-empty">
@@ -2923,7 +3878,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                   <Glyph name="frame" size={28} />
                 </span>
                 <strong>{loading ? 'Opening Studio…' : 'No design open'}</strong>
-                <p>Create a blank artboard or describe a screen to Ariadne in the AI panel.</p>
+                <p>Design anywhere on the canvas, then add frames to define export boundaries.</p>
                 <button className="primary-btn small" onClick={() => void createDocument()}>
                   <Icon name="plus" size={13} /> New design
                 </button>
@@ -3087,6 +4042,22 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                         onChange={(value) => updateSelected({ radius: value })}
                         onCommit={flushInspector}
                       />
+                      <NumberField
+                        label="Blur"
+                        value={selectedNode.blur || 0}
+                        min={0}
+                        max={200}
+                        onChange={(value) => updateSelected({ blur: value })}
+                        onCommit={flushInspector}
+                      />
+                      <NumberField
+                        label="Backdrop"
+                        value={selectedNode.backdropBlur || 0}
+                        min={0}
+                        max={100}
+                        onChange={(value) => updateSelected({ backdropBlur: value })}
+                        onCommit={flushInspector}
+                      />
                     </div>
 
                     <ColorField
@@ -3117,6 +4088,20 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                         onChange={(value) => updateSelected({ opacity: clamp(value / 100, 0, 1) })}
                         onCommit={flushInspector}
                       />
+                      <label className="studio-field compact">
+                        <span>Stroke style</span>
+                        <select
+                          value={strokeLineStyle(selectedNode.strokeStyle)}
+                          onChange={(event) =>
+                            updateSelected({ strokeStyle: event.target.value as DesignStrokeStyle })
+                          }
+                          onBlur={flushInspector}
+                        >
+                          <option value="solid">Solid</option>
+                          <option value="dashed">Dashed</option>
+                          <option value="dotted">Dotted</option>
+                        </select>
+                      </label>
                     </div>
 
                     {selectedNode.type === 'text' && (
@@ -3130,6 +4115,22 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                             onBlur={flushInspector}
                           />
                         </label>
+                        <label className="studio-field">
+                          <span>Font family</span>
+                          <input
+                            list="design-font-families"
+                            value={selectedNode.fontFamily || ''}
+                            onChange={(event) => updateSelected({ fontFamily: event.target.value })}
+                            onBlur={flushInspector}
+                            placeholder="Inter, Segoe UI, sans-serif"
+                            spellCheck={false}
+                          />
+                        </label>
+                        <datalist id="design-font-families">
+                          {FONT_FAMILIES.map((font) => (
+                            <option key={font} value={font} />
+                          ))}
+                        </datalist>
                         <div className="studio-field-grid">
                           <NumberField
                             label="Size"
@@ -3218,23 +4219,185 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                           Replaces the photo with editable layers (background, text, shapes) in place. Undo restores
                           the image. Needs a vision-capable model.
                         </p>
+                        <div className="studio-inspector-divider" />
+                        <div className="studio-panel-head">
+                          <span>AI upscale</span>
+                          <small>
+                            {Math.round(selectedNode.width)}×{Math.round(selectedNode.height)}
+                          </small>
+                        </div>
+                        <div className="studio-segmented" role="group" aria-label="Upscale factor">
+                          {[2, 3, 4].map((factor) => (
+                            <button
+                              key={factor}
+                              className={upscaleScale === factor ? 'active' : ''}
+                              aria-pressed={upscaleScale === factor}
+                              onClick={() => setUpscaleScale(factor)}
+                            >
+                              {factor}×
+                            </button>
+                          ))}
+                        </div>
+                        <label className="studio-check-row">
+                          <input
+                            type="checkbox"
+                            checked={upscaleEnlarge}
+                            onChange={(event) => setUpscaleEnlarge(event.target.checked)}
+                          />
+                          <span>Also enlarge the layer to match</span>
+                        </label>
+                        <button
+                          className="secondary-btn small studio-wide-btn"
+                          disabled={upscaling || !selectedNode.src}
+                          onClick={() => void upscaleImageNode(selectedNode.id, upscaleScale, upscaleEnlarge)}
+                          title="Upscale this image with Lanczos resampling and sharpening"
+                        >
+                          <Glyph name="sparkle" size={13} />{' '}
+                          {upscaling ? 'Upscaling…' : `Upscale image ${upscaleScale}×`}
+                        </button>
                       </>
                     )}
 
-                    <label className="studio-check-row">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(selectedNode.shadow)}
-                        onChange={(event) =>
-                          updateSelected({
-                            shadow: event.target.checked
-                              ? { x: 0, y: 18, blur: 48, spread: -12, color: 'rgba(0,0,0,0.45)' }
-                              : null,
-                          })
-                        }
-                      />
-                      <span>Soft drop shadow</span>
+                    {selectedNode.type === 'frame' && (
+                      <label className="studio-check-row">
+                        <input
+                          type="checkbox"
+                          checked={selectedNode.clipContent !== false}
+                          onChange={(event) => updateSelected({ clipContent: event.target.checked })}
+                          onBlur={flushInspector}
+                        />
+                        <span>Clip content to frame</span>
+                      </label>
+                    )}
+
+                    <label className="studio-field">
+                      <span>Shadow preset</span>
+                      <div className="design-shadow-presets" role="group" aria-label="Shadow presets">
+                        {SHADOW_PRESETS.map((preset) => (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            className={shadowPresetActive(selectedNode.shadow, preset.shadow) ? 'active' : ''}
+                            aria-pressed={shadowPresetActive(selectedNode.shadow, preset.shadow)}
+                            onClick={() => {
+                              updateSelected({ shadow: preset.shadow })
+                              flushInspector()
+                            }}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
                     </label>
+
+                    <div className="studio-inspector-divider" />
+                    <div className="studio-panel-head">
+                      <span>Animation</span>
+                      <small>{selectedNode.animation ? selectedNode.animation.trigger : 'Off'}</small>
+                    </div>
+                    <div className="studio-field-grid">
+                      <label className="studio-field compact">
+                        <span>Effect</span>
+                        <select
+                          value={selectedNode.animation?.type || 'none'}
+                          onChange={(event) => {
+                            const type = event.target.value as DesignAnimationType
+                            updateSelected({ animation: makeAnimation(type, selectedNode.animation) })
+                          }}
+                          onBlur={flushInspector}
+                        >
+                          {ANIMATION_TYPES.map((type) => (
+                            <option key={type} value={type}>
+                              {type === 'none' ? 'None' : type.replace(/-/g, ' ')}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="studio-field compact">
+                        <span>Trigger</span>
+                        <select
+                          value={selectedNode.animation?.trigger || 'load'}
+                          disabled={!selectedNode.animation}
+                          onChange={(event) => {
+                            updateSelected({
+                              animation: patchAnimation(selectedNode, {
+                                trigger: event.target.value as DesignAnimationTrigger,
+                              }),
+                            })
+                          }}
+                          onBlur={flushInspector}
+                        >
+                          {ANIMATION_TRIGGERS.map((trigger) => (
+                            <option key={trigger} value={trigger}>
+                              {trigger}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                    {selectedNode.animation && (
+                      <>
+                        <div className="studio-field-grid">
+                          <NumberField
+                            label="Duration (ms)"
+                            value={selectedNode.animation.duration}
+                            min={100}
+                            max={20000}
+                            step={50}
+                            onChange={(value) =>
+                              updateSelected({ animation: patchAnimation(selectedNode, { duration: value }) })
+                            }
+                            onCommit={flushInspector}
+                          />
+                          <NumberField
+                            label="Delay (ms)"
+                            value={selectedNode.animation.delay}
+                            min={0}
+                            max={10000}
+                            step={50}
+                            onChange={(value) =>
+                              updateSelected({ animation: patchAnimation(selectedNode, { delay: value }) })
+                            }
+                            onCommit={flushInspector}
+                          />
+                        </div>
+                        <div className="studio-field-grid">
+                          <label className="studio-field compact">
+                            <span>Easing</span>
+                            <select
+                              value={selectedNode.animation.easing}
+                              onChange={(event) =>
+                                updateSelected({
+                                  animation: patchAnimation(selectedNode, {
+                                    easing: event.target.value as DesignAnimationEasing,
+                                  }),
+                                })
+                              }
+                              onBlur={flushInspector}
+                            >
+                              {ANIMATION_EASINGS.map((easing) => (
+                                <option key={easing} value={easing}>
+                                  {easing}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="studio-check-row design-loop-row">
+                            <input
+                              type="checkbox"
+                              checked={selectedNode.animation.loop}
+                              onChange={(event) =>
+                                updateSelected({
+                                  animation: patchAnimation(selectedNode, { loop: event.target.checked }),
+                                })
+                              }
+                              onBlur={flushInspector}
+                            />
+                            <span>Loop forever</span>
+                          </label>
+                        </div>
+                      </>
+                    )}
 
                     <div className="studio-inspector-actions">
                       <button
@@ -3271,71 +4434,17 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                 ) : (
                   <>
                     <div className="studio-panel-head">
-                      <span>Artboard</span>
+                      <span>Canvas</span>
                       <small>{page?.name}</small>
                     </div>
-                    <div className="studio-field-grid">
-                      <NumberField
-                        label="Width"
-                        value={doc?.width || 1440}
-                        min={240}
-                        max={6000}
-                        onChange={(value) => {
-                          if (!doc) return
-                          previewNodes([])
-                          setDoc({ ...doc, width: value })
-                        }}
-                        onCommit={() => {
-                          if (!doc) return
-                          const width = clamp(docRef.current?.width || doc.width, 240, 6000)
-                          const height = clamp(docRef.current?.height || doc.height, 240, 6000)
-                          void applyOps([{ op: 'size', width, height }])
-                        }}
-                      />
-                      <NumberField
-                        label="Height"
-                        value={doc?.height || 1024}
-                        min={240}
-                        max={6000}
-                        onChange={(value) => {
-                          if (!doc) return
-                          setDoc({ ...doc, height: value })
-                        }}
-                        onCommit={() => {
-                          if (!doc) return
-                          const width = clamp(docRef.current?.width || doc.width, 240, 6000)
-                          const height = clamp(docRef.current?.height || doc.height, 240, 6000)
-                          void applyOps([{ op: 'size', width, height }])
-                        }}
-                      />
-                    </div>
-                    {page && (
-                      <ColorField
-                        label="Background"
-                        value={page.background}
-                        onChange={(value) => {
-                          if (!docRef.current) return
-                          setDoc((current) => {
-                            if (!current) return current
-                            return {
-                              ...current,
-                              pages: current.pages.map((entry) =>
-                                entry.id === current.activePageId ? { ...entry, background: value } : entry
-                              ),
-                            }
-                          })
-                        }}
-                        onCommit={() => {
-                          const background = page.background
-                          void applyOps([{ op: 'background', background }])
-                        }}
-                      />
-                    )}
                     <div className="studio-empty-note">
-                      Select a layer to edit its geometry and style. Hold <kbd>Space</kbd> to pan, <kbd>Ctrl</kbd> +
-                      wheel to zoom. The agent edits the same layers you see here.
+                      The canvas is unbounded. Frames group and clip layers, and define the areas you export. Hold{' '}
+                      <kbd>Space</kbd> to pan; use <kbd>Ctrl</kbd> + wheel to zoom.
                     </div>
                     <div className="studio-inspector-actions">
+                      <button className="secondary-btn small" onClick={() => void addCanvasFrame('desktop')}>
+                        <Glyph name="frame" size={12} /> New frame
+                      </button>
                       <button className="secondary-btn small" onClick={() => void addPage()}>
                         <Icon name="plus" size={12} /> Add page
                       </button>
@@ -3357,6 +4466,44 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                     <span>Edits land where you point them — no new file per prompt.</span>
                   </div>
                 </div>
+                <div className="studio-inspector-divider" />
+                <div className="studio-panel-head">
+                  <span>Reference images</span>
+                  <small>{referenceImages.length}/4</small>
+                </div>
+                <div className="design-reference-row">
+                  {referenceImages.map((entry) => (
+                    <div key={entry.id} className="design-reference-thumb" title={entry.name}>
+                      <img src={entry.dataUrl} alt={entry.name} draggable={false} />
+                      <button
+                        type="button"
+                        className="studio-mini-btn"
+                        onClick={() =>
+                          setReferenceImages((current) => current.filter((item) => item.id !== entry.id))
+                        }
+                        title={`Remove ${entry.name}`}
+                        aria-label={`Remove reference ${entry.name}`}
+                      >
+                        <Glyph name="close" size={10} />
+                      </button>
+                    </div>
+                  ))}
+                  {referenceImages.length < 4 && (
+                    <button
+                      type="button"
+                      className="design-reference-add"
+                      onClick={() => referenceInputRef.current?.click()}
+                      title="Upload reference images"
+                    >
+                      <Icon name="plus" size={14} />
+                      <span>Add</span>
+                    </button>
+                  )}
+                </div>
+                <p className="studio-hint">
+                  Reference images guide canvas generation, edits and AI drawing when your model supports vision.
+                </p>
+                <div className="studio-inspector-divider" />
                 <div className="studio-segmented design-ai-mode" role="group" aria-label="Where AI applies changes">
                   <button
                     className={aiMode === 'edit' ? 'active' : ''}
@@ -3457,6 +4604,106 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                       ? 'Adds a freshly designed page to this design; your existing pages are untouched.'
                       : 'Creates a separate design in the list. The model returns HTML and Ariadne converts it into frames, text and shapes; with no provider configured, the local layout engine takes over.'}
                 </p>
+                <p className="studio-hint">
+                  Shortcuts: “draw a girl like Columbina on this canvas”, “find pictures of misty mountains”, or
+                  “upscale this image 2×” work right from the prompt box.
+                </p>
+
+                <div className="studio-inspector-divider" />
+                <div className="studio-panel-head">
+                  <span>Draw with AI</span>
+                  <small>Adds an image layer</small>
+                </div>
+                <label className="studio-field">
+                  <span>Describe the image</span>
+                  <textarea
+                    rows={3}
+                    value={imagePrompt}
+                    onChange={(event) => setImagePrompt(event.target.value)}
+                    placeholder="e.g. A serene girl with braided hair like Columbina from Genshin Impact, moonlit, ethereal, detailed vector illustration"
+                  />
+                </label>
+                <div className="studio-segmented" role="group" aria-label="Image shape">
+                  {(['square', 'portrait', 'landscape', 'canvas'] as const).map((preset) => (
+                    <button
+                      key={preset}
+                      className={imagePreset === preset ? 'active' : ''}
+                      aria-pressed={imagePreset === preset}
+                      onClick={() => setImagePreset(preset)}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+                <label className="studio-check-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(selectedFrameId())}
+                    disabled
+                    readOnly
+                  />
+                  <span>
+                    {selectedRef.current.length === 1 ? 'Places inside the selected frame' : 'Places on this page'}
+                  </span>
+                </label>
+                <button
+                  className="primary-btn small studio-wide-btn"
+                  disabled={drawingImage || !imagePrompt.trim()}
+                  onClick={() => void drawWithAi()}
+                >
+                  <Glyph name="sparkle" size={13} /> {drawingImage ? 'Drawing…' : 'Draw image'}
+                </button>
+                <p className="studio-hint">
+                  Ariadne returns an editable PNG/SVG image layer. With no AI provider configured, a themed vector
+                  illustration is generated locally.
+                </p>
+
+                <div className="studio-inspector-divider" />
+                <div className="studio-panel-head">
+                  <span>Find pictures</span>
+                  <small>Openverse · Wikimedia</small>
+                </div>
+                <div className="design-image-search-row">
+                  <input
+                    value={imageQuery}
+                    onChange={(event) => setImageQuery(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault()
+                        void findImages()
+                      }
+                    }}
+                    placeholder="Search free images…"
+                    aria-label="Search images"
+                  />
+                  <button
+                    type="button"
+                    className="secondary-btn small"
+                    disabled={imageSearching || !imageQuery.trim()}
+                    onClick={() => void findImages()}
+                  >
+                    {imageSearching ? 'Searching…' : 'Search'}
+                  </button>
+                </div>
+                {imageResults.length > 0 ? (
+                  <div className="design-image-grid">
+                    {imageResults.map((result) => (
+                      <button
+                        key={result.id}
+                        type="button"
+                        className="design-image-result"
+                        disabled={fetchingImageId === result.id}
+                        onClick={() => void insertImageResult(result)}
+                        title={[result.title, result.creator, result.license].filter(Boolean).join(' · ')}
+                      >
+                        <img src={result.thumbnail || result.url} alt={result.title || 'Image result'} loading="lazy" />
+                        <span>{fetchingImageId === result.id ? 'Adding…' : 'Add to canvas'}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="studio-hint">Search results appear here — click any image to embed it in the design.</p>
+                )}
 
                 <div className="studio-inspector-divider" />
                 <div className="studio-panel-head">
@@ -3664,6 +4911,9 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                   Select all <kbd>Ctrl A</kbd>
                 </button>
                 <span className="design-context-sep" />
+                <button role="menuitem" onClick={() => { setContextMenu(null); void addCanvasFrame('desktop') }}>
+                  New frame
+                </button>
                 <button role="menuitem" onClick={() => { setContextMenu(null); fitToScreen() }}>
                   Fit to screen <kbd>Ctrl 0</kbd>
                 </button>

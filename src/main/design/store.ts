@@ -12,6 +12,8 @@ import {
   applyDesignOperations,
   buildDesignTemplate,
   createDesignDocument,
+  designExportBounds,
+  designNodeIsVisible,
   htmlToDesign,
   sanitizeDesignDocument,
 } from '../../shared/design'
@@ -76,32 +78,8 @@ class DesignStore {
     }
 
     if (this.state.documents.length === 0) {
-      const template = buildDesignTemplate('Ariadne Studio — design at the speed of thought', {
-        width: 1440,
-        height: 1024,
-        kind: 'landing',
-      })
-      const welcome = createDesignDocument('Northstar — product landing', {
-        width: template.width,
-        height: template.height,
-        nodes: template.nodes,
-        background: '#0b0d12',
-        source: 'template',
-      })
-      // Lightweight sample so the canvas is never an empty mystery box.
-      const mobile = buildDesignTemplate('A mobile productivity app called Northstar', {
-        width: 390,
-        height: 844,
-        kind: 'mobile',
-      })
-      const mobileDoc = createDesignDocument('Northstar — mobile app', {
-        width: mobile.width,
-        height: mobile.height,
-        nodes: mobile.nodes,
-        background: '#071018',
-        source: 'template',
-      })
-      this.state = { documents: [welcome, mobileDoc], activeDocumentId: welcome.id }
+      const blank = createDesignDocument('Untitled design', { source: 'blank' })
+      this.state = { documents: [blank], activeDocumentId: blank.id }
       this.persistNow()
     }
   }
@@ -157,12 +135,22 @@ class DesignStore {
     width?: number
     height?: number
     template?: string
+    nodes?: Array<Partial<DesignNode>>
+    background?: string
     source?: DesignDocument['source']
   } = {}): DesignDocument {
     this.ensureLoaded()
     let document: DesignDocument
     if (input.template === 'html-import') {
       document = createDesignDocument(input.title || 'HTML import')
+    } else if (Array.isArray(input.nodes)) {
+      document = createDesignDocument(input.title || 'Untitled design', {
+        width: input.width,
+        height: input.height,
+        nodes: input.nodes,
+        background: input.background,
+        source: input.source || 'template',
+      })
     } else if (input.template) {
       const built = buildDesignTemplate(input.template, {
         width: Number(input.width) || undefined,
@@ -172,13 +160,14 @@ class DesignStore {
         width: built.width,
         height: built.height,
         nodes: built.nodes,
-        background: '#0b0d12',
+        background: input.background || '#0b0d12',
         source: 'template',
       })
     } else {
       document = createDesignDocument(input.title || 'Untitled design', {
         width: input.width,
         height: input.height,
+        background: input.background,
         source: input.source || 'blank',
       })
     }
@@ -324,8 +313,8 @@ class DesignStore {
   async exportDesign(
     documentId: string,
     format: 'png' | 'jpg' | 'pdf' = 'png',
-    options: { scale?: number; pageId?: string } = {}
-  ): Promise<{ path: string; format: 'png' | 'jpg' | 'pdf'; title: string }> {
+    options: { scale?: number; pageId?: string; selectedFrameIds?: string[] } = {}
+  ): Promise<{ path: string; paths?: string[]; format: 'png' | 'jpg' | 'pdf'; title: string }> {
     const document = this.getDocument(documentId)
     if (!document) throw new Error(`Design document ${documentId} not found`)
 
@@ -334,15 +323,74 @@ class DesignStore {
       : document.pages.find((p) => p.id === document.activePageId) || document.pages[0]
     if (!page) throw new Error('No page to export')
 
+    if (options.selectedFrameIds && options.selectedFrameIds.length > 1) {
+      const paths: string[] = []
+      let firstResult: Awaited<ReturnType<DesignStore['exportDesign']>> | null = null
+      for (const id of options.selectedFrameIds) {
+        const result = await this.exportDesign(documentId, format, {
+          ...options,
+          selectedFrameIds: [id],
+        })
+        if (!firstResult) firstResult = result
+        paths.push(result.path)
+      }
+      if (!firstResult) throw new Error('No frames selected for export')
+      return { ...firstResult, paths }
+    }
+
     const downloads = app.getPath('downloads')
-    const baseName = `${document.title.replace(/[^a-z0-9]+/gi, '-').slice(0, 80)}-${Date.now()}`
+    const selectedFrame = options.selectedFrameIds?.length === 1
+      ? page.nodes.find((node) => node.id === options.selectedFrameIds?.[0] && node.type === 'frame')
+      : undefined
+    if (options.selectedFrameIds?.length === 1 && !selectedFrame) {
+      throw new Error(`Selected frame ${options.selectedFrameIds[0]} was not found on the active page`)
+    }
+    const frameSuffix = selectedFrame
+      ? `-${selectedFrame.name.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').slice(0, 40) || 'frame'}`
+      : ''
+    const uniqueSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    const baseName = `${document.title.replace(/[^a-z0-9]+/gi, '-').slice(0, 80)}${frameSuffix}-${uniqueSuffix}`
     const ext = format === 'pdf' ? 'pdf' : format
     const filePath = path.join(downloads, `${baseName}.${ext}`)
 
     const scale = Math.max(1, Math.min(4, Number(options.scale) || 2))
-    const widthPx = Math.max(1, Math.round(document.width * scale))
-    const heightPx = Math.max(1, Math.round(document.height * scale))
-    const html = buildDesignExportHtml(document, page, scale)
+    let bounds: { x: number; y: number; width: number; height: number }
+    let exportPage = page
+    if (options.selectedFrameIds && options.selectedFrameIds.length > 0) {
+      bounds = designExportBounds(page, options.selectedFrameIds)
+      const selectedFrames = options.selectedFrameIds.map((id) => {
+        const frame = page.nodes.find((node) => node.id === id && node.type === 'frame')
+        if (!frame) throw new Error(`Selected frame ${id} was not found on the active page`)
+        return frame
+      })
+      const includedIds = new Set<string>()
+      const addSubtree = (nodeId: string) => {
+        const node = page.nodes.find((n) => n.id === nodeId)
+        if (!node || includedIds.has(node.id)) return
+        includedIds.add(node.id)
+        for (const child of page.nodes.filter((entry) => entry.parentId === node.id)) addSubtree(child.id)
+      }
+      for (const frame of selectedFrames) {
+        addSubtree(frame.id)
+        let parentId = frame.parentId
+        const seen = new Set<string>()
+        while (parentId && !seen.has(parentId)) {
+          seen.add(parentId)
+          const parent = page.nodes.find((node) => node.id === parentId)
+          if (!parent) break
+          if (parent.type === 'frame') includedIds.add(parent.id)
+          parentId = parent.parentId
+        }
+      }
+      const filteredNodes = page.nodes.filter((n) => includedIds.has(n.id))
+      exportPage = { ...page, nodes: filteredNodes }
+    } else {
+      bounds = designExportBounds(page)
+    }
+
+    const widthPx = Math.max(1, Math.round(bounds.width * scale))
+    const heightPx = Math.max(1, Math.round(bounds.height * scale))
+    const html = buildDesignExportHtml(exportPage, scale, bounds)
     const tempPath = path.join(this.getDir(), `export-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.html`)
     fs.writeFileSync(tempPath, html, 'utf-8')
 
@@ -351,6 +399,8 @@ class DesignStore {
       width: widthPx,
       height: heightPx,
       useContentSize: true,
+      transparent: true,
+      backgroundColor: '#00000000',
       webPreferences: {
         sandbox: true,
         contextIsolation: true,
@@ -376,8 +426,8 @@ class DesignStore {
         const pdf = await win.webContents.printToPDF({
           printBackground: true,
           pageSize: {
-            width: Math.max(1, document.width / 96),
-            height: Math.max(1, document.height / 96),
+            width: Math.max(1, bounds.width / 96),
+            height: Math.max(1, bounds.height / 96),
           },
           margins: { top: 0, bottom: 0, left: 0, right: 0 },
           generateTaggedPDF: false,
@@ -412,11 +462,14 @@ function safeImageSrc(src: string | undefined): string {
 }
 
 /** Build a self-contained HTML page that renders a design page for export. */
-function buildDesignExportHtml(document: DesignDocument, page: DesignPage, scale: number): string {
-  const background = safeCssValue(page.background, '#101116')
+function buildDesignExportHtml(
+  page: DesignPage,
+  scale: number,
+  bounds: { x: number; y: number; width: number; height: number }
+): string {
   const layersHtml = page.nodes
-    .filter((node) => node.visible && node.opacity > 0)
-    .map((node) => `<div class="node-wrap" style="${nodeToCss(node)}">${nodeContent(node)}</div>`)
+    .filter((node) => designNodeIsVisible(node, page))
+    .map((node) => `<div class="node-wrap" style="${nodeToCss(node, page, bounds)}">${nodeContent(node)}</div>`)
     .join('')
 
   return `<!DOCTYPE html>
@@ -425,15 +478,15 @@ function buildDesignExportHtml(document: DesignDocument, page: DesignPage, scale
 <meta charset="utf-8">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { width: ${document.width * scale}px; height: ${document.height * scale}px; overflow: hidden; background: ${background}; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
-  .design-export { position: relative; width: ${document.width}px; height: ${document.height}px; transform: scale(${scale}); transform-origin: top left; background: ${background}; }
+  html, body { width: ${bounds.width * scale}px; height: ${bounds.height * scale}px; overflow: hidden; background: transparent; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+  .design-export { position: relative; width: ${bounds.width}px; height: ${bounds.height}px; transform: scale(${scale}); transform-origin: top left; background: transparent; }
   .node-wrap { position: absolute; box-sizing: border-box; }
   .node { position: absolute; inset: 0; width: 100%; height: 100%; box-sizing: border-box; }
   .node-text { white-space: pre-wrap; word-break: break-word; overflow: hidden; }
   .node-image { width: 100%; height: 100%; display: block; }
-  @page { size: ${document.width}px ${document.height}px; margin: 0; }
+  @page { size: ${bounds.width}px ${bounds.height}px; margin: 0; }
   @media print {
-    html, body { width: ${document.width}px; height: ${document.height}px; }
+    html, body { width: ${bounds.width}px; height: ${bounds.height}px; }
     .design-export { transform: none; }
   }
 </style>
@@ -444,10 +497,54 @@ function buildDesignExportHtml(document: DesignDocument, page: DesignPage, scale
 </html>`
 }
 
-function nodeToCss(node: DesignNode): string {
+function strokeCss(node: DesignNode): string {
+  const style = node.strokeStyle === 'dashed' ? 'dashed' : node.strokeStyle === 'dotted' ? 'dotted' : 'solid'
+  return `${node.strokeWidth}px ${style} ${safeCssValue(node.stroke, 'transparent')}`
+}
+
+function clipCssForNode(node: DesignNode, page: DesignPage): string {
+  let parentId = node.parentId
+  const guard = new Set<string>()
+  let clip: { x: number; y: number; width: number; height: number; radius: number } | null = null
+  while (parentId && !guard.has(parentId)) {
+    guard.add(parentId)
+    const parent = page.nodes.find((entry) => entry.id === parentId)
+    if (!parent) break
+    if (parent.type === 'frame' && parent.clipContent !== false) {
+      if (!clip) {
+        clip = { x: parent.x, y: parent.y, width: parent.width, height: parent.height, radius: Math.max(0, parent.radius) }
+      } else {
+        const x = Math.max(clip.x, parent.x)
+        const y = Math.max(clip.y, parent.y)
+        const right = Math.min(clip.x + clip.width, parent.x + parent.width)
+        const bottom = Math.min(clip.y + clip.height, parent.y + parent.height)
+        clip = {
+          x,
+          y,
+          width: Math.max(1, right - x),
+          height: Math.max(1, bottom - y),
+          radius: Math.min(clip.radius, Math.max(0, parent.radius)),
+        }
+      }
+    }
+    parentId = parent.parentId
+  }
+  if (!clip) return ''
+  const top = Math.max(0, clip.y - node.y)
+  const left = Math.max(0, clip.x - node.x)
+  const right = Math.max(0, node.x + node.width - (clip.x + clip.width))
+  const bottom = Math.max(0, node.y + node.height - (clip.y + clip.height))
+  return `inset(${top}px ${right}px ${bottom}px ${left}px round ${clip.radius}px)`
+}
+
+function nodeToCss(
+  node: DesignNode,
+  page?: DesignPage,
+  origin: { x: number; y: number } = { x: 0, y: 0 }
+): string {
   const parts = [
-    `left: ${node.x}px`,
-    `top: ${node.y}px`,
+    `left: ${node.x - origin.x}px`,
+    `top: ${node.y - origin.y}px`,
     `width: ${node.width}px`,
     `height: ${node.height}px`,
   ]
@@ -459,13 +556,24 @@ function nodeToCss(node: DesignNode): string {
     )
   }
   if (node.radius > 0) parts.push(`border-radius: ${node.radius}px`)
+  if (node.blur && node.blur > 0) parts.push(`filter: blur(${Math.min(200, node.blur)}px)`)
+  if (node.backdropBlur && node.backdropBlur > 0) {
+    parts.push(
+      `-webkit-backdrop-filter: blur(${Math.min(100, node.backdropBlur)}px)`,
+      `backdrop-filter: blur(${Math.min(100, node.backdropBlur)}px)`
+    )
+  }
+  if (page) {
+    const clip = clipCssForNode(node, page)
+    if (clip) parts.push(`clip-path: ${clip}`)
+  }
   return parts.join('; ')
 }
 
 function nodeContent(node: DesignNode): string {
   const border =
     node.stroke && node.stroke !== 'transparent' && node.strokeWidth > 0
-      ? `border: ${node.strokeWidth}px solid ${safeCssValue(node.stroke, 'transparent')};`
+      ? `border: ${strokeCss(node)};`
       : ''
   const radius = node.radius > 0 ? `border-radius: ${node.radius}px;` : ''
   switch (node.type) {

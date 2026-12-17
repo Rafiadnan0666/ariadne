@@ -251,6 +251,16 @@ declare global {
         getDetachedContext: () => Promise<{ tab: TabDTO | null; isPrivate: boolean }>
         openDetachedTab: (tabId: string) => Promise<void>
         openDetachedSettings: () => Promise<void>
+        // Chat history persistence
+        listChatSessions: () => Promise<any[]>
+        getChatSessionState: () => Promise<any>
+        getChatSession: (sessionId: string) => Promise<any>
+        createChatSession: (input?: any) => Promise<any>
+        saveChatSession: (session: any) => Promise<any>
+        deleteChatSession: (sessionId: string) => Promise<any>
+        setActiveChatSession: (sessionId: string | null) => Promise<any>
+        renameChatSession: (sessionId: string, title: string) => Promise<any>
+        saveAttachment: (payload: { name?: string; type?: string; dataBase64: string }) => Promise<{ path: string; size: number }>
       }
       memory: {
         getConfig: () => Promise<any>
@@ -383,7 +393,7 @@ declare global {
         duplicate: (documentId: string) => Promise<import('../shared/design').DesignDocument | null>
         generate: (
           prompt: string,
-          options?: { title?: string; width?: number; height?: number }
+          options?: { title?: string; width?: number; height?: number; referenceImages?: string[] }
         ) => Promise<{
           document: import('../shared/design').DesignDocument
           engine: 'ai' | 'local'
@@ -395,6 +405,7 @@ declare global {
           width?: number
           height?: number
           pageName?: string
+          referenceImages?: string[]
         }) => Promise<{
           document: import('../shared/design').DesignDocument
           engine: 'ai' | 'local'
@@ -405,6 +416,7 @@ declare global {
           instruction: string
           targetNodeIds?: string[]
           pageId?: string
+          referenceImages?: string[]
         }) => Promise<{
           document: import('../shared/design').DesignDocument
           engine: 'ai'
@@ -416,6 +428,55 @@ declare global {
           created: number
         }>
         saveImage: (payload: { dataUrl: string; title?: string }) => Promise<{ canceled: boolean; path?: string }>
+        exportDesign: (payload: { documentId: string; format: 'png' | 'jpg' | 'pdf'; scale?: number; selectedFrameIds?: string[] }) => Promise<{ canceled: boolean; path?: string; paths?: string[]; title?: string }>
+        imageGenerate: (payload: {
+          prompt: string
+          width?: number
+          height?: number
+          style?: string
+          referenceImages?: string[]
+          title?: string
+        }) => Promise<{
+          dataUrl: string
+          width: number
+          height: number
+          engine: 'ai' | 'local'
+          note?: string
+        }>
+        imageSearch: (payload: { query: string; count?: number }) => Promise<{
+          results: Array<{
+            id: string
+            title: string
+            url: string
+            thumbnail: string
+            width?: number
+            height?: number
+            creator?: string
+            license?: string
+            source?: string
+            pageUrl?: string
+          }>
+        }>
+        imageFetch: (payload: { url: string; name?: string }) => Promise<{
+          dataUrl: string
+          width: number
+          height: number
+          name: string
+          mime?: string
+        }>
+        imageUpscale: (payload: {
+          dataUrl?: string
+          src?: string
+          scale?: number
+          sharpen?: boolean
+          denoise?: boolean
+        }) => Promise<{
+          dataUrl: string
+          width: number
+          height: number
+          scale: number
+          note?: string
+        }>
         onUpdated: (callback: (state: import('../shared/design').DesignState) => void) => () => void
       }
       docs: {
@@ -439,6 +500,10 @@ declare global {
         delete: (documentId: string) => Promise<import('../shared/docs').DocsState>
         duplicate: (documentId: string) => Promise<import('../shared/docs').DocDocument | null>
         import: () => Promise<{
+          canceled: boolean
+          document?: import('../shared/docs').DocDocument
+        }>
+        importBuffer: (payload: { name: string; dataBase64: string }) => Promise<{
           canceled: boolean
           document?: import('../shared/docs').DocDocument
         }>

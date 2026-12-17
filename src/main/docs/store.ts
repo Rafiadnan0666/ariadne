@@ -17,7 +17,7 @@ import {
   markdownToDocBlocks,
   sanitizeDocDocument,
 } from '../../shared/docs'
-import { extractDocxTemplate, readDocx, writeDocModel } from './docx-io'
+import { extractDocxTemplate, readDocx, readDocxBuffer, writeDocModel } from './docx-io'
 
 function deepClone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
@@ -376,6 +376,40 @@ class DocsStore {
     this.state.activeDocumentId = imported.id
     this.changed()
     return deepClone(imported)
+  }
+
+  /** Import an uploaded/dropped file buffer as a Word, Markdown or plain-text document. */
+  importFileBuffer(name: string, data: Buffer): DocDocument {
+    this.ensureLoaded()
+    const safeName = path.basename(String(name || 'Upload'))
+    const ext = path.extname(safeName).toLowerCase()
+    const base = path.basename(safeName, ext) || 'Untitled document'
+    if (ext === '.docx') {
+      const imported = readDocxBuffer(data, { name: safeName })
+      imported.id = `doc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+      imported.title = imported.title || base
+      imported.originalPath = undefined
+      this.state.documents.unshift(imported)
+      this.state.activeDocumentId = imported.id
+      this.changed()
+      return deepClone(imported)
+    }
+    if (ext === '.txt' || ext === '.md' || ext === '.markdown') {
+      const text = data.toString('utf-8').replace(/^\uFEFF/, '')
+      return this.createDocument({ title: base, markdown: text, source: 'blank' })
+    }
+    throw new Error('Unsupported file type. Upload a DOCX, TXT, MD or Markdown file.')
+  }
+
+  /** Path-based import for the file picker; supports DOCX, Markdown and text. */
+  importFile(filePath: string): DocDocument {
+    this.ensureLoaded()
+    const ext = path.extname(filePath).toLowerCase()
+    if (ext === '.docx') return this.importDocx(filePath)
+    if (ext === '.txt' || ext === '.md' || ext === '.markdown') {
+      return this.importFileBuffer(path.basename(filePath), fs.readFileSync(filePath))
+    }
+    throw new Error('Unsupported file type. Choose a DOCX, TXT, MD or Markdown file.')
   }
 
   exportTo(documentId: string, targetPath: string): string {

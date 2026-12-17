@@ -16,6 +16,12 @@ import {
   ToolCall,
 } from './types';
 import { ProviderAdapter, StreamCallback, BaseProvider } from './provider';
+import {
+  cleanAssistantText,
+  createStreamGuard,
+  GARBAGE_REPLY_FALLBACK,
+  trimRepetition,
+} from './output-guard';
 import { createProvider, PROVIDER_TYPES, getDefaultConfig } from './providers';
 import { storeCredential, getCredential, deleteCredential, listCredentials, maskApiKey } from './credentials';
 import * as path from 'path';
@@ -682,12 +688,33 @@ export class ProviderRegistry {
     };
 
     try {
-      return await this.executeWithRetry(provider, request, provider.config, model, startTime);
+      const response = await this.executeWithRetry(provider, request, provider.config, model, startTime);
+      return this.sanitizeResponse(response);
     } catch (error) {
-      return this.handleErrorAndFallback(error, request, modelId, startTime);
+      const fallback = await this.handleErrorAndFallback(error, request, modelId, startTime);
+      return this.sanitizeResponse(fallback);
     } finally {
       this.activeRequestContext = null;
     }
+  }
+
+  /**
+   * Strip decode loops and garbage-only completions (`}`) from a plain chat
+   * response before it reaches the UI. Tool-call messages are left untouched.
+   */
+  private sanitizeResponse(response: ChatCompletionResponse): ChatCompletionResponse {
+    let changed = false;
+    const choices = response.choices.map((choice) => {
+      if (choice.message.toolCalls && choice.message.toolCalls.length > 0) return choice;
+      if (typeof choice.message.content !== 'string') return choice;
+      const raw = choice.message.content;
+      const trimmed = trimRepetition(raw).trim();
+      const cleaned = trimmed ? cleanAssistantText(trimmed, GARBAGE_REPLY_FALLBACK) : raw;
+      if (cleaned === raw) return choice;
+      changed = true;
+      return { ...choice, message: { ...choice.message, content: cleaned } };
+    });
+    return changed ? { ...response, choices } : response;
   }
 
   async chatCompletionStream(
@@ -711,10 +738,33 @@ export class ProviderRegistry {
       startTime,
     };
 
+    const guard = createStreamGuard();
     try {
       await provider.chatCompletionStream(request, (chunk) => {
         if (chunk.usage) accumulatedUsage = chunk.usage;
         if (chunk.choices[0]?.finishReason) finishReason = chunk.choices[0].finishReason;
+        // Strip repetition loops from streamed content. Non-content deltas
+        // (role, tool calls, usage) pass through untouched.
+        const content = chunk.choices?.[0]?.delta?.content;
+        if (typeof content === 'string' && content.length > 0) {
+          const safe = guard.push(content);
+          if (safe !== content) {
+            if (!safe) return; // whole delta was part of a loop
+            const choice = chunk.choices[0];
+            const nextChunk: ChatCompletionChunk = {
+              ...chunk,
+              choices: [
+                {
+                  ...choice,
+                  delta: { ...choice.delta, content: safe },
+                },
+                ...chunk.choices.slice(1),
+              ],
+            };
+            onChunk(nextChunk);
+            return;
+          }
+        }
         onChunk(chunk);
       });
 
@@ -1100,6 +1150,11 @@ AVAILABLE TOOLS — USE EXACT PARAMETER NAMES:
 - design_apply({ "documentId": "...", "operations": [{ "op": "add", "node": { "type": "text", "text": "Hello", "x": 80, "y": 80, "width": 420, "height": 60, "fontSize": 40, "color": "#ffffff" } }] }) — add/move/style layers
 - design_from_html({ "html": "<section style=...>...</section>", "title": "..." }) — convert HTML into editable layers
 - design_export({ "documentId": "...", "format": "png" | "jpg" | "pdf" | "pptx" }) — export the design to Downloads
+- design_draw({ "prompt": "a serene moonlit portrait in a detailed vector illustration style", "width": 1024, "height": 1024, "documentId": "...", "frameId": "...", "referenceImages": ["data:image/... or https://..."] }) — AI-draw a new image and add it as an image layer on the design
+- image_search({ "query": "misty mountains at sunrise", "count": 8 }) — search Creative-Commons pictures (Openverse/Wikimedia); returns compact metadata with URLs
+- image_fetch({ "url": "https://...", "name": "Misty mountains", "documentId": "...", "frameId": "..." }) — download a found image and embed it on the design canvas
+- image_upscale({ "nodeId": "image-node-id", "documentId": "...", "scale": 2, "enlargeLayer": true }) — upscale an image layer (or remote/data URL via imageUrl/dataUrl)
+- social_post({ "platform": "x" | "linkedin" | "facebook" | "reddit" | "mastodon" | "bluesky" | "threads", "text": "caption", "designDocumentId": "...", "imageUrl": "...", "imagePath": "..." }) — post to a platform where the user is already signed in in Ariadne (requires approval; never ask for or type credentials)
 - docs_list({}) — list editable Word documents
 - docs_read({ "documentId": "..." }) — read blocks and outline
 - docs_create({ "title": "...", "markdown": "# Heading\\n...", "citations": [{ "title": "...", "url": "..." }], "templateDocumentId": "..." }) — create a real editable document; optionally reuse an existing document's uploaded Word template
@@ -1143,7 +1198,7 @@ WORKSPACE (editable by user and by you)
 STUDIO DESIGN AND DOCUMENTS
 - The user can see Ariadne Studio at //ariadne/design and Documents at //ariadne/docs. Both are editable in place and your edits appear immediately.
 - For design requests ("make a dashboard", "turn this page into a design", "change the hero colour"), work on real layers. First call design_list. If a design exists, edit the active design by default: call design_read with its id, then design_apply/design_from_html with that same documentId. Create a new design ONLY when the user explicitly asks for a new/ separate design or no design exists. Never create a page for each prompt.
-- Use design_apply with a batch of operations. Place text and shapes on an artboard with x/y/width/height in px. Use frames for cards, text nodes for copy, rect/ellipse for decoration, image nodes for images. Keep a 1440px desktop artboard unless the user wants mobile. Preserve existing layers/content unless the user asks for a replacement.
+- Use design_apply with a batch of operations. The canvas is unbounded; x/y/width/height use canvas-space px. Use frames to group/clip related layers and define export bounds, text nodes for copy, rect/ellipse for decoration, and image nodes for images. Preserve existing layers/content unless the user asks for a replacement.
 - For writing tasks ("write a report", "draft a letter", "make a proposal"), create only when asked for a new document or no document exists. Otherwise call docs_list, docs_read on the active document, then docs_edit that document in place. Preserve existing prose/formatting, apply focused edits, don't replace the entire document for a small change. Export only when asked, with docs_export.
 - You may work in Studio without any web page. These tools are local and work even when the current tab is a new tab.
 
@@ -1164,6 +1219,9 @@ RULES
 10. RESEARCH DEPTH: never stop after one page for a research, comparison, news, paper or "find out about" task. Use research() or open_tabs() to gather at least 3 independent sources before synthesising. One page is only acceptable for a narrow lookup or when the user asked about the current page.
 11. When the answer depends on facts, cite the source title/URL or the [[cite:id]] token. Prefer primary sources and independent outlets.
 12. Keep final answers concise but complete. For papers, the workspace document is the deliverable; the chat message is a short summary.
+13. Never repeat the same sentence, paragraph, form value or action. Write each field, paragraph or email once, then move on. If your output contains only stray punctuation or symbols, stop and write a complete answer instead.
+14. When the user asks you to draw, generate a picture, or design an image, use design_draw; when they ask to find or fetch pictures, use image_search and image_fetch; to enlarge a selected image, use image_upscale. Reference images attached by the user are listed in the request context.
+15. To post or upload a design on the user's behalf, use social_post only after the user explicitly confirms the platform and caption; the user must already be signed in to that site in Ariadne.
 
 ${researchContext ? `LIVE RESEARCH WORKSPACE\n${researchContext}\n` : ''}
 ${studioContext ? `STUDIO DOCUMENTS (editable by the user and by you)\n${studioContext}\n` : ''}
@@ -1248,10 +1306,14 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     };
 
     const finalize = (content: string, finishReason = 'stop'): ChatCompletionResponse => {
+      const safeContent =
+        content === stoppedMessage || content === timeoutMessage
+          ? content
+          : cleanAssistantText(content, GARBAGE_REPLY_FALLBACK);
       return {
         id: `agent-${Date.now()}`,
         model: modelId,
-        choices: [{ index: 0, message: { role: 'assistant', content }, finishReason }],
+        choices: [{ index: 0, message: { role: 'assistant', content: safeContent }, finishReason }],
         usage: accumulatedUsage,
       };
     };
@@ -1439,11 +1501,17 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         })
       );
 
+      if (typeof message.content === 'string') {
+        message.content = trimRepetition(message.content);
+      }
       const visibleText = asText(message.content).trim();
       if (visibleText) {
-        lastAssistantText = visibleText;
-        if (toolCalls.length > 0) {
-          onStep({ type: 'plan', content: visibleText.slice(0, 600) });
+        // Never store a punctuation-only fragment (e.g. "}") as the last
+        // assistant text; it would later be shown as the final answer.
+        const cleanedVisible = cleanAssistantText(visibleText, '');
+        if (cleanedVisible) lastAssistantText = cleanedVisible;
+        if (toolCalls.length > 0 && cleanedVisible) {
+          onStep({ type: 'plan', content: cleanedVisible.slice(0, 600) });
         }
       }
 
@@ -1555,7 +1623,23 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         continue;
       }
 
-      const finalText = asText(message.content).trim();
+      const finalText = trimRepetition(asText(message.content)).trim();
+      if (!finalText || !cleanAssistantText(finalText, '')) {
+        if (emptyResponseRetries < 2) {
+          emptyResponseRetries++;
+          messages.push({
+            role: 'user',
+            content:
+              'Your previous response was empty or an unusable fragment. Either call a tool that moves the task forward or write the complete final answer for the user now.',
+          });
+          onStep({ type: 'observe', content: 'Unusable model response; asking for the final answer once more.' });
+          continue;
+        }
+        return finalize(
+          lastAssistantText ||
+            (finalText ? GARBAGE_REPLY_FALLBACK : 'The model returned an empty response instead of an action or an answer. Try again, or switch to a model with tool calling.')
+        );
+      }
       const requestedAction = [...messages].reverse().find((entry) => entry.role === 'user')?.content;
       const requestText = typeof requestedAction === 'string' ? requestedAction : '';
       const requestedToolAction = /\b(research|find|search|look up|open|gather|verify|check|browse|navigate|click|type|fill|select|submit|scroll|screenshot|export)\b/i.test(requestText);
@@ -1661,6 +1745,7 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         );
       }
 
+      if (typeof message.content === 'string') message.content = trimRepetition(message.content).trim();
       return {
         id: response.id,
         model: modelId,

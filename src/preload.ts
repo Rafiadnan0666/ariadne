@@ -256,6 +256,17 @@ const ai = {
   resumeAgentSession: (sessionId: string) => invoke<any>('ai:agent:session:resume', sessionId),
   deleteAgentSession: (sessionId: string) => invoke<any>('ai:agent:session:delete', sessionId),
   detectModelCapabilities: () => invoke<any>('ai:models:detect-capabilities'),
+  // Chat history persistence
+  listChatSessions: () => invoke<any[]>('ai:chat:session:list'),
+  getChatSessionState: () => invoke<any>('ai:chat:session:state'),
+  getChatSession: (sessionId: string) => invoke<any>('ai:chat:session:get', sessionId),
+  createChatSession: (input?: any) => invoke<any>('ai:chat:session:create', input || {}),
+  saveChatSession: (session: any) => invoke<any>('ai:chat:session:save', session),
+  deleteChatSession: (sessionId: string) => invoke<any>('ai:chat:session:delete', sessionId),
+  setActiveChatSession: (sessionId: string | null) => invoke<any>('ai:chat:session:set-active', sessionId),
+  renameChatSession: (sessionId: string, title: string) => invoke<any>('ai:chat:session:rename', sessionId, title),
+  saveAttachment: (payload: { name?: string; type?: string; dataBase64: string }) =>
+    invoke<{ path: string; size: number }>('ai:chat:attachment:save', payload),
 }
 
 const memory = {
@@ -340,14 +351,37 @@ const design = {
   rename: (documentId: string, title: string) => invoke<any>('design:rename', documentId, title),
   delete: (documentId: string) => invoke<any>('design:delete', documentId),
   duplicate: (documentId: string) => invoke<any>('design:duplicate', documentId),
-  generate: (prompt: string, options?: { title?: string; width?: number; height?: number }) =>
+  generate: (prompt: string, options?: { title?: string; width?: number; height?: number; referenceImages?: string[] }) =>
     invoke<any>('design:generate', prompt, options),
-  generatePage: (payload: { documentId: string; prompt: string; width?: number; height?: number; pageName?: string }) =>
-    invoke<any>('design:generate-page', payload),
-  revise: (payload: { documentId: string; instruction: string; targetNodeIds?: string[]; pageId?: string }) =>
-    invoke<any>('design:revise', payload),
+  generatePage: (payload: {
+    documentId: string
+    prompt: string
+    width?: number
+    height?: number
+    pageName?: string
+    referenceImages?: string[]
+  }) => invoke<any>('design:generate-page', payload),
+  revise: (payload: {
+    documentId: string
+    instruction: string
+    targetNodeIds?: string[]
+    pageId?: string
+    referenceImages?: string[]
+  }) => invoke<any>('design:revise', payload),
   breakdown: (payload: { documentId: string; nodeId: string }) => invoke<any>('design:breakdown', payload),
   saveImage: (payload: { dataUrl: string; title?: string }) => invoke<any>('design:save-image', payload),
+  imageGenerate: (payload: {
+    prompt: string
+    width?: number
+    height?: number
+    style?: string
+    referenceImages?: string[]
+    title?: string
+  }) => invoke<any>('design:image:generate', payload),
+  imageSearch: (payload: { query: string; count?: number }) => invoke<any>('design:image:search', payload),
+  imageFetch: (payload: { url: string; name?: string }) => invoke<any>('design:image:fetch', payload),
+  imageUpscale: (payload: { dataUrl?: string; src?: string; scale?: number; sharpen?: boolean; denoise?: boolean }) =>
+    invoke<any>('design:image:upscale', payload),
   onUpdated: (callback: (state: any) => void) => on('design:updated', callback),
 }
 
@@ -361,6 +395,7 @@ const docs = {
   delete: (documentId: string) => invoke<any>('docs:delete', documentId),
   duplicate: (documentId: string) => invoke<any>('docs:duplicate', documentId),
   import: () => invoke<any>('docs:import'),
+  importBuffer: (payload: { name: string; dataBase64: string }) => invoke<any>('docs:import-buffer', payload),
   importTemplate: (documentId?: string) => invoke<any>('docs:import-template', documentId),
   export: (payload: { documentId?: string; title?: string }) => invoke<any>('docs:export', payload),
   mirrorPath: (documentId: string) => invoke<string | null>('docs:mirror-path', documentId),

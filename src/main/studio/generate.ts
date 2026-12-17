@@ -9,6 +9,7 @@ import {
   breakdownToNodes,
   buildDesignTemplate,
   extractJsonValue,
+  htmlToDesign,
 } from '../../shared/design'
 import {
   DocBlock,
@@ -27,6 +28,17 @@ function modelForStudio(): string | null {
   const slot = registry.getModelSlot('fastBrowsing') || registry.getModelSlot('research') || registry.getModelSlot('coding')
   if (slot) return slot
   return registry.getAllModels()[0]?.id || null
+}
+
+function modelSupportsVision(modelId: string): boolean {
+  const registry = aiSystem.getRegistry()
+  return Boolean(registry.getAllModels().find((model) => model.id === modelId)?.capabilities?.supportsVision)
+}
+
+function cleanReferenceImages(input: unknown): string[] {
+  return (Array.isArray(input) ? input : [])
+    .filter((value): value is string => typeof value === 'string' && /^(data:image\/|https?:\/\/)/i.test(value))
+    .slice(0, 3)
 }
 
 function extractHtml(content: string): string {
@@ -60,24 +72,42 @@ Return HTML only.`
 const DOCS_SYSTEM = `You are the document engine inside Ariadne Documents, a Word-compatible editor.
 Write the requested document in Markdown. Use # / ## / ### headings, paragraphs, bullet lists, numbered lists, > quotes and pipe tables where useful. Write finished, specific prose with real structure — never a plan or an outline of what you would write. Do not wrap the entire answer in a code fence.`
 
-export async function generateDesign(
+interface GeneratedDesignContent {
+  nodes: Array<Partial<DesignNode>>
+  width: number
+  height: number
+  background: string
+  engine: 'ai' | 'local'
+  note?: string
+}
+
+/** Produce editable design nodes without materializing a store document. */
+async function generateDesignContent(
   prompt: string,
-  options: { width?: number; height?: number; title?: string } = {}
-): Promise<{ document: DesignDocument; engine: 'ai' | 'local'; note?: string }> {
+  options: { width?: number; height?: number; title?: string; referenceImages?: string[] } = {}
+): Promise<GeneratedDesignContent> {
   const cleanPrompt = String(prompt || '').trim() || 'A modern product landing page'
   const modelId = modelForStudio()
   if (modelId) {
     try {
+      const references = cleanReferenceImages(options.referenceImages)
+      const textPrompt = `${cleanPrompt}\n\nCanvas width: ${options.width || 1440}px. ${
+        options.width && options.width < 600 ? 'This is a mobile screen.' : 'Use a desktop composition.'
+      } Include a complete navigation, hero and at least two content sections.${
+        references.length > 0 ? '\nReference images are attached — borrow their palette, mood and composition.' : ''
+      }`
+      const userContent =
+        references.length > 0 && modelSupportsVision(modelId)
+          ? [
+              { type: 'text' as const, text: textPrompt },
+              ...references.map((url) => ({ type: 'image_url' as const, image_url: { url, detail: 'low' as const } })),
+            ]
+          : [{ type: 'text' as const, text: textPrompt }]
       const response = await aiSystem.getRegistry().chatCompletion({
         model: modelId,
         messages: [
           { role: 'system', content: DESIGN_SYSTEM },
-          {
-            role: 'user',
-            content: `${cleanPrompt}\n\nCanvas width: ${options.width || 1440}px. ${
-              options.width && options.width < 600 ? 'This is a mobile screen.' : 'Use a desktop composition.'
-            } Include a complete navigation, hero and at least two content sections.`,
-          },
+          { role: 'user', content: userContent as never },
         ],
         temperature: 0.75,
         maxTokens: 5000,
@@ -85,42 +115,58 @@ export async function generateDesign(
       })
       const html = extractHtml(String(response.choices[0]?.message?.content || ''))
       if (html.length > 80 && /[<][a-z]/i.test(html)) {
-        const document = designStore.createFromHtml(html, options.title || cleanPrompt.slice(0, 70), {
+        const converted = htmlToDesign(html, {
           width: options.width,
           height: options.height,
+          title: options.title || cleanPrompt.slice(0, 70),
         })
-        return { document, engine: 'ai' }
+        return {
+          nodes: converted.document.pages[0]?.nodes || [],
+          width: converted.document.width,
+          height: converted.document.height,
+          background: converted.document.pages[0]?.background || '#101116',
+          engine: 'ai',
+        }
       }
       throw new Error('The model did not return usable HTML')
     } catch (error) {
       const built = buildDesignTemplate(cleanPrompt, { width: options.width, height: options.height })
-      const document = designStore.createDocument({
-        title: options.title || cleanPrompt.slice(0, 70),
+      return {
+        nodes: built.nodes,
         width: built.width,
         height: built.height,
-        template: cleanPrompt,
-        source: 'template',
-      })
-      return {
-        document,
+        background: '#0b0d12',
         engine: 'local',
         note: `The model could not design this time, so the local layout engine built the canvas. ${error instanceof Error ? error.message : String(error)}`,
       }
     }
   }
   const built = buildDesignTemplate(cleanPrompt, { width: options.width, height: options.height })
-  const document = designStore.createDocument({
-    title: options.title || cleanPrompt.slice(0, 70),
+  return {
+    nodes: built.nodes,
     width: built.width,
     height: built.height,
-    template: cleanPrompt,
-    source: 'template',
-  })
-  return {
-    document,
+    background: '#0b0d12',
     engine: 'local',
     note: 'No AI model is configured, so Ariadne used its local design engine. Add a provider in Settings → AI for generated layouts.',
   }
+}
+
+export async function generateDesign(
+  prompt: string,
+  options: { width?: number; height?: number; title?: string; referenceImages?: string[] } = {}
+): Promise<{ document: DesignDocument; engine: 'ai' | 'local'; note?: string }> {
+  const cleanPrompt = String(prompt || '').trim() || 'A modern product landing page'
+  const content = await generateDesignContent(cleanPrompt, options)
+  const document = designStore.createDocument({
+    title: options.title || cleanPrompt.slice(0, 70),
+    width: content.width,
+    height: content.height,
+    nodes: content.nodes,
+    background: content.background,
+    source: content.engine === 'ai' ? 'ai' : 'template',
+  })
+  return { document, engine: content.engine, note: content.note }
 }
 
 export type DocsGenerateMode = 'new' | 'edit'
@@ -374,9 +420,15 @@ function summarizeNode(node: DesignNode): Record<string, unknown> {
     fill: node.fill,
     stroke: node.stroke,
     strokeWidth: node.strokeWidth,
+    strokeStyle: node.strokeStyle,
     radius: Math.round(node.radius),
     opacity: node.opacity,
   }
+  if (node.blur) summary.blur = node.blur
+  if (node.backdropBlur) summary.backdropBlur = node.backdropBlur
+  if (node.type === 'frame') summary.clipContent = node.clipContent !== false
+  if (node.animation) summary.animation = node.animation
+  if (node.shadow) summary.shadow = node.shadow
   if (node.text) summary.text = node.text.slice(0, 300)
   if (node.type === 'text') {
     summary.fontSize = node.fontSize
@@ -384,7 +436,8 @@ function summarizeNode(node: DesignNode): Record<string, unknown> {
     summary.color = node.color
     summary.textAlign = node.textAlign
   }
-  if (node.type === 'image') summary.src = node.src && node.src.startsWith('data:') ? '[embedded image]' : node.src
+  if (node.src && node.src.startsWith('data:')) summary.src = '[embedded image]'
+  if (node.src && !node.src.startsWith('data:')) summary.src = node.src
   return summary
 }
 
@@ -394,7 +447,7 @@ Allowed operations:
 {"op":"add","node":{"type":"rect|text|ellipse|line","name":"...","x":0,"y":0,"width":10,"height":10,"fill":"#hex","radius":8}}
 {"op":"delete","id":"<existing id>"}
 {"op":"background","background":"#hex"}
-Patch fields you may use: x,y,width,height,rotation,fill,stroke,strokeWidth,radius,opacity,text,fontSize,fontWeight,color,textAlign,lineHeight,letterSpacing,shadow {"x":0,"y":8,"blur":24,"spread":0,"color":"rgba(0,0,0,0.35)"} or null.
+Patch fields you may use: x,y,width,height,rotation,fill,stroke,strokeWidth,strokeStyle("solid"|"dashed"|"dotted"),radius,opacity,blur,backdropBlur,clipContent,text,fontSize,fontWeight,fontFamily,color,textAlign,lineHeight,letterSpacing,shadow {"x":0,"y":8,"blur":24,"spread":0,"color":"rgba(0,0,0,0.35)"} or null, animation {"type":"fade-in|slide-up|slide-down|slide-left|slide-right|zoom-in|pop|float|pulse|spin|blink","duration":600,"delay":0,"easing":"ease|ease-in|ease-out|ease-in-out|linear","loop":false,"trigger":"load|hover|click"} or null, src (only http/https URLs, never data:).
 Rules: only update/delete ids that exist; keep coordinates inside the page; preserve everything not mentioned; prefer small, safe patches.`
 
 /**
@@ -405,7 +458,8 @@ export async function reviseDesign(
   documentId: string,
   instruction: string,
   targetNodeIds: string[] = [],
-  pageId?: string
+  pageId?: string,
+  referenceImages: string[] = []
 ): Promise<{ document: DesignDocument; engine: 'ai'; applied: number }> {
   const document = designStore.getDocument(documentId)
   if (!document) throw new Error('Design not found')
@@ -421,13 +475,22 @@ export async function reviseDesign(
     selected: (targets.length > 0 ? targets : []).map(summarizeNode),
     allLayers: page.nodes.map((node) => ({ id: node.id, type: node.type, name: node.name })),
   }
+  const references = cleanReferenceImages(referenceImages)
+  const modelId = modelForStudio()
+  const textPrompt = `Instruction: ${cleanInstruction}\n\nCanvas context:\n${JSON.stringify(context, null, 1).slice(0, 12000)}${
+    references.length > 0 ? '\nReference images are attached — borrow their palette, mood and styling.' : ''
+  }`
+  const userContent =
+    references.length > 0 && modelId && modelSupportsVision(modelId)
+      ? [
+          { type: 'text' as const, text: textPrompt },
+          ...references.map((url) => ({ type: 'image_url' as const, image_url: { url, detail: 'low' as const } })),
+        ]
+      : textPrompt
   const reply = await studioChat(
     [
       { role: 'system', content: REVISE_SYSTEM },
-      {
-        role: 'user',
-        content: `Instruction: ${cleanInstruction}\n\nCanvas context:\n${JSON.stringify(context, null, 1).slice(0, 12000)}`,
-      },
+      { role: 'user', content: userContent as never },
     ],
     3000,
     0.5
@@ -464,32 +527,31 @@ export async function reviseDesign(
 export async function generateDesignPageInPlace(
   documentId: string,
   prompt: string,
-  options: { width?: number; height?: number; pageName?: string } = {}
+  options: { width?: number; height?: number; pageName?: string; referenceImages?: string[] } = {}
 ): Promise<{ document: DesignDocument; engine: 'ai' | 'local'; pageId: string }> {
   const current = designStore.getDocument(documentId)
   if (!current) throw new Error('Design not found')
-  const generated = await generateDesign(prompt, { width: options.width, height: options.height })
-  const sourcePage = activeDesignPage(generated.document)
-  const tempDocumentId = generated.document.id
+  const content = await generateDesignContent(prompt, {
+    width: options.width,
+    height: options.height,
+    referenceImages: options.referenceImages,
+  })
   const withPage = designStore.applyOperations(documentId, [
-    { op: 'add-page', name: options.pageName || String(prompt || 'New page').slice(0, 60), background: sourcePage.background },
+    {
+      op: 'add-page',
+      name: options.pageName || String(prompt || 'New page').slice(0, 60),
+      background: content.background,
+    },
   ])
   if (!withPage) throw new Error('Could not create the new page')
   const pageId = withPage.activePageId
-  const ops: DesignOperation[] = sourcePage.nodes.map((node) => ({
+  const ops: DesignOperation[] = content.nodes.map((node) => ({
     op: 'add' as const,
     node: { ...node, id: undefined, parentId: null },
   }))
   if (ops.length > 0) designStore.applyOperations(documentId, ops)
-  // generateDesign materialized a standalone document to build the page;
-  // remove that temp copy so the designs list doesn't gain a stray entry
-  // per generated page, and restore this design as the active one.
-  if (tempDocumentId !== documentId) {
-    designStore.deleteDocument(tempDocumentId)
-    designStore.setActiveDocument(documentId)
-  }
   const updated = designStore.getDocument(documentId) || withPage
-  return { document: updated, engine: generated.engine, pageId }
+  return { document: updated, engine: content.engine, pageId }
 }
 
 const BREAKDOWN_SYSTEM = `You break an image down into editable design layers, like a designer tracing it in Figma. Look at the image and return ONLY JSON (no prose, no fence):

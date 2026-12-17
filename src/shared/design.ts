@@ -23,6 +23,75 @@ export interface DesignShadow {
   color: string
 }
 
+export type DesignAnimationType =
+  | 'none'
+  | 'fade-in'
+  | 'slide-up'
+  | 'slide-down'
+  | 'slide-left'
+  | 'slide-right'
+  | 'zoom-in'
+  | 'pop'
+  | 'float'
+  | 'pulse'
+  | 'spin'
+  | 'blink'
+
+export type DesignAnimationTrigger = 'load' | 'hover' | 'click'
+export type DesignAnimationEasing = 'ease' | 'ease-in' | 'ease-out' | 'ease-in-out' | 'linear'
+export type DesignStrokeStyle = 'solid' | 'dashed' | 'dotted'
+
+export interface DesignAnimation {
+  type: DesignAnimationType
+  /** Milliseconds, 100–20000. */
+  duration: number
+  delay: number
+  easing: DesignAnimationEasing
+  loop: boolean
+  trigger: DesignAnimationTrigger
+}
+
+const ANIMATION_TYPES: DesignAnimationType[] = [
+  'none',
+  'fade-in',
+  'slide-up',
+  'slide-down',
+  'slide-left',
+  'slide-right',
+  'zoom-in',
+  'pop',
+  'float',
+  'pulse',
+  'spin',
+  'blink',
+]
+const ANIMATION_EASINGS: DesignAnimationEasing[] = ['ease', 'ease-in', 'ease-out', 'ease-in-out', 'linear']
+const ANIMATION_TRIGGERS: DesignAnimationTrigger[] = ['load', 'hover', 'click']
+
+export function sanitizeDesignAnimation(input: unknown): DesignAnimation | null {
+  if (!input || typeof input !== 'object') return null
+  const raw = input as Record<string, unknown>
+  const type = ANIMATION_TYPES.includes(raw.type as DesignAnimationType)
+    ? (raw.type as DesignAnimationType)
+    : 'fade-in'
+  if (type === 'none' && raw.type === 'none') return null
+  const easing = ANIMATION_EASINGS.includes(raw.easing as DesignAnimationEasing)
+    ? (raw.easing as DesignAnimationEasing)
+    : 'ease'
+  const trigger = ANIMATION_TRIGGERS.includes(raw.trigger as DesignAnimationTrigger)
+    ? (raw.trigger as DesignAnimationTrigger)
+    : 'load'
+  const loopDefault = type === 'float' || type === 'pulse' || type === 'spin' || type === 'blink'
+  return {
+    type,
+    duration: clamp(Math.round(Number(raw.duration) || 600), 100, 20000),
+    delay: clamp(Math.round(Number(raw.delay) || 0), 0, 10000),
+    easing,
+    loop: raw.loop === undefined ? loopDefault : raw.loop === true,
+    trigger,
+  }
+}
+
 export interface DesignNode {
   id: string
   type: DesignNodeType
@@ -36,7 +105,15 @@ export interface DesignNode {
   fill: string
   stroke: string
   strokeWidth: number
+  strokeStyle?: DesignStrokeStyle
   radius: number
+  /** CSS-style layer blur in px. */
+  blur?: number
+  /** Backdrop blur in px (frosted glass). */
+  backdropBlur?: number
+  /** Frame nodes clip their descendants to the frame when true (default). */
+  clipContent?: boolean
+  animation?: DesignAnimation | null
   visible: boolean
   locked: boolean
   parentId: string | null
@@ -106,6 +183,20 @@ export interface DesignRect {
   height: number
 }
 
+export function designViewportPoint(
+  clientX: number,
+  clientY: number,
+  viewport: { left: number; top: number },
+  pan: { x: number; y: number },
+  zoom: number
+): { x: number; y: number } {
+  const scale = Number.isFinite(zoom) && zoom > 0 ? zoom : 1
+  return {
+    x: (clientX - viewport.left - pan.x) / scale,
+    y: (clientY - viewport.top - pan.y) / scale,
+  }
+}
+
 export interface DesignGuide {
   orientation: 'v' | 'h'
   /** World coordinate of the guide line. */
@@ -155,7 +246,12 @@ export function createDesignNode(input: Partial<DesignNode> = {}): DesignNode {
     fill: input.fill === undefined ? fallbackFill : String(input.fill),
     stroke: input.stroke === undefined ? 'transparent' : String(input.stroke),
     strokeWidth: Number(input.strokeWidth) || 0,
+    strokeStyle: input.strokeStyle === 'dashed' || input.strokeStyle === 'dotted' ? input.strokeStyle : 'solid',
     radius: clamp(Number(input.radius) || 0, 0, 10000),
+    blur: clamp(Number(input.blur) || 0, 0, 200),
+    backdropBlur: clamp(Number(input.backdropBlur) || 0, 0, 100),
+    clipContent: type === 'frame' ? input.clipContent !== false : false,
+    animation: sanitizeDesignAnimation(input.animation),
     visible: input.visible !== false,
     locked: input.locked === true,
     parentId: input.parentId || null,
@@ -238,7 +334,7 @@ export function designDescendantIds(nodes: Array<Pick<DesignNode, 'id' | 'parent
 }
 
 /** Top-level group ancestor of a node, or the node itself when it is not grouped. */
-export function designRootAncestor(nodes: Array<Pick<DesignNode, 'id' | 'parentId'>>, id: string): string {
+export function designRootAncestor(nodes: Array<Pick<DesignNode, 'id' | 'parentId' | 'type'>>, id: string): string {
   const byId = new Map(nodes.map((node) => [node.id, node]))
   let current = id
   const guard = new Set<string>()
@@ -247,7 +343,7 @@ export function designRootAncestor(nodes: Array<Pick<DesignNode, 'id' | 'parentI
     const node = byId.get(current)
     if (!node?.parentId) break
     const parent = byId.get(node.parentId)
-    if (!parent) break
+    if (!parent || parent.type !== 'group') break
     current = parent.id
   }
   return current
@@ -268,37 +364,79 @@ export function designBounds(nodes: Array<Pick<DesignNode, 'x' | 'y' | 'width' |
   return { x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) }
 }
 
+export function designNodeIsVisible(node: DesignNode, page: DesignPage): boolean {
+  if (!node.visible || node.opacity <= 0) return false
+  let parentId = node.parentId
+  const guard = new Set<string>()
+  while (parentId && !guard.has(parentId)) {
+    guard.add(parentId)
+    const parent = page.nodes.find((entry) => entry.id === parentId)
+    if (!parent) break
+    if (!parent.visible) return false
+    parentId = parent.parentId
+  }
+  return true
+}
+
+export function designExportBounds(page: DesignPage, frameIds?: string[]): DesignRect {
+  if (frameIds && frameIds.length > 0) {
+    const frames = frameIds.map((id) => {
+        const frame = page.nodes.find((node) => node.id === id && node.type === 'frame')
+        if (!frame) throw new Error(`Selected frame ${id} was not found on the active page`)
+        return frame
+      })
+    return designBounds(frames)
+  }
+
+  const visibleBounds = page.nodes
+    .filter((node) => designNodeIsVisible(node, page))
+    .map((node) => {
+      let x = node.x
+      let y = node.y
+      let right = node.x + node.width
+      let bottom = node.y + node.height
+      let parentId = node.parentId
+      const guard = new Set<string>()
+      while (parentId && !guard.has(parentId)) {
+        guard.add(parentId)
+        const parent = page.nodes.find((entry) => entry.id === parentId)
+        if (!parent) break
+        if (parent.type === 'frame' && parent.clipContent !== false) {
+          x = Math.max(x, parent.x)
+          y = Math.max(y, parent.y)
+          right = Math.min(right, parent.x + parent.width)
+          bottom = Math.min(bottom, parent.y + parent.height)
+        }
+        parentId = parent.parentId
+      }
+      return { x, y, width: Math.max(0, right - x), height: Math.max(0, bottom - y) }
+    })
+    .filter((bounds) => bounds.width > 0 && bounds.height > 0)
+  return visibleBounds.length > 0 ? designBounds(visibleBounds) : { x: 0, y: 0, width: 1, height: 1 }
+}
+
 /**
- * Snap a moving rect to artboard and sibling edges/centres. Returns the
+ * Snap a moving rect to sibling edges/centres. Returns the
  * adjusted top-left plus alignment guides in world coordinates.
  */
 export function snapDesignRect(
   rect: DesignRect,
   targets: Array<DesignRect & { id?: string }>,
-  artboard: { width: number; height: number },
   threshold = 6
 ): { x: number; y: number; guides: DesignGuide[] } {
-  const xCandidates: Array<{ offset: number; position: number }> = [
-    { offset: 0, position: 0 },
-    { offset: rect.width / 2, position: artboard.width / 2 },
-    { offset: rect.width, position: artboard.width },
-  ]
-  const yCandidates: Array<{ offset: number; position: number }> = [
-    { offset: 0, position: 0 },
-    { offset: rect.height / 2, position: artboard.height / 2 },
-    { offset: rect.height, position: artboard.height },
-  ]
+  const xCandidates: Array<{ offset: number; position: number }> = []
+  const yCandidates: Array<{ offset: number; position: number }> = []
   for (const target of targets) {
-    xCandidates.push(
-      { offset: 0, position: target.x },
-      { offset: rect.width / 2, position: target.x + target.width / 2 },
-      { offset: rect.width, position: target.x + target.width }
-    )
-    yCandidates.push(
-      { offset: 0, position: target.y },
-      { offset: rect.height / 2, position: target.y + target.height / 2 },
-      { offset: rect.height, position: target.y + target.height }
-    )
+    const movingX = [0, rect.width / 2, rect.width]
+    const targetX = [target.x, target.x + target.width / 2, target.x + target.width]
+    const movingY = [0, rect.height / 2, rect.height]
+    const targetY = [target.y, target.y + target.height / 2, target.y + target.height]
+    for (const offset of movingX) {
+      for (const position of targetX) xCandidates.push({ offset, position })
+    }
+    for (const offset of movingY) {
+      for (const position of targetY) yCandidates.push({ offset, position })
+    }
   }
   let bestX: { delta: number; position: number } | null = null
   for (const candidate of xCandidates) {
@@ -322,17 +460,14 @@ export function snapDesignRect(
       (target) =>
         Math.abs(target.x - bestX!.position) < 0.5 ||
         Math.abs(target.x + target.width / 2 - bestX!.position) < 0.5 ||
-        Math.abs(target.x + target.width - bestX!.position) < 0.5 ||
-        bestX!.position === 0 ||
-        bestX!.position === artboard.width ||
-        bestX!.position === artboard.width / 2
+        Math.abs(target.x + target.width - bestX!.position) < 0.5
     )
     const ys = touching.flatMap((target) => [target.y, target.y + target.height])
     guides.push({
       orientation: 'v',
       position: bestX.position,
-      start: ys.length ? Math.min(y, ...ys) : 0,
-      end: ys.length ? Math.max(y + rect.height, ...ys) : artboard.height,
+      start: ys.length ? Math.min(y, ...ys) : y,
+      end: ys.length ? Math.max(y + rect.height, ...ys) : y + rect.height,
       source: 'snap',
     })
   }
@@ -341,17 +476,14 @@ export function snapDesignRect(
       (target) =>
         Math.abs(target.y - bestY!.position) < 0.5 ||
         Math.abs(target.y + target.height / 2 - bestY!.position) < 0.5 ||
-        Math.abs(target.y + target.height - bestY!.position) < 0.5 ||
-        bestY!.position === 0 ||
-        bestY!.position === artboard.height ||
-        bestY!.position === artboard.height / 2
+        Math.abs(target.y + target.height - bestY!.position) < 0.5
     )
     const xs = touching.flatMap((target) => [target.x, target.x + target.width])
     guides.push({
       orientation: 'h',
       position: bestY.position,
-      start: xs.length ? Math.min(x, ...xs) : 0,
-      end: xs.length ? Math.max(x + rect.width, ...xs) : artboard.width,
+      start: xs.length ? Math.min(x, ...xs) : x,
+      end: xs.length ? Math.max(x + rect.width, ...xs) : x + rect.width,
       source: 'snap',
     })
   }
@@ -866,6 +998,24 @@ function node(
   return { type, x, y, width, height, ...extra }
 }
 
+function templateFrameNodes(
+  nodes: Array<Partial<DesignNode>>,
+  width: number,
+  height: number
+): Array<Partial<DesignNode>> {
+  const frameId = designUid('frame')
+  const background = nodes[0]?.fill || '#ffffff'
+  return [
+    node('frame', 0, 0, width, height, {
+      id: frameId,
+      name: 'Frame',
+      fill: background,
+      clipContent: true,
+    }),
+    ...nodes.slice(1).map((child) => ({ ...child, parentId: frameId })),
+  ]
+}
+
 function textNode(
   x: number,
   y: number,
@@ -893,9 +1043,10 @@ function textNode(
  * otherwise fall back to a neutral template name.
  */
 function brandName(prompt: string): string {
+  const FALLBACK = 'Your Brand'
   const clean = (value: string) => {
     const trimmed = value.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9._-]+$/g, '').slice(0, 18)
-    if (!trimmed) return 'Northstar'
+    if (!trimmed) return FALLBACK
     return /^[a-z]/.test(trimmed) ? trimmed.replace(/^./, (letter) => letter.toUpperCase()) : trimmed
   }
   const text = String(prompt || '')
@@ -912,6 +1063,11 @@ function brandName(prompt: string): string {
     'colour', 'color', 'mode', 'startup', 'company', 'brand', 'business', 'local', 'canvas',
     'tool', 'called', 'named', 'simple', 'beautiful', 'responsive', 'fresh', 'bold', 'new',
     'your', 'their', 'our', 'my', 'this', 'that', 'it', 'is', 'are', 'like', 'using',
+    'local', 'daily', 'habit', 'habits', 'banking', 'bank', 'independent', 'climate', 'finance',
+    'fitness', 'health', 'travel', 'music', 'coffee', 'food', 'shop', 'store', 'online', 'web',
+    'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'plans', 'plan',
+    'features', 'feature', 'reviews', 'testimonials', 'faq', 'contact', 'home', 'about', 'footer',
+    'header', 'hero', 'section', 'sections', 'menu', 'buttons', 'cards',
   ])
   const words = text.replace(/[^A-Za-z0-9\s-]/g, ' ').split(/\s+/).filter(Boolean)
   const proper = words.find(
@@ -921,7 +1077,7 @@ function brandName(prompt: string): string {
   const forIndex = words.findIndex((word) => word.toLowerCase() === 'for')
   const pool = forIndex >= 0 ? words.slice(forIndex + 1) : words
   const candidate = pool.find((word) => word.length >= 2 && !stop.has(word.toLowerCase()))
-  if (!candidate) return 'Northstar'
+  if (!candidate) return FALLBACK
   return clean(candidate)
 }
 
@@ -948,7 +1104,7 @@ export function buildDesignTemplate(
   if (kind === 'mobile') {
     // Lay out a 390×844 phone screen, then scale/centre it on the requested
     // canvas. That keeps Mobile crisp and also puts a proper phone mock-up on
-    // a Desktop artboard when the prompt asks for an app screen.
+    // a larger canvas when the prompt asks for an app screen.
     const baseW = 390
     const baseH = 844
     const scale = Math.min(1, width / baseW, height / baseH)
@@ -981,7 +1137,7 @@ export function buildDesignTemplate(
       mNode('text', x, y, w, h, { fill: 'transparent', lineHeight: 1.25, ...extra, text, fontSize: size, color })
     const pad = 24
     nodes.push(
-      node('rect', 0, 0, width, height, { name: 'Artboard background', fill: palette.bg }),
+      node('rect', 0, 0, width, height, { name: 'Frame background', fill: palette.bg }),
       mNode('rect', 0, 0, baseW, baseH, { name: 'Phone background', fill: palette.bg }),
       mNode('rect', 18, 16, baseW - 36, baseH - 32, {
         name: 'Screen',
@@ -1038,13 +1194,13 @@ export function buildDesignTemplate(
         })
       )
     )
-    return { nodes, width, height, text: 'mobile app screen', kind }
+    return { nodes: templateFrameNodes(nodes, width, height), width, height, text: 'mobile app screen', kind }
   }
 
   const pad = width >= 1200 ? 80 : Math.max(40, Math.round(width * 0.052))
   const navHeight = 84
   nodes.push(
-    node('rect', 0, 0, width, height, { name: 'Artboard background', fill: palette.bg }),
+    node('rect', 0, 0, width, height, { name: 'Frame background', fill: palette.bg }),
     node('rect', 0, 0, width, navHeight, { name: 'Navigation', fill: palette.bg, opacity: 0.9 })
   )
 
@@ -1189,7 +1345,7 @@ export function buildDesignTemplate(
         }
       )
     )
-    return { nodes, width, height, text: 'analytics dashboard', kind }
+    return { nodes: templateFrameNodes(nodes, width, height), width, height, text: 'analytics dashboard', kind }
   }
 
   // Marketing navigation shared by pricing, portfolio and landing templates.
@@ -1262,7 +1418,7 @@ export function buildDesignTemplate(
         })
       )
     })
-    return { nodes, width, height, text: 'pricing page', kind }
+    return { nodes: templateFrameNodes(nodes, width, height), width, height, text: 'pricing page', kind }
   }
 
   if (kind === 'portfolio') {
@@ -1331,7 +1487,7 @@ export function buildDesignTemplate(
         })
       )
     })
-    return { nodes, width, height, text: 'portfolio page', kind }
+    return { nodes: templateFrameNodes(nodes, width, height), width, height, text: 'portfolio page', kind }
   }
 
   // Default: editorial product landing page.
@@ -1467,7 +1623,7 @@ export function buildDesignTemplate(
     textNode(pad, height - 54, 360, 20, `${brand} Studio`, 12, palette.muted),
     textNode(width - pad - 320, height - 54, 320, 20, 'Made with Ariadne', 12, palette.muted, { textAlign: 'right' })
   )
-  return { nodes, width, height, text: 'product landing page', kind }
+  return { nodes: templateFrameNodes(nodes, width, height), width, height, text: 'product landing page', kind }
 }
 
 /* ------------------------------------------------------------------ */

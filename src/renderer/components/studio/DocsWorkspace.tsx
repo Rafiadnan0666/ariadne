@@ -231,6 +231,19 @@ function readImageFile(file: File): Promise<{ src: string; width: number; height
   })
 }
 
+function readFileBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`))
+    reader.onload = () => {
+      const result = String(reader.result || '')
+      const comma = result.indexOf(',')
+      resolve(comma >= 0 ? result.slice(comma + 1) : result)
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
 interface EditableProps {
   block: DocBlock
   className: string
@@ -451,6 +464,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   // document, 'new' drafts a fresh document. Editing is the default — a
   // prompt must never silently spawn a new file when a document is open.
   const [aiMode, setAiMode] = useState<'block' | 'edit' | 'new'>('edit')
+  const [docDropActive, setDocDropActive] = useState(false)
   const [improveFor, setImproveFor] = useState<string | null>(null)
   const [improveText, setImproveText] = useState('')
   const [improveBusy, setImproveBusy] = useState(false)
@@ -472,6 +486,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   const dropTargetRef = useRef<{ id: string; position: 'before' | 'after' } | null>(null)
   const imageInputRef = useRef<HTMLInputElement | null>(null)
   const imageTargetRef = useRef<string | null>(null)
+  const importInputRef = useRef<HTMLInputElement | null>(null)
   const patchQueueRef = useRef<Map<string, Partial<DocBlock>>>(new Map())
   const patchTimerRef = useRef<number | null>(null)
 
@@ -925,6 +940,50 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     }
   }, [flushTyping, notify])
 
+  const pickDocumentImport = useCallback(() => {
+    const input = importInputRef.current
+    if (input) {
+      input.value = ''
+      input.click()
+    }
+  }, [])
+
+  const handleDocumentFiles = useCallback(
+    async (files: File[] | FileList | null) => {
+      const list = Array.from(files || [])
+      const uploadable = list.filter((file) => /\.(docx|txt|md|markdown)$/i.test(file.name))
+      if (uploadable.length === 0) {
+        if (list.length > 0) notify('Drop a DOCX, TXT, MD or Markdown file to import it.', 'warning')
+        return
+      }
+      try {
+        await flushTyping()
+        setBusy('import')
+        let imported = 0
+        for (const file of uploadable.slice(0, 5)) {
+          if (file.size > 60 * 1024 * 1024) {
+            notify(`"${file.name}" is over 60 MB and was skipped.`, 'warning')
+            continue
+          }
+          const dataBase64 = await readFileBase64(file)
+          const result = await window.electronAPI.docs.importBuffer({ name: file.name, dataBase64 })
+          if (result?.document) {
+            setDoc(result.document)
+            setSelectedId(null)
+            imported += 1
+            notify(`Imported "${result.document.title}"`, 'success')
+          }
+        }
+        if (imported === 0 && uploadable.length > 0) notify('No documents were imported.', 'info')
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+      } finally {
+        setBusy(null)
+      }
+    },
+    [flushTyping, notify]
+  )
+
   const exportDocument = useCallback(async () => {
     if (!docRef.current) return
     try {
@@ -1038,6 +1097,21 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   const insertImage = useCallback(async () => {
     pickImage()
   }, [pickImage])
+
+  const handleDroppedFiles = useCallback(
+    (files: File[] | FileList | null) => {
+      const list = Array.from(files || [])
+      if (list.length === 0) return
+      const documents = list.filter((file) => /\.(docx|txt|md|markdown)$/i.test(file.name))
+      const images = list.filter((file) => /^image\//i.test(file.type))
+      if (documents.length > 0) void handleDocumentFiles(documents)
+      if (images.length > 0) void handleImageFiles(images)
+      if (documents.length === 0 && images.length === 0) {
+        notify('Drop images or DOCX, TXT, MD / Markdown files onto the page.', 'warning')
+      }
+    },
+    [handleDocumentFiles, handleImageFiles, notify]
+  )
 
   const setImageSource = useCallback(
     async (block: DocBlock) => {
@@ -1904,8 +1978,21 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
             <span className="docs-tool-glyph">Aa</span>
           </button>
           <span className="studio-toolbar-divider" />
-          <button className="studio-tool" onClick={() => void importDocument()} title="Import a .docx file" disabled={busy === 'import'}>
+          <button
+            className="studio-tool"
+            onClick={() => void importDocument()}
+            title="Open a document (.docx, .txt, .md)"
+            disabled={busy === 'import'}
+          >
             <Icon name="download" size={15} />
+          </button>
+          <button
+            className="studio-tool"
+            onClick={pickDocumentImport}
+            title="Upload a document (.docx, .txt, .md)"
+            disabled={busy === 'import'}
+          >
+            <Icon name="paperclip" size={15} />
           </button>
           {doc?.originalPath && (
             <button
@@ -2119,7 +2206,25 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
               </button>
             </div>
           )}
-          <div className="docs-scroll">
+          <div
+            className={`docs-scroll ${docDropActive ? 'is-file-drag' : ''}`}
+            onDragOver={(event) => {
+              if (event.dataTransfer.types.includes('Files')) {
+                event.preventDefault()
+                if (!dragStateRef.current) setDocDropActive(true)
+              }
+            }}
+            onDragLeave={(event) => {
+              if (event.currentTarget === event.target) setDocDropActive(false)
+            }}
+            onDrop={(event) => {
+              if (event.dataTransfer.files && event.dataTransfer.files.length > 0) {
+                event.preventDefault()
+                setDocDropActive(false)
+                handleDroppedFiles(event.dataTransfer.files)
+              }
+            }}
+          >
             {doc ? (
               <div
                 className="docs-page"
@@ -2132,13 +2237,17 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                   } as React.CSSProperties
                 }
                 onDragOver={(event) => {
-                  if (event.dataTransfer.types.includes('Files')) event.preventDefault()
+                  if (event.dataTransfer.types.includes('Files')) {
+                    event.preventDefault()
+                    if (!dragStateRef.current) setDocDropActive(true)
+                  }
                 }}
                 onDrop={(event) => {
                   if (event.dataTransfer.files && event.dataTransfer.files.length > 0) {
                     event.preventDefault()
                     event.stopPropagation()
-                    void handleImageFiles(Array.from(event.dataTransfer.files))
+                    setDocDropActive(false)
+                    handleDroppedFiles(event.dataTransfer.files)
                   }
                 }}
                 onPaste={(event) => {
@@ -2609,7 +2718,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                   <Icon name="download" size={13} /> {busy === 'export' ? 'Exporting…' : 'Export .docx'}
                 </button>
                 <button className="secondary-btn small studio-wide-btn" onClick={() => void importDocument()} disabled={busy === 'import'}>
-                  <Icon name="folder" size={13} /> Import a Word file
+                  <Icon name="folder" size={13} /> Import a document
                 </button>
                 <p className="studio-hint">
                   Every edit also updates an automatic <code>.docx</code> mirror in the Ariadne documents folder.
@@ -2841,6 +2950,18 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         )}
       </div>
 
+      <input
+        ref={importInputRef}
+        type="file"
+        accept=".docx,.txt,.md,.markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown"
+        multiple
+        style={{ display: 'none' }}
+        onChange={(event) => {
+          const files = Array.from(event.target.files || [])
+          event.target.value = ''
+          if (files.length > 0) void handleDocumentFiles(files)
+        }}
+      />
       <input
         ref={imageInputRef}
         type="file"
