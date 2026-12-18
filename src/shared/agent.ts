@@ -5,6 +5,66 @@
  * The auto-approve flags decide whether an allowed action still needs a prompt.
  * Login fields are always blocked separately at runtime.
  */
+export type AgentPlanStatus = 'pending' | 'in_progress' | 'completed'
+
+export interface AgentPlanItem {
+  content: string
+  status: AgentPlanStatus
+}
+
+/** Normalize a plan/todo list from a model tool call into a compact checklist. */
+export function normalizePlanItems(input: unknown): AgentPlanItem[] {
+  let raw: unknown[] = []
+  if (Array.isArray(input)) {
+    raw = input
+  } else if (input && typeof input === 'object') {
+    const record = input as Record<string, unknown>
+    if (Array.isArray(record.plan)) raw = record.plan
+    else if (Array.isArray(record.todos)) raw = record.todos
+    else if (Array.isArray(record.items)) raw = record.items
+    else if (Array.isArray(record.steps)) raw = record.steps
+  }
+
+  const items: AgentPlanItem[] = []
+  for (const entry of raw) {
+    if (typeof entry === 'string') {
+      const content = entry.replace(/\s+/g, ' ').trim()
+      if (content) items.push({ content: content.slice(0, 240), status: 'pending' })
+      continue
+    }
+    if (!entry || typeof entry !== 'object') continue
+    const record = entry as Record<string, unknown>
+    const content = String(record.content ?? record.title ?? record.step ?? record.text ?? record.task ?? '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (!content) continue
+    const rawStatus = String(record.status ?? record.state ?? 'pending')
+      .toLowerCase()
+      .replace(/[\s-]+/g, '_')
+    const status: AgentPlanStatus =
+      rawStatus === 'completed' || rawStatus === 'complete' || rawStatus === 'done'
+        ? 'completed'
+        : rawStatus === 'in_progress' || rawStatus === 'inprogress' || rawStatus === 'active' || rawStatus === 'current' || rawStatus === 'doing'
+          ? 'in_progress'
+          : 'pending'
+    items.push({ content: content.slice(0, 240), status })
+    if (items.length >= 20) break
+  }
+
+  // Keep at most one active step. If a model leaves several old steps marked
+  // in_progress, trust the latest one as the current step.
+  const active = items
+    .map((item, index) => (item.status === 'in_progress' ? index : -1))
+    .filter((index) => index >= 0)
+  if (active.length > 1) {
+    const keep = active[active.length - 1]
+    for (const index of active) {
+      if (index !== keep) items[index] = { ...items[index], status: 'pending' }
+    }
+  }
+  return items
+}
+
 export interface AgentPermissions {
   enabled: boolean
   autoApproveResearch: boolean
@@ -28,7 +88,7 @@ export const DEFAULT_AGENT_PERMISSIONS: AgentPermissions = {
   // Research is read-only until the agent needs to interact with a page, so
   // tabs and navigation can run autonomously by default.
   autoApproveResearch: true,
-  autoApproveForms: false,
+  autoApproveForms: true,
   allowNavigate: true,
   allowOpenTabs: true,
   allowSearch: true,
@@ -36,12 +96,12 @@ export const DEFAULT_AGENT_PERMISSIONS: AgentPermissions = {
   allowType: true,
   allowSelect: true,
   allowCheck: true,
-  // Submitting and uploading are higher-impact; the user opts in explicitly.
+  // Submit/upload still opt-in but available in settings
   allowSubmit: false,
   allowUpload: false,
   allowWorkspace: true,
-  maxTabs: 20,
-  maxSteps: 20,
+  maxTabs: 50,
+  maxSteps: 50,
 }
 
 export const DEFAULT_AGENT_PERMISSIONS_KEY = 'agentPermissions'
@@ -79,6 +139,7 @@ export const TOOL_PERMISSION: Record<string, AgentPermissionFlag | null> = {
   screenshot: null,
   wait: null,
   retrieve: null,
+  update_plan: null,
   read_session: null,
   update_summary: 'allowWorkspace',
   add_finding: 'allowWorkspace',

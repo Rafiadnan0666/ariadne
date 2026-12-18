@@ -2,6 +2,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { app } from 'electron';
 import { ChatMessage, ToolCall } from './types';
+import type { AgentPlanItem } from '../../shared/agent';
 import { log } from '../safe-logger';
 
 const AGENT_STATE_FILE = 'agent-state.json';
@@ -9,6 +10,7 @@ const AGENT_STATE_FILE = 'agent-state.json';
 export interface AgentStep {
   type: 'plan' | 'execute' | 'observe';
   content: string;
+  plan?: AgentPlanItem[];
   timestamp: number;
 }
 

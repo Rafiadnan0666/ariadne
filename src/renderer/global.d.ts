@@ -206,7 +206,12 @@ declare global {
         runAgent: (request: any, context: { tabId: string; windowId?: number; runId?: string }) => Promise<any>
         executeAgentTools: (toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>, context: { tabId: string; windowId?: number }) => Promise<any>
         onAgentStep: (
-          callback: (step: { type: 'plan' | 'execute' | 'observe'; content: string; runId?: string }) => void
+          callback: (step: {
+            type: 'plan' | 'execute' | 'observe'
+            content: string
+            plan?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>
+            runId?: string
+          }) => void
         ) => () => void
         onAgentToolCall: (
           callback: (payload: {

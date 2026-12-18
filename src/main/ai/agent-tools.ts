@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ToolDefinition } from './types';
 import { pageExtractor } from './context/PageExtractor';
-import { AgentPermissions, permissionDeniedMessage } from '../../shared/agent';
+import { AgentPermissions, normalizePlanItems, permissionDeniedMessage } from '../../shared/agent';
 import { CitationStyle, NewSourceInput, ResearchSource } from '../../shared/research';
 import { researchStore } from '../research/store';
 import { designStore } from '../design/store';
@@ -139,6 +139,7 @@ const LOCAL_TOOLS = new Set([
   'read_personality',
   'request_user_action',
   'retrieve',
+  'update_plan',
 ]);
 
 const NAV_TIMEOUT_MS = 30000;
@@ -817,6 +818,11 @@ export function buildToolPreview(toolName: string, args: Record<string, unknown>
     case 'retrieve': {
       const tabIds = Array.isArray(args.tabIds) ? args.tabIds : [];
       return `Retrieve context for "${String(args.query ?? '')}"${args.maxChunks ? ` (max ${args.maxChunks} chunks)` : ''}${tabIds.length ? ` from ${tabIds.length} tab(s)` : ''}${args.minScore ? ` (min score ${args.minScore})` : ''}`;
+    }
+    case 'update_plan': {
+      const plan = normalizePlanItems(args.plan ?? args.todos ?? args.items ?? args.steps);
+      const active = plan.find((item) => item.status === 'in_progress');
+      return `Update plan (${plan.filter((item) => item.status === 'completed').length}/${plan.length} done)${active ? `: ${active.content}` : ''}`;
     }
     case 'read_paper':
       return `Read paper ${String(args.paperId ?? 'active')}`;
@@ -1712,6 +1718,32 @@ export const AGENT_TOOLS: ToolDefinition[] = [
       description:
         'Read the local personality vault (Obsidian Markdown notes) for form answers and user preferences. Safe. Never use it for passwords, logins or government identifiers.',
       parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'update_plan',
+      description:
+        'Create or update the task plan as a short ordered checklist. Use before starting any task that needs two or more tool calls, keep exactly one item in_progress, and mark items completed as you finish them. Safe and local; does not count as taking an action.',
+      parameters: {
+        type: 'object',
+        properties: {
+          plan: {
+            type: 'array',
+            description: 'Ordered plan items (1-12 concise concrete steps)',
+            items: {
+              type: 'object',
+              properties: {
+                content: { type: 'string', description: 'Short imperative step description' },
+                status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+              },
+              required: ['content', 'status'],
+            },
+          },
+        },
+        required: ['plan'],
+      },
     },
   },
   {
@@ -3657,6 +3689,30 @@ export async function executeAgentTool(
 
       case 'read_personality': {
         return { success: true, result: { vaultPath: personalityVault.getPath(), content: personalityVault.getContext(12000) } };
+      }
+
+      case 'update_plan': {
+        const plan = normalizePlanItems(args.plan ?? args.todos ?? args.items ?? args.steps);
+        if (plan.length === 0) {
+          return { success: false, error: 'update_plan requires a non-empty plan array of { content, status } items.' };
+        }
+        const completed = plan.filter((item) => item.status === 'completed').length;
+        const active = plan.find((item) => item.status === 'in_progress');
+        return {
+          success: true,
+          result: {
+            plan,
+            completed,
+            total: plan.length,
+            current: active?.content || null,
+            note:
+              active
+                ? `Plan saved. Now execute the in-progress step: ${active.content}. Do not stop after updating the plan.`
+                : completed === plan.length
+                  ? 'Plan saved — all items are completed. Verify the result and write the final answer.'
+                  : 'Plan saved. Mark the next step in_progress and execute it now.',
+          },
+        };
       }
 
       case 'request_user_action': {

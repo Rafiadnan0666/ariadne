@@ -10,6 +10,7 @@ import type {
   DocBlockType,
   DocCitation,
   DocDocument,
+  DocImageBlock,
   DocOperation,
   DocsState,
   DocTableBlock,
@@ -23,6 +24,7 @@ import {
   escapeDocHtml,
   formatDocCitation,
   htmlToPlainText,
+  markdownToDocBlocks,
   numberedListIndex,
   sanitizeDocHtml,
 } from '../../../shared/docs'
@@ -103,6 +105,152 @@ const QUICK_PROMPTS = [
   'A polished cover letter for a senior product design role',
   'Meeting notes with decisions, owners and next steps',
 ]
+
+interface DocTemplatePreset {
+  id: string
+  title: string
+  description: string
+  markdown: string
+}
+
+const DOC_TEMPLATES: DocTemplatePreset[] = [
+  {
+    id: 'meeting-notes',
+    title: 'Meeting notes',
+    description: 'Agenda, decisions and action items',
+    markdown: `## Attendees
+
+List attendees and their roles.
+
+## Agenda
+
+1. Review progress since the last meeting
+2. Discuss open decisions and blockers
+3. Agree owners and deadlines
+
+## Decisions
+
+- Record each decision and the reasoning behind it.
+
+## Action items
+
+| Action | Owner | Due |
+| --- | --- | --- |
+|  |  |  |
+|  |  |  |
+`,
+  },
+  {
+    id: 'project-proposal',
+    title: 'Project proposal',
+    description: 'Summary, scope, milestones and budget',
+    markdown: `## Summary
+
+Describe the opportunity in two or three sentences and what success looks like.
+
+## Scope
+
+**In scope**
+
+- Core deliverable one
+- Core deliverable two
+
+**Out of scope**
+
+- Items deferred to a later phase
+
+## Milestones
+
+1. Discovery and research — week 1
+2. Design and build — weeks 2 to 4
+3. Launch and review — week 5
+
+## Budget
+
+| Item | Estimate | Notes |
+| --- | --- | --- |
+| Design |  |  |
+| Engineering |  |  |
+| Contingency |  |  |
+
+## Risks
+
+- **Risk:** dependency on external review — **Mitigation:** schedule checkpoints early.
+`,
+  },
+  {
+    id: 'research-report',
+    title: 'Research report',
+    description: 'Summary, findings and recommendations',
+    markdown: `## Executive summary
+
+Summarise the question, the approach and the headline recommendation.
+
+## Background
+
+Explain why this matters and what the reader needs to know first.
+
+## Findings
+
+### Finding 1
+
+Present the evidence and explain what it means.
+
+### Finding 2
+
+Add supporting detail, numbers or quotes.
+
+## Recommendations
+
+1. State the first recommendation clearly
+2. Add the next step and who owns it
+3. Note how success will be measured
+
+## Method
+
+Describe data sources, sample and limitations.
+`,
+  },
+  {
+    id: 'cover-letter',
+    title: 'Cover letter',
+    description: 'A polished letter ready to personalise',
+    markdown: `Dear Hiring Manager,
+
+I am writing to apply for the [role] position at [company]. [One sentence about why this role and company stand out to you.]
+
+Over the past [number] years I have [describe your most relevant experience and a concrete result].
+
+A few highlights from my background:
+
+- [Relevant achievement with a measurable outcome]
+- [Skill or project that matches the role]
+- [Something that shows how you collaborate]
+
+I would welcome the chance to discuss how I can contribute to your team. Thank you for your time and consideration.
+
+Sincerely,
+
+Your name
+`,
+  },
+]
+
+function blocksForTemplate(template: DocTemplatePreset): Array<Partial<DocBlock>> {
+  return [
+    { type: 'title', html: escapeDocHtml(template.title) },
+    ...markdownToDocBlocks(template.markdown),
+  ]
+}
+
+function editableHtml(element: HTMLDivElement): string {
+  const html = element.innerHTML
+  const text = (element.textContent || '').replace(/\u200b/g, '')
+  // Browsers leave a stray <br> behind after deleting the last character.
+  // Normalise it away so the CSS :empty placeholder returns.
+  if (!text.trim() && !/<(img|table|hr)\b/i.test(html)) return ''
+  return html
+}
 
 function splitEditable(element: HTMLDivElement): { before: string; after: string } {
   const selection = window.getSelection()
@@ -317,11 +465,11 @@ const Editable: React.FC<EditableProps> = React.memo(function Editable({
       }}
       onBlur={() => {
         focusedRef.current = false
-        if (ref.current) onChange(block, ref.current.innerHTML)
+        if (ref.current) onChange(block, editableHtml(ref.current))
         onBlur(block)
       }}
       onInput={() => {
-        if (ref.current) onChange(block, ref.current.innerHTML)
+        if (ref.current) onChange(block, editableHtml(ref.current))
       }}
       onKeyDown={(event) => {
         if (event.key === '/' && ref.current && (ref.current.textContent || '').trim() === '' && onSlash) {
@@ -437,7 +585,8 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   const [loading, setLoading] = useState(true)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [focusTarget, setFocusTarget] = useState<FocusTarget | null>(null)
-  const [zoom, setZoom] = useState(0.9)
+  const [manualZoom, setManualZoom] = useState<number | null>(null)
+  const [fitZoom, setFitZoom] = useState(0.9)
   const [history, setHistory] = useState<DocDocument[]>([])
   const [future, setFuture] = useState<DocDocument[]>([])
   const [inspectorTab, setInspectorTab] = useState<'document' | 'ai'>('document')
@@ -459,7 +608,17 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   const [findCase, setFindCase] = useState(false)
   const [findCursor, setFindCursor] = useState(0)
   const [citationOpen, setCitationOpen] = useState(false)
+  const [editingCitationId, setEditingCitationId] = useState<string | null>(null)
   const [citationDraft, setCitationDraft] = useState({ title: '', author: '', year: '', url: '' })
+  const [newDocMenu, setNewDocMenu] = useState<{ x: number; y: number } | null>(null)
+  const [linkDialog, setLinkDialog] = useState<{ url: string } | null>(null)
+  const [imageEdit, setImageEdit] = useState<{ blockId: string; field: 'src' | 'alt'; value: string } | null>(null)
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string
+    message: string
+    confirmLabel: string
+    action: () => void | Promise<void>
+  } | null>(null)
   // AI: 'block' improves the selected block in place, 'edit' rewrites this
   // document, 'new' drafts a fresh document. Editing is the default — a
   // prompt must never silently spawn a new file when a document is open.
@@ -487,6 +646,8 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   const imageInputRef = useRef<HTMLInputElement | null>(null)
   const imageTargetRef = useRef<string | null>(null)
   const importInputRef = useRef<HTMLInputElement | null>(null)
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const linkTargetRef = useRef<{ block: DocBlock; element: HTMLDivElement; range: Range } | null>(null)
   const patchQueueRef = useRef<Map<string, Partial<DocBlock>>>(new Map())
   const patchTimerRef = useRef<number | null>(null)
 
@@ -535,9 +696,38 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
 
   const pageSize = doc ? DOC_PAGE_SIZES[doc.page.size] : DOC_PAGE_SIZES.letter
   const margin = doc ? DOC_MARGINS[doc.page.margins].value : DOC_MARGINS.normal.value
+  const zoom = manualZoom ?? Math.min(0.9, fitZoom)
   const words = useMemo(() => (doc ? docWordCount(doc) : 0), [doc])
   const outline = useMemo(() => (doc ? docOutline(doc) : []), [doc])
   const selectedBlock = doc && selectedId ? doc.blocks.find((block) => block.id === selectedId) || null : null
+
+  const measureFitZoom = useCallback(() => {
+    const element = scrollRef.current
+    if (!element) return
+    const styles = window.getComputedStyle(element)
+    const padding = (parseFloat(styles.paddingLeft) || 0) + (parseFloat(styles.paddingRight) || 0)
+    const available = Math.max(240, element.clientWidth - padding)
+    setFitZoom(Math.max(0.4, Math.min(1.6, available / pageSize.width)))
+  }, [pageSize.width])
+
+  useEffect(() => {
+    measureFitZoom()
+    const element = scrollRef.current
+    if (!element || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measureFitZoom)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [measureFitZoom, showLeft, showRight])
+
+  const stepZoom = useCallback(
+    (delta: number) => {
+      setManualZoom((current) => {
+        const base = current ?? zoom
+        return Math.max(0.4, Math.min(1.8, Math.round((base + delta) * 10) / 10))
+      })
+    },
+    [zoom]
+  )
 
   // Keep the AI target honest: "This block" falls back to editing the
   // document when the selection disappears, and an empty workspace defaults
@@ -579,6 +769,12 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     setFuture([])
     setSelectedId(null)
     setFocusTarget(null)
+    setNewDocMenu(null)
+    setLinkDialog(null)
+    setImageEdit(null)
+    setCitationOpen(false)
+    setEditingCitationId(null)
+    setCitationDraft({ title: '', author: '', year: '', url: '' })
     typingRef.current.clear()
     typingSnapshotRef.current = null
     historyRef.current = []
@@ -655,7 +851,10 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         return {
           ...current,
           blocks: nextBlocks,
-          title: titleBlock?.type === 'title' ? htmlToPlainText(html).slice(0, 200) || current.title : current.title,
+          title:
+            titleBlock?.type === 'title'
+              ? htmlToPlainText(html).trim().slice(0, 200) || 'Untitled document'
+              : current.title,
         }
       })
       if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current)
@@ -880,15 +1079,35 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     [state, flushTyping, notify]
   )
 
+  const installDocument = useCallback((created: DocDocument) => {
+    setDoc(created)
+    setState((previous) => {
+      if (!previous) return { documents: [created], activeDocumentId: created.id }
+      return {
+        documents: [created, ...previous.documents.filter((entry) => entry.id !== created.id)],
+        activeDocumentId: created.id,
+      }
+    })
+    setTitleDraft(created.title || 'Untitled document')
+    setAiMode('edit')
+    setSelectedId(null)
+    setFocusTarget(null)
+    setNewDocMenu(null)
+  }, [])
+
   const createDocument = useCallback(async () => {
     try {
       await flushTyping()
       setBusy('create')
-      const created = await window.electronAPI.docs.create({ title: 'Untitled document' })
+      const created = await window.electronAPI.docs.create({
+        title: 'Untitled document',
+        blocks: [
+          { type: 'title', html: '' },
+          { type: 'paragraph', html: '' },
+        ],
+      })
       if (created) {
-        setDoc(created)
-        setAiMode('edit')
-        setSelectedId(null)
+        installDocument(created)
         setTimeout(() => requestFocus(created.blocks[0]?.id || '', 'end'), 80)
       }
     } catch (error) {
@@ -896,7 +1115,30 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     } finally {
       setBusy(null)
     }
-  }, [flushTyping, notify, requestFocus])
+  }, [flushTyping, installDocument, notify, requestFocus])
+
+  const createFromTemplate = useCallback(
+    async (template: DocTemplatePreset) => {
+      try {
+        await flushTyping()
+        setBusy('create')
+        const created = await window.electronAPI.docs.create({
+          title: template.title,
+          blocks: blocksForTemplate(template),
+          source: 'template',
+        })
+        if (created) {
+          installDocument(created)
+          notify(`Created “${template.title}” from a template`, 'success')
+        }
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+      } finally {
+        setBusy(null)
+      }
+    },
+    [flushTyping, installDocument, notify]
+  )
 
   const duplicateDocument = useCallback(
     async (id: string) => {
@@ -911,14 +1153,20 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   )
 
   const deleteDocument = useCallback(
-    async (id: string, title: string) => {
-      if (!window.confirm(`Delete the document "${title}"? This cannot be undone.`)) return
-      try {
-        await window.electronAPI.docs.delete(id)
-        notify('Document deleted', 'info')
-      } catch (error) {
-        notify(error instanceof Error ? error.message : String(error), 'error')
-      }
+    (id: string, title: string) => {
+      setConfirmDialog({
+        title: 'Delete document',
+        message: `Delete “${title}”? Its blocks, citations and automatic DOCX mirror will be removed. This cannot be undone.`,
+        confirmLabel: 'Delete document',
+        action: async () => {
+          try {
+            await window.electronAPI.docs.delete(id)
+            notify('Document deleted', 'info')
+          } catch (error) {
+            notify(error instanceof Error ? error.message : String(error), 'error')
+          }
+        },
+      })
     },
     [notify]
   )
@@ -1010,8 +1258,12 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
 
   const renameDocument = useCallback(async () => {
     const current = docRef.current
-    const title = titleDraft.trim()
-    if (!current || !title || title === current.title) return
+    if (!current) return
+    const title = titleDraft.trim() || 'Untitled document'
+    if (title === current.title) {
+      setTitleDraft(current.title || 'Untitled document')
+      return
+    }
     const titleBlock = current.blocks.find((block) => block.type === 'title')
     const operations: DocOperation[] = []
     if (titleBlock) operations.push({ op: 'update', id: titleBlock.id, patch: { html: escapeDocHtml(title) } })
@@ -1113,15 +1365,41 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     [handleDocumentFiles, handleImageFiles, notify]
   )
 
-  const setImageSource = useCallback(
-    async (block: DocBlock) => {
-      const src = window.prompt('Image URL', block.image?.src || '')
-      if (src === null) return
-      commitPatch(block.id, {
-        image: { ...(block.image || { alt: '', width: 640, height: 360, caption: '' }), src: src.trim() },
-      })
+  const setImageSource = useCallback((block: DocBlock) => {
+    const currentSrc = block.image?.src || ''
+    setImageEdit({
+      blockId: block.id,
+      field: 'src',
+      // Base64 data URLs are far too long to edit by hand — start blank.
+      value: /^data:/i.test(currentSrc) ? '' : currentSrc,
+    })
+    setSelectedId(block.id)
+  }, [])
+
+  const applyImageEdit = useCallback(
+    (
+      block: DocBlock,
+      edit: { blockId: string; field: 'src' | 'alt'; value: string }
+    ) => {
+      const value = edit.value.trim()
+      if (edit.field === 'src' && !/^(https?:\/\/|data:image\/)/i.test(value)) {
+        notify('Enter an http(s) image URL, or upload an image file.', 'warning')
+        return
+      }
+      const previous: DocImageBlock = block.image || { src: '', alt: '', width: 640, height: 360, caption: '' }
+      const patch: DocImageBlock =
+        edit.field === 'src'
+          ? {
+              ...previous,
+              src: value,
+              width: value !== previous.src ? 640 : previous.width,
+              height: value !== previous.src ? 360 : previous.height,
+            }
+          : { ...previous, alt: value }
+      commitPatch(block.id, { image: patch })
+      setImageEdit(null)
     },
-    [commitPatch]
+    [commitPatch, notify]
   )
 
   const convertBlockById = useCallback(
@@ -1286,18 +1564,56 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   const addLink = useCallback(() => {
     const current = activeEditorRef.current
     if (!current) {
-      notify('Select some text in the document first.', 'warning')
+      notify('Click into the document, select text, then add a link.', 'warning')
       return
     }
     const selection = window.getSelection()
-    if (!selection || selection.isCollapsed) {
+    if (
+      !selection ||
+      selection.isCollapsed ||
+      selection.rangeCount === 0 ||
+      !current.element.contains(selection.anchorNode)
+    ) {
       notify('Select the text you want to turn into a link.', 'warning')
       return
     }
-    const url = window.prompt('Link URL (https://…)')
-    if (!url) return
-    runInline('createLink', url)
-  }, [notify, runInline])
+    // Opening the dialog blurs the editable; remember the exact selection so
+    // createLink can be applied to the same characters when the URL is saved.
+    linkTargetRef.current = {
+      block: current.block,
+      element: current.element,
+      range: selection.getRangeAt(0).cloneRange(),
+    }
+    setLinkDialog({ url: '' })
+  }, [notify])
+
+  const closeLinkDialog = useCallback(() => {
+    linkTargetRef.current = null
+    setLinkDialog(null)
+  }, [])
+
+  const applyLink = useCallback(() => {
+    const target = linkTargetRef.current
+    const url = (linkDialog?.url || '').trim()
+    if (!target) {
+      setLinkDialog(null)
+      return
+    }
+    if (!/^(https?:\/\/|mailto:)/i.test(url)) {
+      notify('Enter a valid http(s):// or mailto: link.', 'warning')
+      return
+    }
+    target.element.focus()
+    const selection = window.getSelection()
+    if (selection) {
+      selection.removeAllRanges()
+      selection.addRange(target.range)
+      document.execCommand('createLink', false, url)
+    }
+    handleEdit(target.block, target.element.innerHTML)
+    linkTargetRef.current = null
+    setLinkDialog(null)
+  }, [handleEdit, linkDialog, notify])
 
   const addInlineCode = useCallback(() => {
     const current = activeEditorRef.current
@@ -1450,14 +1766,25 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     }
   }, [flushTyping, notify])
 
-  const removeTemplate = useCallback(async () => {
-    if (!window.confirm('Remove the template from this document? Its content stays, but exported files use Ariadne defaults.')) {
-      return
-    }
-    await flushTyping()
-    await applyOps([{ op: 'template', template: null }])
-    notify('Template removed', 'info')
+  const removeTemplate = useCallback(() => {
+    setConfirmDialog({
+      title: 'Remove template',
+      message:
+        'Remove the Word template from this document? Its content stays, but exported files will use Ariadne defaults.',
+      confirmLabel: 'Remove template',
+      action: async () => {
+        await flushTyping()
+        await applyOps([{ op: 'template', template: null }])
+        notify('Template removed', 'info')
+      },
+    })
   }, [applyOps, flushTyping, notify])
+
+  const closeCitationForm = useCallback(() => {
+    setCitationOpen(false)
+    setEditingCitationId(null)
+    setCitationDraft({ title: '', author: '', year: '', url: '' })
+  }, [])
 
   const addCitation = useCallback(async () => {
     const title = citationDraft.title.trim()
@@ -1466,23 +1793,25 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
       return
     }
     await flushTyping()
-    const next = await applyOps([
-      {
-        op: 'add-citation',
-        citation: {
-          title,
-          author: citationDraft.author.trim() || undefined,
-          year: citationDraft.year.trim() || undefined,
-          url: citationDraft.url.trim() || undefined,
-        },
-      },
-    ])
-    if (next) {
-      setCitationDraft({ title: '', author: '', year: '', url: '' })
-      setCitationOpen(false)
-      notify(`Added citation [${next.citations?.length || 1}]`, 'success')
+    const draft = {
+      title,
+      author: citationDraft.author.trim() || undefined,
+      year: citationDraft.year.trim() || undefined,
+      url: citationDraft.url.trim() || undefined,
     }
-  }, [applyOps, citationDraft, flushTyping, notify])
+    const operation: DocOperation = editingCitationId
+      ? { op: 'update-citation', id: editingCitationId, patch: draft }
+      : { op: 'add-citation', citation: draft }
+    const next = await applyOps([operation])
+    if (next) {
+      const wasEditing = Boolean(editingCitationId)
+      closeCitationForm()
+      notify(
+        wasEditing ? 'Citation updated' : `Added citation [${next.citations?.length || 1}]`,
+        'success'
+      )
+    }
+  }, [applyOps, citationDraft, closeCitationForm, editingCitationId, flushTyping, notify])
 
   const insertCitationMarker = useCallback(
     async (index: number) => {
@@ -1515,43 +1844,34 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     [applyOps, flushTyping, handleEdit, notify]
   )
 
-  const editCitation = useCallback(
-    async (citation: DocCitation) => {
-      const title = window.prompt('Citation title', citation.title)
-      if (title === null) return
-      const author = window.prompt('Author (optional)', citation.author || '')
-      if (author === null) return
-      const year = window.prompt('Year (optional)', citation.year || '')
-      if (year === null) return
-      const url = window.prompt('URL (optional)', citation.url || '')
-      if (url === null) return
-      await flushTyping()
-      await applyOps([
-        {
-          op: 'update-citation',
-          id: citation.id,
-          patch: {
-            title: title.trim() || citation.title,
-            author: author.trim() || undefined,
-            year: year.trim() || undefined,
-            url: url.trim() || undefined,
-          },
-        },
-      ])
-    },
-    [applyOps, flushTyping]
-  )
+  const editCitation = useCallback((citation: DocCitation) => {
+    setEditingCitationId(citation.id)
+    setCitationDraft({
+      title: citation.title || '',
+      author: citation.author || '',
+      year: citation.year || '',
+      url: citation.url || '',
+    })
+    setCitationOpen(true)
+    setInspectorTab('document')
+    setShowRight(true)
+  }, [])
 
   const deleteCitation = useCallback(
-    async (citation: DocCitation) => {
-      if (!window.confirm(`Remove citation "${citation.title}"? Its marker is removed and later citations renumber.`)) {
-        return
-      }
-      await flushTyping()
-      await applyOps([{ op: 'delete-citation', id: citation.id }])
-      notify('Citation removed and markers renumbered', 'info')
+    (citation: DocCitation) => {
+      setConfirmDialog({
+        title: 'Delete citation',
+        message: `Remove citation “${citation.title}”? Its inline marker is removed and later citations renumber.`,
+        confirmLabel: 'Delete citation',
+        action: async () => {
+          await flushTyping()
+          await applyOps([{ op: 'delete-citation', id: citation.id }])
+          if (editingCitationId === citation.id) closeCitationForm()
+          notify('Citation removed and markers renumbered', 'info')
+        },
+      })
     },
-    [applyOps, flushTyping, notify]
+    [applyOps, closeCitationForm, editingCitationId, flushTyping, notify]
   )
 
   const findMatches = useMemo(() => {
@@ -1648,6 +1968,8 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     if (!active) return
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
+      // Dialogs own their own keyboard handling (Esc closes, Enter applies).
+      if (target?.closest('.studio-modal')) return
       const typing =
         target &&
         (target.tagName === 'INPUT' ||
@@ -1655,6 +1977,11 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
           target.tagName === 'SELECT' ||
           target.isContentEditable)
       const meta = event.ctrlKey || event.metaKey
+      if (meta && event.key === 'Enter') {
+        event.preventDefault()
+        void insertBlock('paragraph', docRef.current?.blocks.length)
+        return
+      }
       if (meta && event.key.toLowerCase() === 'f') {
         event.preventDefault()
         setFindOpen(true)
@@ -1676,9 +2003,10 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         return
       }
       if (event.key === 'Escape') {
-        if (docsMenu || slashMenu || findOpen) {
+        if (docsMenu || slashMenu || newDocMenu || findOpen) {
           setDocsMenu(null)
           setSlashMenu(null)
+          setNewDocMenu(null)
           if (findOpen) setFindOpen(false)
           return
         }
@@ -1688,7 +2016,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [active, docsMenu, findOpen, flushTyping, redo, slashMenu, undo])
+  }, [active, docsMenu, findOpen, flushTyping, insertBlock, newDocMenu, redo, slashMenu, undo])
 
   // Unmount/flush: commit pending typing and table/caption patches instead
   // of dropping the last ~300ms of edits when the workspace closes.
@@ -1716,6 +2044,68 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   useEffect(() => {
     setFindCursor(0)
   }, [findQuery, doc?.id])
+
+  // Paint all find matches with the CSS Custom Highlight API (no DOM edits).
+  useEffect(() => {
+    const highlightApi = (window as unknown as { CSS?: { highlights?: Map<string, unknown> }; Highlight?: any }).CSS
+      ?.highlights
+    const HighlightCtor = (window as unknown as { Highlight?: any }).Highlight
+    if (!highlightApi || !HighlightCtor) return
+    try {
+      highlightApi.delete('docs-find')
+      highlightApi.delete('docs-find-current')
+      if (!findOpen || !findQuery || !doc) return
+      const root = document.querySelector('.docs-page')
+      if (!root) return
+      const ranges: Range[] = []
+      const currentRanges: Range[] = []
+      const currentBlockId = findMatches[findCursor]?.blockId || null
+      const needle = findCase ? findQuery : findQuery.toLowerCase()
+      if (!needle) return
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+      let node: Node | null
+      while ((node = walker.nextNode())) {
+        const text = node.nodeValue || ''
+        if (!text) continue
+        const haystack = findCase ? text : text.toLowerCase()
+        let start = 0
+        while (start <= haystack.length) {
+          const at = haystack.indexOf(needle, start)
+          if (at === -1) break
+          const range = document.createRange()
+          range.setStart(node, at)
+          range.setEnd(node, at + needle.length)
+          ranges.push(range)
+          const blockElement = node.parentElement?.closest('.doc-block')
+          if (currentBlockId && blockElement?.id === `doc-block-${currentBlockId}`) currentRanges.push(range)
+          start = at + needle.length
+        }
+      }
+      if (ranges.length > 0) highlightApi.set('docs-find', new HighlightCtor(...ranges))
+      if (currentRanges.length > 0) highlightApi.set('docs-find-current', new HighlightCtor(...currentRanges))
+    } catch {
+      // Progressive enhancement — older Chromium builds simply skip highlights.
+    }
+    return () => {
+      try {
+        highlightApi.delete('docs-find')
+        highlightApi.delete('docs-find-current')
+      } catch {
+        // ignore cleanup failures
+      }
+    }
+  }, [doc, findCase, findCursor, findMatches, findOpen, findQuery])
+
+  useEffect(() => {
+    if (!newDocMenu) return
+    const close = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null
+      if (target?.closest('.docs-template-menu, .docs-template-trigger')) return
+      setNewDocMenu(null)
+    }
+    window.addEventListener('pointerdown', close)
+    return () => window.removeEventListener('pointerdown', close)
+  }, [newDocMenu])
 
   const startBlockDrag = useCallback((event: React.DragEvent, blockId: string) => {
     event.stopPropagation()
@@ -1883,11 +2273,11 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     <div className={`docs-workspace ${active ? 'is-active' : ''}`}>
       <div className="studio-toolbar docs-toolbar">
         <div className="studio-toolbar-group">
-          <button className="studio-tool" onClick={() => void undo()} disabled={history.length === 0} title="Undo">
-            <Icon name="back" size={14} />
+          <button className="studio-tool" onClick={() => void undo()} disabled={history.length === 0} title="Undo (Ctrl+Z)">
+            <Icon name="undo" size={14} />
           </button>
-          <button className="studio-tool" onClick={() => void redo()} disabled={future.length === 0} title="Redo">
-            <Icon name="forward" size={14} />
+          <button className="studio-tool" onClick={() => void redo()} disabled={future.length === 0} title="Redo (Ctrl+Y)">
+            <Icon name="redo" size={14} />
           </button>
           <span className="studio-toolbar-divider" />
           {insertButtons.map((entry) => (
@@ -1934,10 +2324,10 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
           </button>
           <span className="studio-toolbar-divider" />
           <button className="docs-format-btn" onMouseDown={(event) => event.preventDefault()} onClick={() => void insertBlock('table')} title="Insert table">
-            <Icon name="layout" size={13} />
+            <Icon name="table" size={14} />
           </button>
           <button className="docs-format-btn" onMouseDown={(event) => event.preventDefault()} onClick={() => void insertImage()} title="Insert image">
-            <Icon name="external" size={13} />
+            <Icon name="image" size={14} />
           </button>
           <button className="docs-format-btn" onMouseDown={(event) => event.preventDefault()} onClick={() => void insertBlock('divider')} title="Insert divider">
             —
@@ -1967,7 +2357,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
             onClick={() => setFindOpen((value) => !value)}
             title="Find & replace (Ctrl+F)"
           >
-            <span className="docs-tool-glyph">⌕</span>
+            <Icon name="search" size={14} />
           </button>
           <button
             className={`studio-tool ${doc?.template ? 'active' : ''}`}
@@ -1984,7 +2374,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
             title="Open a document (.docx, .txt, .md)"
             disabled={busy === 'import'}
           >
-            <Icon name="download" size={15} />
+            <Icon name="folder" size={15} />
           </button>
           <button
             className="studio-tool"
@@ -2006,7 +2396,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
             </button>
           )}
           <button className="studio-tool" onClick={() => void exportDocument()} title="Export as .docx" disabled={busy === 'export' || !doc}>
-            <Icon name="external" size={15} />
+            <Icon name="download" size={15} />
           </button>
           <button
             className={`studio-tool ${live.session ? 'live' : ''}`}
@@ -2015,7 +2405,14 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
           >
             <Icon name="globe" size={15} />
           </button>
-          <button className="studio-tool" onClick={() => setInspectorTab('ai')} title="Write with AI">
+          <button
+            className="studio-tool"
+            onClick={() => {
+              setInspectorTab('ai')
+              setShowRight(true)
+            }}
+            title="Write with AI"
+          >
             <Icon name="sparkle" size={15} />
           </button>
           <button
@@ -2043,57 +2440,83 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
             <div className="studio-panel-section">
               <div className="studio-panel-head">
                 <span>Documents</span>
-                <button className="icon-btn" onClick={() => void createDocument()} title="New document" disabled={busy === 'create'}>
-                  <Icon name="plus" size={13} />
-                </button>
+                <div className="docs-panel-actions">
+                  <button
+                    className="icon-btn docs-template-trigger"
+                    onClick={(event) => {
+                      const rect = event.currentTarget.getBoundingClientRect()
+                      setNewDocMenu((current) =>
+                        current
+                          ? null
+                          : {
+                              x: Math.max(8, Math.min(rect.left, window.innerWidth - 286)),
+                              y: Math.min(rect.bottom + 6, window.innerHeight - 280),
+                            }
+                      )
+                    }}
+                    title="New document from a template"
+                    aria-haspopup="menu"
+                    aria-expanded={Boolean(newDocMenu)}
+                  >
+                    <Icon name="book" size={13} />
+                  </button>
+                  <button className="icon-btn" onClick={() => void createDocument()} title="New blank document" disabled={busy === 'create'}>
+                    <Icon name="plus" size={13} />
+                  </button>
+                </div>
               </div>
               <div className="studio-doc-list">
-                {(state?.documents || []).map((entry) => (
-                  <div
-                    key={entry.id}
-                    className={`studio-doc-row ${entry.id === doc?.id ? 'active' : ''}`}
-                    onClick={() => void selectDocument(entry.id)}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') void selectDocument(entry.id)
-                    }}
-                  >
-                    <span className="studio-doc-thumb docs-thumb">
-                      <span className="docs-thumb-line long" />
-                      <span className="docs-thumb-line" />
-                      <span className="docs-thumb-line short" />
-                    </span>
-                    <span className="studio-doc-copy">
-                      <strong>{entry.title}</strong>
-                      <small>
-                        {entry.blocks.length} blocks · {docWordCount(entry).toLocaleString()} words
-                      </small>
-                    </span>
-                    <span className="studio-row-actions">
-                      <button
-                        className="studio-mini-btn"
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          void duplicateDocument(entry.id)
-                        }}
-                        title="Duplicate document"
-                      >
-                        <Icon name="copy" size={12} />
-                      </button>
-                      <button
-                        className="studio-mini-btn danger"
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          void deleteDocument(entry.id, entry.title)
-                        }}
-                        title="Delete document"
-                      >
-                        <Icon name="trash" size={12} />
-                      </button>
-                    </span>
-                  </div>
-                ))}
+                {(state?.documents || []).map((entry) => {
+                  const liveEntry = doc && entry.id === doc.id ? doc : entry
+                  const blockCount = liveEntry.blocks.length
+                  return (
+                    <div
+                      key={entry.id}
+                      className={`studio-doc-row ${entry.id === doc?.id ? 'active' : ''}`}
+                      onClick={() => void selectDocument(entry.id)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') void selectDocument(entry.id)
+                      }}
+                    >
+                      <span className="studio-doc-thumb docs-thumb">
+                        <span className="docs-thumb-line long" />
+                        <span className="docs-thumb-line" />
+                        <span className="docs-thumb-line short" />
+                      </span>
+                      <span className="studio-doc-copy">
+                        <strong>{liveEntry.title}</strong>
+                        <small>
+                          {blockCount} {blockCount === 1 ? 'block' : 'blocks'} ·{' '}
+                          {docWordCount(liveEntry).toLocaleString()} words
+                        </small>
+                      </span>
+                      <span className="studio-row-actions">
+                        <button
+                          className="studio-mini-btn"
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            void duplicateDocument(entry.id)
+                          }}
+                          title="Duplicate document"
+                        >
+                          <Icon name="copy" size={12} />
+                        </button>
+                        <button
+                          className="studio-mini-btn danger"
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            void deleteDocument(entry.id, entry.title)
+                          }}
+                          title="Delete document"
+                        >
+                          <Icon name="trash" size={12} />
+                        </button>
+                      </span>
+                    </div>
+                  )
+                })}
               </div>
             </div>
 
@@ -2207,6 +2630,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
             </div>
           )}
           <div
+            ref={scrollRef}
             className={`docs-scroll ${docDropActive ? 'is-file-drag' : ''}`}
             onDragOver={(event) => {
               if (event.dataTransfer.types.includes('Files')) {
@@ -2441,14 +2865,14 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                             <button onMouseDown={(event) => event.preventDefault()} onClick={() => pickImage(block.id)}>
                               Upload image
                             </button>
-                            <button onMouseDown={(event) => event.preventDefault()} onClick={() => void setImageSource(block)}>
+                            <button onMouseDown={(event) => event.preventDefault()} onClick={() => setImageSource(block)}>
                               Set image URL
                             </button>
                             <button
                               onMouseDown={(event) => event.preventDefault()}
                               onClick={() => {
-                                const alt = window.prompt('Alt text for accessibility', image.alt)
-                                if (alt !== null) commitPatch(block.id, { image: { ...image, alt } })
+                                setSelectedId(block.id)
+                                setImageEdit({ blockId: block.id, field: 'alt', value: image.alt || '' })
                               }}
                             >
                               Alt text
@@ -2459,6 +2883,45 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                               title="Ask AI to rewrite this caption"
                             >
                               ✦ Improve caption
+                            </button>
+                          </div>
+                        )}
+                        {imageEdit?.blockId === block.id && (
+                          <div className="doc-inline-edit" onClick={(event) => event.stopPropagation()}>
+                            <span>{imageEdit.field === 'src' ? 'Image URL' : 'Alt text'}</span>
+                            <input
+                              autoFocus
+                              value={imageEdit.value}
+                              placeholder={
+                                imageEdit.field === 'src'
+                                  ? 'https://example.com/photo.jpg'
+                                  : 'Describe the image for screen readers'
+                              }
+                              aria-label={imageEdit.field === 'src' ? 'Image URL' : 'Alt text'}
+                              onChange={(event) => setImageEdit({ ...imageEdit, value: event.target.value })}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                  event.preventDefault()
+                                  applyImageEdit(block, imageEdit)
+                                } else if (event.key === 'Escape') {
+                                  event.preventDefault()
+                                  setImageEdit(null)
+                                }
+                              }}
+                            />
+                            <button
+                              className="primary-btn small"
+                              onMouseDown={(event) => event.preventDefault()}
+                              onClick={() => applyImageEdit(block, imageEdit)}
+                            >
+                              Save
+                            </button>
+                            <button
+                              className="secondary-btn small"
+                              onMouseDown={(event) => event.preventDefault()}
+                              onClick={() => setImageEdit(null)}
+                            >
+                              Cancel
                             </button>
                           </div>
                         )}
@@ -2587,9 +3050,16 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
           </div>
 
           <div className="design-status docs-status">
-            <span>{doc ? `${doc.blocks.length} blocks` : 'No document'}</span>
+            <span>
+              {doc
+                ? `${doc.blocks.length} ${doc.blocks.length === 1 ? 'block' : 'blocks'}`
+                : 'No document'}
+            </span>
             <span>{wordLabel}</span>
             <span className="studio-status-spacer" />
+            <span title={manualZoom === null ? 'Fit to width' : 'Custom zoom'}>
+              {Math.round(zoom * 100)}%{manualZoom === null ? ' fit' : ''}
+            </span>
             {live.session && (
               <button className="studio-live-chip" onClick={() => setShareOpen(true)}>
                 <span className="studio-live-pulse" />
@@ -2653,12 +3123,18 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                     <option value="wide">Wide · 1.37 in</option>
                   </select>
                 </label>
-                <div className="studio-segmented">
-                  <button onClick={() => setZoom((value) => Math.max(0.5, Math.round((value - 0.1) * 10) / 10))}>
+                <div className="studio-segmented docs-zoom-control" role="group" aria-label="Page zoom">
+                  <button onClick={() => stepZoom(-0.1)} title="Zoom out">
                     −
                   </button>
-                  <button onClick={() => setZoom(0.9)}>{Math.round(zoom * 100)}%</button>
-                  <button onClick={() => setZoom((value) => Math.min(1.6, Math.round((value + 0.1) * 10) / 10))}>
+                  <button
+                    className={manualZoom === null ? 'active' : ''}
+                    onClick={() => setManualZoom(null)}
+                    title="Fit to width"
+                  >
+                    {Math.round(zoom * 100)}%{manualZoom === null ? ' fit' : ''}
+                  </button>
+                  <button onClick={() => stepZoom(0.1)} title="Zoom in">
                     +
                   </button>
                 </div>
@@ -2731,15 +3207,30 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                   <small>{doc?.citations?.length || 0}</small>
                   <button
                     className="icon-btn"
-                    onClick={() => setCitationOpen((value) => !value)}
-                    title="Add a citation"
+                    onClick={() => {
+                      if (citationOpen) {
+                        closeCitationForm()
+                      } else {
+                        setEditingCitationId(null)
+                        setCitationDraft({ title: '', author: '', year: '', url: '' })
+                        setCitationOpen(true)
+                      }
+                    }}
+                    title={citationOpen ? 'Close citation form' : 'Add a citation'}
                   >
-                    <Icon name="plus" size={12} />
+                    <Icon name={citationOpen ? 'close' : 'plus'} size={12} />
                   </button>
                 </div>
                 {citationOpen && (
                   <div className="docs-citation-form">
+                    <div className="docs-citation-form-head">
+                      <strong>{editingCitationId ? 'Edit citation' : 'New citation'}</strong>
+                      <button className="icon-btn" onClick={closeCitationForm} title="Cancel">
+                        <Icon name="close" size={11} />
+                      </button>
+                    </div>
                     <input
+                      autoFocus
                       value={citationDraft.title}
                       onChange={(event) => setCitationDraft({ ...citationDraft, title: event.target.value })}
                       placeholder="Title (required)"
@@ -2765,8 +3256,13 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                       placeholder="URL (https://…)"
                       aria-label="Citation URL"
                     />
-                    <button className="primary-btn small studio-wide-btn" onClick={() => void addCitation()}>
-                      <Icon name="plus" size={12} /> Add citation
+                    <button
+                      className="primary-btn small studio-wide-btn"
+                      onClick={() => void addCitation()}
+                      disabled={!citationDraft.title.trim()}
+                    >
+                      <Icon name={editingCitationId ? 'check' : 'plus'} size={12} />{' '}
+                      {editingCitationId ? 'Save citation' : 'Add citation'}
                     </button>
                   </div>
                 )}
@@ -2782,8 +3278,8 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
                         >
                           Cite [{index + 1}]
                         </button>
-                        <button onClick={() => void editCitation(citation)}>Edit</button>
-                        <button className="danger" onClick={() => void deleteCitation(citation)}>
+                        <button onClick={() => editCitation(citation)}>Edit</button>
+                        <button className="danger" onClick={() => deleteCitation(citation)}>
                           Delete
                         </button>
                       </div>
@@ -3089,6 +3585,101 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
             ))}
           </div>
         </div>
+      )}
+
+      {newDocMenu && (
+        <div
+          className="docs-template-menu"
+          style={{ left: newDocMenu.x, top: newDocMenu.y }}
+          role="menu"
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          <span className="docs-menu-label">New from template</span>
+          {DOC_TEMPLATES.map((template) => (
+            <button
+              key={template.id}
+              className="docs-template-menu-item"
+              onClick={() => {
+                setNewDocMenu(null)
+                void createFromTemplate(template)
+              }}
+              disabled={busy === 'create'}
+            >
+              <strong>{template.title}</strong>
+              <span>{template.description}</span>
+            </button>
+          ))}
+          <p className="docs-template-menu-note">Starter content you can edit freely.</p>
+        </div>
+      )}
+
+      {linkDialog && (
+        <StudioModal
+          title="Insert link"
+          subtitle="Turn the selected text into a clickable link"
+          onClose={closeLinkDialog}
+          footer={
+            <>
+              <button className="secondary-btn small" onClick={closeLinkDialog}>
+                Cancel
+              </button>
+              <button
+                className="primary-btn small"
+                onClick={applyLink}
+                disabled={!linkDialog.url.trim()}
+              >
+                Add link
+              </button>
+            </>
+          }
+        >
+          <label className="studio-field">
+            <span>URL</span>
+            <input
+              autoFocus
+              type="url"
+              value={linkDialog.url}
+              placeholder="https://example.com"
+              onChange={(event) => setLinkDialog({ url: event.target.value })}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  applyLink()
+                }
+              }}
+            />
+          </label>
+          <p className="studio-confirm-copy">
+            Links open in the browser and are preserved in DOCX exports. Use mailto:name@example.com for
+            email links.
+          </p>
+        </StudioModal>
+      )}
+
+      {confirmDialog && (
+        <StudioModal
+          title={confirmDialog.title}
+          onClose={() => setConfirmDialog(null)}
+          footer={
+            <>
+              <button className="secondary-btn small" onClick={() => setConfirmDialog(null)}>
+                Cancel
+              </button>
+              <button
+                className="primary-btn small danger"
+                onClick={() => {
+                  const action = confirmDialog.action
+                  setConfirmDialog(null)
+                  void action()
+                }}
+              >
+                {confirmDialog.confirmLabel}
+              </button>
+            </>
+          }
+        >
+          <p className="studio-confirm-copy">{confirmDialog.message}</p>
+        </StudioModal>
       )}
 
       {shareOpen && (

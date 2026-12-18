@@ -366,11 +366,12 @@ export function designBounds(nodes: Array<Pick<DesignNode, 'x' | 'y' | 'width' |
 
 export function designNodeIsVisible(node: DesignNode, page: DesignPage): boolean {
   if (!node.visible || node.opacity <= 0) return false
+  const nodeMap = new Map(page.nodes.map((n) => [n.id, n]))
   let parentId = node.parentId
   const guard = new Set<string>()
   while (parentId && !guard.has(parentId)) {
     guard.add(parentId)
-    const parent = page.nodes.find((entry) => entry.id === parentId)
+    const parent = nodeMap.get(parentId)
     if (!parent) break
     if (!parent.visible) return false
     parentId = parent.parentId
@@ -379,10 +380,11 @@ export function designNodeIsVisible(node: DesignNode, page: DesignPage): boolean
 }
 
 export function designExportBounds(page: DesignPage, frameIds?: string[]): DesignRect {
+  const nodeMap = new Map(page.nodes.map((n) => [n.id, n]))
   if (frameIds && frameIds.length > 0) {
     const frames = frameIds.map((id) => {
-        const frame = page.nodes.find((node) => node.id === id && node.type === 'frame')
-        if (!frame) throw new Error(`Selected frame ${id} was not found on the active page`)
+        const frame = nodeMap.get(id)
+        if (!frame || frame.type !== 'frame') throw new Error(`Selected frame ${id} was not found on the active page`)
         return frame
       })
     return designBounds(frames)
@@ -399,7 +401,7 @@ export function designExportBounds(page: DesignPage, frameIds?: string[]): Desig
       const guard = new Set<string>()
       while (parentId && !guard.has(parentId)) {
         guard.add(parentId)
-        const parent = page.nodes.find((entry) => entry.id === parentId)
+        const parent = nodeMap.get(parentId)
         if (!parent) break
         if (parent.type === 'frame' && parent.clipContent !== false) {
           x = Math.max(x, parent.x)

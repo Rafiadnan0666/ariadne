@@ -62,6 +62,10 @@ export type IconName =
   | 'layers'
   | 'layout'
   | 'dock'
+  | 'undo'
+  | 'redo'
+  | 'image'
+  | 'table'
 
 const PATHS: Record<IconName, React.ReactNode> = {
   back: <polyline points="15 18 9 12 15 6" />,
@@ -316,6 +320,31 @@ const PATHS: Record<IconName, React.ReactNode> = {
   ),
   paperclip: (
     <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+  ),
+  undo: (
+    <>
+      <path d="M9 14 4 9l5-5" />
+      <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+    </>
+  ),
+  redo: (
+    <>
+      <path d="m15 14 5-5-5-5" />
+      <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+    </>
+  ),
+  image: (
+    <>
+      <rect x="3" y="3" width="18" height="18" rx="2.5" />
+      <circle cx="8.5" cy="8.5" r="1.5" />
+      <path d="m21 15-4.5-4.5L5 21" />
+    </>
+  ),
+  table: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M3 10h18M3 15h18M9 4v16" />
+    </>
   ),
 }
 

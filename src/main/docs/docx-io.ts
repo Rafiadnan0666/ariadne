@@ -11,6 +11,7 @@ import {
   createDocDocument,
   escapeDocHtml,
   formatDocCitation,
+  htmlToPlainText,
   normalizeDocTemplate,
   sanitizeDocHtml,
 } from '../../shared/docs'
@@ -116,10 +117,11 @@ const HEADING_STYLES: Record<string, string> = {
 function imageInfo(src: string): { data: Buffer; extension: string; contentType: string } | null {
   const match = String(src || '').match(/^data:image\/([a-zA-Z0-9.+-]+);base64,([\s\S]+)$/)
   if (!match) return null
-  const type = match[1].toLowerCase()
+  const rawType = match[1].toLowerCase()
+  // Normalise the non-standard image/jpg alias so Word accepts the part.
+  const type = rawType === 'jpg' ? 'jpeg' : rawType
   const extension = type === 'jpeg' ? 'jpg' : type === 'svg+xml' ? 'svg' : type
-  const contentType =
-    type === 'jpg' ? 'image/jpeg' : type === 'svg+xml' ? 'image/svg+xml' : `image/${type}`
+  const contentType = type === 'jpeg' ? 'image/jpeg' : type === 'svg+xml' ? 'image/svg+xml' : `image/${type}`
   try {
     return { data: Buffer.from(match[2], 'base64'), extension, contentType }
   } catch {
@@ -603,7 +605,10 @@ export function buildDocxBuffer(document: DocDocument): Buffer {
   </w:abstractNum>
   <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
   ${listNums
-    .map((entry) => `<w:num w:numId="${entry.numId}"><w:abstractNumId w:val="${entry.abstractId}"/></w:num>`)
+    .map(
+      (entry) =>
+        `<w:num w:numId="${entry.numId}"><w:abstractNumId w:val="${entry.abstractId}"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num>`
+    )
     .join('\n  ')}
 </w:numbering>`
   const extensions = new Map(context.images.map((image) => [image.extension, image.contentType]))
@@ -867,11 +872,13 @@ function imageBlockFromParagraph(
   const extent = paragraphXml.match(/<wp:extent\s+cx="(\d+)"\s+cy="(\d+)"/)
   const width = extent ? Math.max(80, Math.round(Number(extent[1]) / 9525)) : 640
   const height = extent ? Math.max(60, Math.round(Number(extent[2]) / 9525)) : 360
+  const docPr = paragraphXml.match(/<wp:docPr\b[^>]*>/)?.[0] || ''
+  const altText = docPr.match(/\bdescr="([^"]*)"/)?.[1] || docPr.match(/\bname="([^"]*)"/)?.[1] || ''
   return createDocBlock({
     type: 'image',
     image: {
       src: `data:${mimeForExtension(extension)};base64,${data.toString('base64')}`,
-      alt: '',
+      alt: altText === 'Image' ? '' : decodeXml(altText),
       width,
       height,
       caption: '',
@@ -1029,8 +1036,13 @@ export function readDocxBuffer(
   if (!documentXml) throw new Error('This .docx file has no word/document.xml part')
   const relationships = new Map<string, string>()
   const relsXml = entries.get('word/_rels/document.xml.rels')?.toString('utf-8') || ''
-  for (const match of relsXml.matchAll(/<Relationship\b[^>]*Id="([^"]+)"[^>]*Target="([^"]+)"[^>]*>/g)) {
-    relationships.set(match[1], decodeXml(match[2]))
+  // Relationship attributes can appear in any order (Word and generators
+  // differ), so read Id and Target independently per tag.
+  for (const match of relsXml.matchAll(/<Relationship\b[^>]*\/?>/g)) {
+    const tag = match[0]
+    const id = tag.match(/\bId="([^"]+)"/)?.[1]
+    const target = tag.match(/\bTarget="([^"]+)"/)?.[1]
+    if (id && target) relationships.set(id, decodeXml(target))
   }
   const numbering = new Map<string, string>()
   const numberingXml = entries.get('word/numbering.xml')?.toString('utf-8') || ''
@@ -1078,6 +1090,15 @@ export function readDocxBuffer(
       continue
     }
     if (!html.replace(/<[^>]+>/g, '').trim() && !/<br>/.test(html)) continue
+    // The writer stores an image caption as the Caption-styled paragraph right
+    // after the drawing. Re-attach it to the image so captions round-trip.
+    if (type === 'caption' && blocks.length > 0) {
+      const previous = blocks[blocks.length - 1]
+      if (previous.type === 'image' && previous.image && !previous.image.caption) {
+        previous.image = { ...previous.image, caption: htmlToPlainText(html).trim() }
+        continue
+      }
+    }
     blocks.push(createDocBlock({ type, html }))
   }
 

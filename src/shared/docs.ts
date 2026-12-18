@@ -328,11 +328,11 @@ export function createDocDocument(
     options.blocks && options.blocks.length > 0
       ? options.blocks.map((block) => createDocBlock(block))
       : [
-          createDocBlock({ type: 'title', html: escapeDocHtml(title) }),
-          createDocBlock({
-            type: 'paragraph',
-            html: 'Start writing. Use the toolbar for headings, lists, tables and images — or ask the AI agent to draft this document.',
-          }),
+          // A fresh document is genuinely blank: the title block shows its
+          // placeholder until the user types, and the body has one empty
+          // paragraph ready for the caret (like Word or Google Docs).
+          createDocBlock({ type: 'title', html: '' }),
+          createDocBlock({ type: 'paragraph', html: '' }),
         ]
   const template = normalizeDocTemplate(options.template)
   const citations = Array.isArray(options.citations)
@@ -507,11 +507,12 @@ export function applyDocOperations(document: DocDocument, operations: DocOperati
   if (changed) {
     next.revision = document.revision + 1
     next.updatedAt = Date.now()
-    // Keep the metadata title aligned with the visible title block.
+    // Keep the metadata title aligned with the visible title block, including
+    // when the user clears the title back to the placeholder state.
     const titleBlock = next.blocks.find((block) => block.type === 'title')
     if (titleBlock) {
       const text = htmlToPlainText(titleBlock.html).trim()
-      if (text) next.title = text.slice(0, 200)
+      next.title = (text || 'Untitled document').slice(0, 200)
     }
   }
   return next
@@ -621,9 +622,13 @@ export function docWordCount(document: DocDocument): number {
 export function docOutline(document: DocDocument): Array<{ id: string; label: string; level: number }> {
   return document.blocks
     .filter((block) => ['title', 'heading1', 'heading2', 'heading3'].includes(block.type))
-    .map((block) => ({
+    .map((block) => ({ block, label: htmlToPlainText(block.html).trim() }))
+    // Empty headings (for example a blank title placeholder) are noise in the
+    // outline; only list headings that actually contain text.
+    .filter((entry) => entry.label.length > 0)
+    .map(({ block, label }) => ({
       id: block.id,
-      label: htmlToPlainText(block.html).trim() || 'Untitled section',
+      label,
       level: block.type === 'title' ? 0 : block.type === 'heading1' ? 1 : block.type === 'heading2' ? 2 : 3,
     }))
 }

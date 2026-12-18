@@ -15,6 +15,7 @@ function createRegistry(
   options: {
     supportsTools: boolean;
     maxSteps?: number;
+    onRequest?: (request: any) => void;
     chatCompletion?: (request: any) => Promise<any>;
   } = { supportsTools: false }
 ) {
@@ -43,6 +44,7 @@ function createRegistry(
     cancelActiveRequest: () => undefined,
     calculateCost: () => undefined,
     chatCompletion: async (request?: any) => {
+      options.onRequest?.(request);
       if (options.chatCompletion) return options.chatCompletion(request);
       const turn = turns.shift() ?? { content: 'Done.' };
       return {
@@ -106,11 +108,11 @@ async function run(
 ): Promise<{
   text: string;
   toolCalls: Array<{ name: string; args: Record<string, unknown>; success: boolean; error?: string }>;
-  steps: Array<{ type: string; content: string }>;
+  steps: Array<{ type: string; content: string; plan?: Array<{ content: string; status: string }> }>;
 }> {
   const { registry, maxSteps } = harness;
   const toolCalls: Array<{ name: string; args: Record<string, unknown>; success: boolean; error?: string }> = [];
-  const steps: Array<{ type: string; content: string }> = [];
+  const steps: Array<{ type: string; content: string; plan?: Array<{ content: string; status: string }> }> = [];
   const originalLog = console.log;
   const originalWarn = console.warn;
   console.log = () => undefined;
@@ -336,7 +338,7 @@ test('plan-only research retries in text protocol until the model calls a tool',
   assert.equal(output.toolCalls[0].args.query, 'Scarlett Johansson career interviews');
   assert.equal(output.toolCalls[0].args.maxSources, 3);
   assert.match(output.text, /read three independent sources/i);
-  assert.ok(output.steps.some((step) => /forcing a text-protocol tool call/i.test(step.content)));
+  assert.ok(output.steps.some((step) => /requiring a real tool call|forcing a text-protocol tool call/i.test(step.content)));
 });
 
 test('text protocol turns claimed access failure into one real attempt', async () => {
@@ -371,6 +373,153 @@ test('native tool calls continue the loop', async () => {
   assert.equal(output.toolCalls.length, 1);
   assert.equal(output.toolCalls[0].name, 'list_tabs');
   assert.match(output.text, /native tool calling worked/i);
+});
+
+test('update_plan emits a live checklist and does not count as a real action', async () => {
+  const harness = createRegistry(
+    [
+      {
+        toolCalls: [
+          {
+            id: 'plan-1',
+            name: 'update_plan',
+            arguments: {
+              plan: [
+                { content: 'List open tabs', status: 'in_progress' },
+                { content: 'Summarize the result', status: 'pending' },
+              ],
+            },
+          },
+        ],
+      },
+      { toolCalls: [{ id: 'tabs-1', name: 'list_tabs', arguments: {} }] },
+      {
+        toolCalls: [
+          {
+            id: 'plan-2',
+            name: 'update_plan',
+            arguments: {
+              plan: [
+                { content: 'List open tabs', status: 'completed' },
+                { content: 'Summarize the result', status: 'in_progress' },
+              ],
+            },
+          },
+        ],
+      },
+      { content: 'There are two tabs open.' },
+    ],
+    { supportsTools: true }
+  );
+
+  const output = await run(harness, 'List my tabs.');
+
+  assert.deepEqual(output.toolCalls.map((call) => call.name), ['update_plan', 'list_tabs', 'update_plan']);
+  assert.equal(output.toolCalls.every((call) => call.success), true);
+  const planSteps = output.steps.filter((step) => Array.isArray(step.plan));
+  assert.equal(planSteps.length, 2);
+  assert.equal(planSteps[0].plan?.length, 2);
+  assert.equal(planSteps[1].plan?.[1].status, 'in_progress');
+  assert.match(output.text, /two tabs open/i);
+});
+
+test('update_plan normalizes multiple in-progress items and allows different nested plans', async () => {
+  const harness = createRegistry(
+    [
+      {
+        toolCalls: [
+          {
+            id: 'plan-a',
+            name: 'update_plan',
+            arguments: {
+              plan: [
+                { content: 'Step A', status: 'in_progress' },
+                { content: 'Step B', status: 'in_progress' },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        toolCalls: [
+          {
+            id: 'plan-b',
+            name: 'update_plan',
+            arguments: {
+              plan: [
+                { content: 'Step C', status: 'in_progress' },
+                { content: 'Step D', status: 'pending' },
+              ],
+            },
+          },
+        ],
+      },
+      { content: 'Plan refined and ready.' },
+    ],
+    { supportsTools: true }
+  );
+
+  const output = await run(harness, 'Make a plan.');
+
+  assert.equal(output.toolCalls.length, 2);
+  assert.equal(output.toolCalls.every((call) => call.success), true);
+  assert.ok(!output.steps.some((step) => /blocked duplicate/i.test(step.content)));
+  const planSteps = output.steps.filter((step) => Array.isArray(step.plan));
+  const firstPlan = planSteps[0].plan || [];
+  assert.equal(firstPlan.filter((item) => item.status === 'in_progress').length, 1);
+  assert.equal(firstPlan[1].status, 'in_progress');
+  assert.match(output.text, /plan refined/i);
+});
+
+test('plan-only retry keeps native tools enabled for native models', async () => {
+  const requests: any[] = [];
+  const harness = createRegistry(
+    [
+      { content: "I'll list the tabs now." },
+      { toolCalls: [{ id: 'tabs-1', name: 'list_tabs', arguments: {} }] },
+      { content: 'Listed the open tabs.' },
+    ],
+    { supportsTools: true, onRequest: (request) => requests.push(request) }
+  );
+
+  const output = await run(harness, 'Open tabs and tell me what is open.');
+
+  assert.deepEqual(output.toolCalls.map((call) => call.name), ['list_tabs']);
+  assert.ok(Array.isArray(requests[1]?.tools) && requests[1].tools.length > 0, 'native tools stay enabled');
+  assert.ok(output.steps.some((step) => /requiring a real tool call/i.test(step.content)));
+  assert.match(output.text, /listed the open tabs/i);
+});
+
+test('repeated distinct tool failures trigger a change-of-approach nudge', async () => {
+  const harness = createRegistry(
+    [
+      { toolCalls: [{ id: 's1', name: 'switch_tab', arguments: { tabId: 'missing-1' } }] },
+      { toolCalls: [{ id: 's2', name: 'switch_tab', arguments: { tabId: 'missing-2' } }] },
+      { toolCalls: [{ id: 's3', name: 'switch_tab', arguments: { tabId: 'missing-3' } }] },
+      { content: 'I could not switch tabs because those tab ids are not open.' },
+    ],
+    { supportsTools: true }
+  );
+
+  const output = await run(harness, 'Switch to the missing tab.');
+
+  assert.equal(output.toolCalls.length, 3);
+  assert.equal(output.toolCalls.every((call) => call.success === false), true);
+  assert.ok(output.steps.some((step) => /three consecutive tool calls failed/i.test(step.content)));
+  assert.match(output.text, /could not switch tabs/i);
+});
+
+test('six consecutive tool failures stop the loop gracefully', async () => {
+  const turns: FakeTurn[] = Array.from({ length: 6 }, (_, index) => ({
+    toolCalls: [{ id: `fail-${index}`, name: 'switch_tab', arguments: { tabId: `missing-${index}` } }],
+  }));
+  const harness = createRegistry(turns, { supportsTools: true, maxSteps: 12 });
+
+  const output = await run(harness, 'Switch to a missing tab.');
+
+  assert.equal(output.toolCalls.length, 6);
+  assert.ok(output.steps.some((step) => /six consecutive tool failures/i.test(step.content)));
+  assert.match(output.text, /several tool calls failed/i);
 });
 
 test('duplicate calls are blocked and the loop still finishes', async () => {

@@ -22,6 +22,7 @@ import type {
 } from '../../../shared/design'
 import {
   activeDesignPage,
+  buildDesignTemplate,
   designBounds,
   designDescendantIds,
   designExportBounds,
@@ -107,6 +108,65 @@ const HANDLES: Array<{ dir: string; x: number; y: number; cursor: string }> = [
 ]
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
+
+interface FramePreset {
+  id: string
+  label: string
+  width: number
+  height: number
+  shape: 'landscape' | 'portrait' | 'square'
+}
+
+const FRAME_PRESETS: FramePreset[] = [
+  { id: 'desktop', label: 'Desktop', width: 1440, height: 900, shape: 'landscape' },
+  { id: 'iphone', label: 'iPhone', width: 390, height: 844, shape: 'portrait' },
+  { id: 'tablet', label: 'Tablet', width: 768, height: 1024, shape: 'portrait' },
+  { id: 'slide', label: 'Presentation', width: 1280, height: 720, shape: 'landscape' },
+  { id: 'square', label: 'Square', width: 1080, height: 1080, shape: 'square' },
+  { id: 'laptop', label: 'Laptop', width: 1280, height: 800, shape: 'landscape' },
+]
+
+const STARTER_TEMPLATES: Array<{
+  title: string
+  subtitle: string
+  prompt: string
+  width: number
+  height: number
+  accent: string
+}> = [
+  {
+    title: 'SaaS landing',
+    subtitle: 'Hero, features, testimonials',
+    prompt: 'A polished SaaS landing page for a modern product with hero, features and customer testimonials',
+    width: 1440,
+    height: 1024,
+    accent: '#7aa2f7',
+  },
+  {
+    title: 'Analytics dashboard',
+    subtitle: 'KPIs, charts, sidebar',
+    prompt: 'A calm analytics dashboard for a climate startup, dark mode, one accent colour',
+    width: 1440,
+    height: 900,
+    accent: '#5fd38d',
+  },
+  {
+    title: 'Mobile app',
+    subtitle: '390 × 844 phone screen',
+    prompt: 'A polished daily habit tracker mobile app screen',
+    width: 390,
+    height: 844,
+    accent: '#f5a97f',
+  },
+  {
+    title: 'Portfolio',
+    subtitle: 'Case studies and contact',
+    prompt: 'A minimal design portfolio landing page for a product designer',
+    width: 1440,
+    height: 1024,
+    accent: '#c6a0f6',
+  },
+]
 
 const GLYPHS: Record<string, React.ReactNode> = {
   select: <path d="M5 3l14 8-6 1.5L10 19z" />,
@@ -365,13 +425,13 @@ function strokeLineStyle(style?: DesignStrokeStyle): 'solid' | 'dashed' | 'dotte
   return style === 'dashed' || style === 'dotted' ? style : 'solid'
 }
 
-function clipPathForNode(node: DesignNode, page: DesignPage): string | undefined {
+function clipPathForNode(node: DesignNode, nodeMap: Map<string, DesignNode>): string | undefined {
   let parentId = node.parentId
   const guard = new Set<string>()
   let clip: { x: number; y: number; width: number; height: number; radius: number } | null = null
   while (parentId && !guard.has(parentId)) {
     guard.add(parentId)
-    const parent = page.nodes.find((entry) => entry.id === parentId)
+    const parent = nodeMap.get(parentId)
     if (!parent) break
     if (parent.type === 'frame' && parent.clipContent !== false) {
       if (!clip) {
@@ -402,14 +462,14 @@ function clipPathForNode(node: DesignNode, page: DesignPage): string | undefined
 
 function clippedFrameBounds(
   node: DesignNode,
-  page: DesignPage
+  nodeMap: Map<string, DesignNode>
 ): { x: number; y: number; width: number; height: number; radius: number } | null {
   let rect: { x: number; y: number; width: number; height: number; radius: number } | null = null
   let parentId = node.parentId
   const guard = new Set<string>()
   while (parentId && !guard.has(parentId)) {
     guard.add(parentId)
-    const parent = page.nodes.find((entry) => entry.id === parentId)
+    const parent = nodeMap.get(parentId)
     if (!parent) break
     if (parent.type === 'frame' && parent.clipContent !== false) {
       if (!rect) {
@@ -602,12 +662,13 @@ async function renderDesignToPng(design: DesignDocument): Promise<{ dataUrl: str
     })
   )
   let skipped = 0
+  const nodeMap = new Map(page.nodes.map((n) => [n.id, n]))
 
   for (const node of page.nodes) {
     if (!designNodeIsVisible(node, page)) continue
     context.save()
     context.globalAlpha = node.opacity
-    const clip = clippedFrameBounds(node, page)
+    const clip = clippedFrameBounds(node, nodeMap)
     if (clip) {
       pathRoundRect(context, clip.x, clip.y, clip.width, clip.height, clip.radius)
       context.clip()
@@ -815,6 +876,9 @@ const ColorField: React.FC<{
   )
 }
 
+const formatFieldNumber = (n: number) =>
+  String(Number.isFinite(n) ? Math.round(n * 100) / 100 : 0)
+
 const NumberField: React.FC<{
   label: string
   value: number
@@ -824,41 +888,118 @@ const NumberField: React.FC<{
   onChange: (value: number) => void
   onCommit: () => void
 }> = ({ label, value, step = 1, min, max, onChange, onCommit }) => {
-  // Local text state so clearing the field to retype doesn't collapse the
-  // value to 0 mid-edit (Number('') === 0 used to jump X/Y/width to ~0).
-  const format = (n: number) => String(Number.isFinite(n) ? Math.round(n * 100) / 100 : 0)
-  const [text, setText] = useState(() => format(value))
+  // A text input with inputMode="decimal" instead of type="number": Chromium
+  // renders type=number with the OS locale (e.g. "870,16") and silently drops
+  // typed commas. Here the value always displays with a dot and accepts both.
+  const [text, setText] = useState(() => formatFieldNumber(value))
   const focusedRef = useRef(false)
+  const cancellingRef = useRef(false)
+  const initialRef = useRef(value)
   useEffect(() => {
-    if (!focusedRef.current) setText(format(value))
+    if (!focusedRef.current) setText(formatFieldNumber(value))
   }, [value])
+  const normalize = (raw: string): number | null => {
+    const trimmed = raw.trim().replace(',', '.')
+    if (trimmed === '') return null
+    const parsed = Number(trimmed)
+    if (!Number.isFinite(parsed)) return null
+    return clamp(parsed, min ?? -Infinity, max ?? Infinity)
+  }
+  const commit = () => {
+    if (cancellingRef.current) {
+      cancellingRef.current = false
+      focusedRef.current = false
+      onCommit()
+      return
+    }
+    const parsed = normalize(text)
+    const next = parsed === null ? value : parsed
+    if (next !== value) onChange(next)
+    setText(formatFieldNumber(next))
+    focusedRef.current = false
+    onCommit()
+  }
   return (
     <label className="studio-field compact">
       <span>{label}</span>
       <input
-        type="number"
+        type="text"
+        inputMode="decimal"
+        autoComplete="off"
+        spellCheck={false}
         value={text}
-        step={step}
-        min={min}
-        max={max}
-        onFocus={() => {
+        onFocus={(event) => {
           focusedRef.current = true
+          cancellingRef.current = false
+          initialRef.current = value
+          event.currentTarget.select()
         }}
         onChange={(event) => {
-          setText(event.target.value)
-          const next = Number(event.target.value)
-          if (Number.isFinite(next) && event.target.value.trim() !== '') onChange(next)
+          const raw = event.target.value
+          setText(raw)
+          const parsed = normalize(raw)
+          if (parsed !== null) onChange(parsed)
         }}
-        onBlur={() => {
-          focusedRef.current = false
-          if (text.trim() === '') setText(format(value))
-          onCommit()
-        }}
+        onBlur={commit}
         onKeyDown={(event) => {
-          if (event.key === 'Enter') onCommit()
+          if (event.key === 'Enter') {
+            event.currentTarget.blur()
+            return
+          }
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            const initial = initialRef.current
+            cancellingRef.current = true
+            setText(formatFieldNumber(initial))
+            if (initial !== value) onChange(initial)
+            event.currentTarget.blur()
+            return
+          }
+          if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+            event.preventDefault()
+            const base = normalize(text) ?? value
+            const delta = (event.key === 'ArrowUp' ? 1 : -1) * step * (event.shiftKey ? 10 : 1)
+            const next = clamp(Math.round((base + delta) * 100) / 100, min ?? -Infinity, max ?? Infinity)
+            setText(formatFieldNumber(next))
+            onChange(next)
+          }
         }}
       />
     </label>
+  )
+}
+
+const LayerNameInput: React.FC<{
+  initial: string
+  onCommit: (name: string) => void
+  onCancel: () => void
+}> = ({ initial, onCommit, onCancel }) => {
+  const [value, setValue] = useState(initial)
+  const committedRef = useRef(false)
+  const finish = (save: boolean) => {
+    if (committedRef.current) return
+    committedRef.current = true
+    if (save && value.trim()) onCommit(value.trim())
+    else onCancel()
+  }
+  return (
+    <input
+      className="studio-layer-name-input"
+      value={value}
+      autoFocus
+      spellCheck={false}
+      aria-label="Layer name"
+      onFocus={(event) => event.currentTarget.select()}
+      onChange={(event) => setValue(event.target.value)}
+      onClick={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+      onBlur={() => finish(true)}
+      onKeyDown={(event) => {
+        event.stopPropagation()
+        if (event.key === 'Enter') finish(true)
+        if (event.key === 'Escape') finish(false)
+      }}
+    />
   )
 }
 
@@ -916,6 +1057,8 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   const [activeFrameId, setActiveFrameId] = useState<string | null>(null)
   const [framePath, setFramePath] = useState<DesignNode[]>([])
   const [showExportMenu, setShowExportMenu] = useState(false)
+  const [showFrameMenu, setShowFrameMenu] = useState(false)
+  const [renamingLayerId, setRenamingLayerId] = useState<string | null>(null)
 
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const titleRef = useRef<HTMLInputElement | null>(null)
@@ -995,6 +1138,34 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   )
   const selectedNode = selectedNodes.length === 1 ? selectedNodes[0] : null
   const layerCount = page?.nodes.length || 0
+  const layerRows = useMemo(() => {
+    if (!page) return [] as Array<{ node: DesignNode; depth: number }>
+    const byId = new Map(page.nodes.map((node) => [node.id, node]))
+    const childrenByParent = new Map<string | null, DesignNode[]>()
+    for (const node of page.nodes) {
+      const parentKey = node.parentId && byId.has(node.parentId) ? node.parentId : null
+      const list = childrenByParent.get(parentKey) || []
+      list.push(node)
+      childrenByParent.set(parentKey, list)
+    }
+    const rows: Array<{ node: DesignNode; depth: number }> = []
+    const visited = new Set<string>()
+    const visit = (parentKey: string | null, depth: number) => {
+      // Later nodes paint on top, so show topmost siblings first like Figma.
+      const siblings = [...(childrenByParent.get(parentKey) || [])].reverse()
+      for (const node of siblings) {
+        if (visited.has(node.id)) continue
+        visited.add(node.id)
+        rows.push({ node, depth })
+        visit(node.id, depth + 1)
+      }
+    }
+    visit(null, 0)
+    for (const node of [...page.nodes].reverse()) {
+      if (!visited.has(node.id)) rows.push({ node, depth: 0 })
+    }
+    return rows
+  }, [page])
 
   // With no design open, target "New design" instead of showing a disabled
   // "This page" segment as active.
@@ -1030,11 +1201,14 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     setFuture([])
     setSelected([])
     setEditingId(null)
+    setRenamingLayerId(null)
+    setShowFrameMenu(false)
   }, [doc?.id])
 
   useEffect(() => {
     setSelected([])
     setEditingId(null)
+    setRenamingLayerId(null)
   }, [doc?.activePageId])
 
   const fitToScreen = useCallback(() => {
@@ -1633,6 +1807,19 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     [applyOps]
   )
 
+  const renameLayer = useCallback(
+    (id: string, name: string) => {
+      const clean = name.trim().slice(0, 80)
+      setRenamingLayerId(null)
+      if (!clean) return
+      const current = docRef.current
+      const node = current ? activeDesignPage(current).nodes.find((entry) => entry.id === id) : null
+      if (!node || node.name === clean) return
+      void flushInspector().then(() => applyOps([{ op: 'update', id, patch: { name: clean } }]))
+    },
+    [applyOps, flushInspector]
+  )
+
   const startEditing = useCallback((node: DesignNode) => {
     setSelected([node.id])
     setEditingText(node.text || '')
@@ -2030,10 +2217,16 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   )
 
   const addCanvasFrame = useCallback(
-    async (kind: 'desktop' | 'mobile' | 'square' = 'desktop') => {
+    async (presetId: string = 'desktop') => {
+      const alias = presetId === 'mobile' ? 'iphone' : presetId
+      const preset = FRAME_PRESETS.find((entry) => entry.id === presetId) || FRAME_PRESETS.find((entry) => entry.id === alias) || FRAME_PRESETS[0]
       const current = docRef.current
       if (!current) {
-        const created = await window.electronAPI.design.create({ title: 'Untitled design' })
+        const created = await window.electronAPI.design.create({
+          title: 'Untitled design',
+          width: preset.width,
+          height: preset.height,
+        })
         if (created) {
           setDoc(created)
           docRef.current = created
@@ -2045,13 +2238,8 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       if (!active) return
       const activePage = activeDesignPage(active)
       const existingFrames = activePage.nodes.filter((node) => node.type === 'frame')
-      let width = kind === 'mobile' ? 320 : kind === 'square' ? 480 : 680
-      let height = kind === 'mobile' ? 600 : kind === 'square' ? 480 : 480
-      if (kind === 'desktop') {
-        width = 680
-        height = 480
-      }
-      const gap = 24
+      const { width, height } = preset
+      const gap = 48
       const viewport = viewportRef.current?.getBoundingClientRect()
       const centerX = viewport ? (viewport.width / 2 - panRef.current.x) / zoomRef.current : width / 2
       const centerY = viewport ? (viewport.height / 2 - panRef.current.y) / zoomRef.current : height / 2
@@ -2060,25 +2248,29 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       let slot = 0
       const overlaps = (x: number, y: number) =>
         existingFrames.some(
-          (frame) => x < frame.x + frame.width + 8 && x + width + 8 > frame.x && y < frame.y + frame.height + 8 && y + height + 8 > frame.y
+          (frame) => x < frame.x + frame.width + 16 && x + width + 16 > frame.x && y < frame.y + frame.height + 16 && y + height + 16 > frame.y
         )
       let x = originX
       let y = originY
       while (slot < 50 && overlaps(x, y)) {
         x += width + gap
-        if (x > originX + 4 * (width + gap)) {
+        if (x > originX + 3 * (width + gap)) {
           x = originX
           y += height + gap
         }
         slot++
       }
+      const baseName = preset.label
+      const sameNamed = existingFrames.filter(
+        (frame) => frame.name === baseName || frame.name.startsWith(`${baseName} `)
+      ).length
       const before = new Set(activePage.nodes.map((node) => node.id))
       const next = await applyOps([
         {
           op: 'add',
           node: {
             type: 'frame',
-            name: `Frame ${existingFrames.length + 1}`,
+            name: sameNamed === 0 ? baseName : `${baseName} ${sameNamed + 1}`,
             x,
             y,
             width,
@@ -2086,7 +2278,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
             fill: '#101116',
             stroke: '#2a3040',
             strokeWidth: 1,
-            radius: 12,
+            radius: preset.id === 'iphone' ? 28 : preset.id === 'tablet' ? 18 : 12,
             clipContent: true,
           },
         },
@@ -2097,9 +2289,47 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           setSelected([created.id])
           setInspectorTab('design')
         }
+        window.setTimeout(fitToScreen, 70)
       }
     },
-    [applyOps]
+    [applyOps, fitToScreen]
+  )
+
+  /** Fill the current empty page with a local, fully editable starter template. */
+  const startFromTemplate = useCallback(
+    async (template: (typeof STARTER_TEMPLATES)[number]) => {
+      const current = docRef.current
+      if (!current || busy) return
+      setBusy('template')
+      try {
+        await flushInspector()
+        const built = buildDesignTemplate(template.prompt, {
+          width: template.width,
+          height: template.height,
+        })
+        const frameIndex = built.nodes.findIndex((node) => node.type === 'frame')
+        const frameId = frameIndex >= 0 ? built.nodes[frameIndex].id : undefined
+        const operations: DesignOperation[] = [
+          { op: 'background', background: '#0b0d12' },
+          ...built.nodes.map((node, index) => ({
+            op: 'add' as const,
+            node: index === frameIndex ? { ...node, name: template.title } : node,
+          })),
+        ]
+        const next = await applyOps(operations)
+        if (!next) return
+        setSelected(frameId ? [frameId] : [])
+        setInspectorTab('design')
+        setTool('select')
+        notify(`Started ${template.title} — every layer is editable.`, 'success')
+        window.setTimeout(fitToScreen, 80)
+      } catch (error) {
+        notify(error instanceof Error ? error.message : String(error), 'error')
+      } finally {
+        setBusy(null)
+      }
+    },
+    [applyOps, busy, fitToScreen, flushInspector, notify]
   )
 
   const triggerClickAnimation = useCallback((node: DesignNode) => {
@@ -2770,19 +3000,35 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           height,
           name: interaction.type === 'text' ? 'Text' : undefined,
         }
+        const pageNodes = activeDesignPage(current).nodes
+        const frameNodes = pageNodes.filter((entry) => entry.type === 'frame')
         const selectedFrame =
           selectedRef.current.length === 1
-            ? activeDesignPage(current).nodes.find(
-                (entry) => entry.id === selectedRef.current[0] && entry.type === 'frame'
-              )
+            ? frameNodes.find((entry) => entry.id === selectedRef.current[0]) || null
             : null
-        const startsInsideSelectedFrame = selectedFrame &&
-          interaction.start.x >= selectedFrame.x &&
-          interaction.start.x <= selectedFrame.x + selectedFrame.width &&
-          interaction.start.y >= selectedFrame.y &&
-          interaction.start.y <= selectedFrame.y + selectedFrame.height
-        if (selectedFrame && startsInsideSelectedFrame) {
-          node.parentId = selectedFrame.id
+        const pointInsideFrame = (frame: DesignNode) =>
+          interaction.start.x >= frame.x &&
+          interaction.start.x <= frame.x + frame.width &&
+          interaction.start.y >= frame.y &&
+          interaction.start.y <= frame.y + frame.height
+        if (interaction.type !== 'frame') {
+          if (selectedFrame && pointInsideFrame(selectedFrame)) {
+            node.parentId = selectedFrame.id
+          } else {
+            // Like Figma, a layer drawn over a frame belongs to the smallest
+            // frame under the start point — no need to pre-select it.
+            let bestFrame: DesignNode | null = null
+            let bestArea = Infinity
+            for (const frame of frameNodes) {
+              if (!pointInsideFrame(frame)) continue
+              const area = frame.width * frame.height
+              if (area < bestArea) {
+                bestArea = area
+                bestFrame = frame
+              }
+            }
+            if (bestFrame) node.parentId = bestFrame.id
+          }
         }
         if (interaction.type === 'text') {
           node.text = 'Double-click to edit'
@@ -2802,6 +3048,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           node.radius = 16
         }
         void applyOps([{ op: 'add', node }]).then((next) => {
+          setDraft(null)
           if (!next) return
           setTool('select')
           const nodes = activeDesignPage(next).nodes
@@ -3010,6 +3257,8 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       }
       if (event.key === 'Escape') {
         setContextMenu(null)
+        setShowFrameMenu(false)
+        setShowExportMenu(false)
         if (editingIdRef.current) cancelText()
         else if (activeFrameId) {
           exitFrame()
@@ -3088,6 +3337,8 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     window.addEventListener('paste', onPaste)
     const onPointerDownGlobal = (event: PointerEvent) => {
       const target = event.target as HTMLElement | null
+      if (!target?.closest?.('[data-frame-menu-toggle], .studio-frame-menu')) setShowFrameMenu(false)
+      if (!target?.closest?.('.studio-export-menu')) setShowExportMenu(false)
       if (target?.closest?.('input, textarea, select, [contenteditable="true"], .design-context-menu')) return
       setContextMenu(null)
     }
@@ -3285,16 +3536,16 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
         </div>
 
         <div className="studio-toolbar-group">
-          <button className="studio-tool" onClick={() => zoomBy(0.9)} title="Zoom out">
+          <button className="studio-tool" onClick={() => zoomBy(0.9)} title="Zoom out (Ctrl+-)" aria-label="Zoom out">
             <Glyph name="zoomOut" />
           </button>
-          <button className="studio-zoom-label" onClick={fitToScreen} title="Fit to screen (Ctrl+0)">
+          <button className="studio-zoom-label" onClick={fitToScreen} title="Fit to screen (Ctrl+0)" aria-label="Current zoom, click to fit view">
             {Math.round(zoom * 100)}%
           </button>
-          <button className="studio-tool" onClick={() => zoomBy(1.1)} title="Zoom in">
+          <button className="studio-tool" onClick={() => zoomBy(1.1)} title="Zoom in (Ctrl+=)" aria-label="Zoom in">
             <Glyph name="zoomIn" />
           </button>
-          <button className="studio-tool" onClick={fitToScreen} title="Fit to screen (Ctrl+0)">
+          <button className="studio-tool" onClick={fitToScreen} title="Fit to screen (Ctrl+0)" aria-label="Fit to screen">
             <Glyph name="fit" />
           </button>
           <span className="studio-toolbar-divider" />
@@ -3305,22 +3556,66 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
               else imageInputRef.current?.click()
             }}
             title="Add image (click to upload, Shift+click for URL)"
+            aria-label="Add image"
           >
             <Glyph name="image" />
           </button>
-          <button
-            className="studio-tool"
-            onClick={() => void addCanvasFrame('desktop')}
-            title="New frame"
-            aria-label="New frame"
-          >
-            <Glyph name="frame" />
-            <span className="studio-tool-plus">+</span>
-          </button>
+          <div className="studio-menu-anchor">
+            <button
+              className={`studio-tool ${showFrameMenu ? 'active' : ''}`}
+              data-frame-menu-toggle
+              onClick={() => setShowFrameMenu((value) => !value)}
+              title="New frame — choose a preset"
+              aria-label="New frame"
+              aria-haspopup="menu"
+              aria-expanded={showFrameMenu}
+            >
+              <Glyph name="frame" />
+              <span className="studio-tool-plus">+</span>
+            </button>
+            {showFrameMenu && (
+              <div className="studio-frame-menu" role="menu" aria-label="Frame presets">
+                <div className="studio-frame-menu-title">Frame presets</div>
+                <div className="studio-frame-preset-grid">
+                  {FRAME_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      role="menuitem"
+                      className="studio-frame-preset"
+                      onClick={() => {
+                        setShowFrameMenu(false)
+                        void addCanvasFrame(preset.id)
+                      }}
+                    >
+                      <span className={`studio-frame-preset-icon is-${preset.shape}`} />
+                      <span className="studio-frame-preset-copy">
+                        <strong>{preset.label}</strong>
+                        <small>
+                          {preset.width} × {preset.height}
+                        </small>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                <div className="studio-frame-menu-sep" />
+                <button
+                  role="menuitem"
+                  className="studio-frame-menu-draw"
+                  onClick={() => {
+                    setShowFrameMenu(false)
+                    setTool('frame')
+                  }}
+                >
+                  <Glyph name="frame" size={13} /> Draw custom frame <kbd>F</kbd>
+                </button>
+              </div>
+            )}
+          </div>
           <button
             className="studio-tool"
             onClick={() => setHtmlOpen(true)}
             title="Convert HTML into editable layers"
+            aria-label="Import HTML"
           >
             <Glyph name="code" />
           </button>
@@ -3328,6 +3623,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
             className={`studio-tool ${live.session ? 'live' : ''}`}
             onClick={() => setShareOpen(true)}
             title="Share or join a live session"
+            aria-label="Share or join live session"
           >
             <Glyph name="share" />
           </button>
@@ -3338,6 +3634,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
               else setShowExportMenu((value) => !value)
             }}
             title="Export (click: menu, Shift+click: export selected frames)"
+            aria-label="Export"
             aria-expanded={showExportMenu}
             disabled={busy === 'png' || !doc}
           >
@@ -3363,6 +3660,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
             className={`studio-tool ${showLeft ? 'active' : ''}`}
             onClick={() => setShowLeft((value) => !value)}
             title="Toggle left panel"
+            aria-label="Toggle left panel"
             aria-pressed={showLeft}
           >
             <Icon name="panel" size={15} />
@@ -3371,6 +3669,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
             className={`studio-tool ${showRight ? 'active' : ''}`}
             onClick={() => setShowRight((value) => !value)}
             title="Toggle inspector"
+            aria-label="Toggle inspector"
             aria-pressed={showRight}
           >
             <Icon name="layout" size={15} />
@@ -3485,16 +3784,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                 <small>{layerCount}</small>
               </div>
               <div className="studio-layer-list">
-                {page &&
-                  [...page.nodes].reverse().map((node) => {
-                    let depth = 0
-                    let parentId = node.parentId
-                    const guard = new Set<string>()
-                    while (parentId && !guard.has(parentId)) {
-                      guard.add(parentId)
-                      depth += 1
-                      parentId = page.nodes.find((entry) => entry.id === parentId)?.parentId || null
-                    }
+                {layerRows.map(({ node, depth }) => {
                     return (
                     <div
                       key={node.id}
@@ -3502,9 +3792,9 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                       className={`studio-layer-row ${selected.includes(node.id) ? 'active' : ''} ${
                         node.visible ? '' : 'is-hidden'
                       } ${node.type === 'group' ? 'is-group' : ''} ${
-                        layerDrop?.id === node.id ? `drop-${layerDrop.position}` : ''
-                      }`}
-                      style={{ marginLeft: Math.min(36, depth * 12) }}
+                        depth > 0 ? 'is-child' : ''
+                      } ${layerDrop?.id === node.id ? `drop-${layerDrop.position}` : ''}`}
+                      style={{ marginLeft: Math.min(48, depth * 14) }}
                       onDragStart={(event) => {
                         layerDragRef.current = node.id
                         event.dataTransfer.effectAllowed = 'move'
@@ -3552,12 +3842,30 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                         if (event.key === 'Enter') setSelected([node.id])
                       }}
                     >
+                      {depth > 0 && <span className="studio-layer-branch" aria-hidden="true" />}
                       <span className="studio-layer-type">
                         <Glyph name={node.type} size={12} />
                       </span>
-                      <span className="studio-layer-name" title={node.name}>
-                        {node.name}
-                      </span>
+                      {renamingLayerId === node.id ? (
+                        <LayerNameInput
+                          initial={node.name}
+                          onCommit={(name) => renameLayer(node.id, name)}
+                          onCancel={() => setRenamingLayerId(null)}
+                        />
+                      ) : (
+                        <span
+                          className="studio-layer-name"
+                          title={`${node.name} — double-click to rename`}
+                          onDoubleClick={(event) => {
+                            event.stopPropagation()
+                            setSelected([node.id])
+                            setInspectorTab('design')
+                            setRenamingLayerId(node.id)
+                          }}
+                        >
+                          {node.name}
+                        </span>
+                      )}
                       <button
                         className="studio-mini-btn"
                         onClick={(event) => {
@@ -3582,7 +3890,16 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                   )
                 })}
                 {page && page.nodes.length === 0 && (
-                  <p className="studio-empty-note">Pick a tool and draw anywhere on the canvas.</p>
+                  <div className="studio-layer-empty">
+                    <span className="studio-layer-empty-mark">
+                      <Glyph name="frame" size={16} />
+                    </span>
+                    <strong>No layers yet</strong>
+                    <p>
+                      Pick a frame preset on the canvas, or draw with a tool — <kbd>F</kbd> frame, <kbd>R</kbd>{' '}
+                      rectangle, <kbd>T</kbd> text.
+                    </p>
+                  </div>
                 )}
               </div>
             </div>
@@ -3618,6 +3935,8 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                     // Show all nodes always (like Figma - all frames visible simultaneously)
                     // Frame navigation is handled via breadcrumb and Escape key
                     const visibleNodes = page.nodes
+                    // Precompute node map for O(1) parent lookups (avoids O(n²) in render loop)
+                    const nodeMap = new Map(page.nodes.map((n) => [n.id, n]))
                     return (
                       <>
                                     {visibleNodes.map((node) => {
@@ -3630,7 +3949,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                                   const guard = new Set<string>()
                                   while (parentId && !guard.has(parentId)) {
                                     guard.add(parentId)
-                                    const parent = page.nodes.find((entry) => entry.id === parentId)
+                                    const parent = nodeMap.get(parentId)
                                     if (!parent) break
                                     if (!parent.visible) effectiveVisible = false
                                     if (parent.locked) effectiveLocked = true
@@ -3638,7 +3957,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                                   }
                                 }
                                 const baseStyle = nodeStyle(node)
-                                const clipPath = clipPathForNode(node, page)
+                                const clipPath = clipPathForNode(node, nodeMap)
                                 const animation = node.animation && node.animation.type !== 'none' ? node.animation : null
                                 const animationClass = animation
                                   ? `design-anim design-anim-trigger-${animation.trigger}${
@@ -3665,59 +3984,81 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                                         : undefined,
                                     }
                                   : {}
+                                const frameSelected = isFrame && selected.includes(node.id)
+                                const frameFocused = isFrame && activeFrameId === node.id
                                 return (
-                                  <div
-                                    key={node.id}
-                                    data-node-id={node.id}
-                                    className={`design-node design-node-${node.type} ${effectiveLocked ? 'is-locked' : ''} ${
-                                      node.type === 'group' ? 'is-group' : ''
-                                    }${isFrame ? ' design-frame' : ''} ${animationClass}`}
-                                    style={{ ...style, ...frameStyle }}
-                                    onPointerDown={(event) => onNodePointerDown(event, node)}
-                                    onContextMenu={(event) => {
-                                      event.preventDefault()
-                                      event.stopPropagation()
-                                      const current = docRef.current
-                                      if (!current) return
-                                      const currentPage = activeDesignPage(current)
-                                      const targetId = designRootAncestor(currentPage.nodes, node.id)
-                                      if (!selectedRef.current.includes(targetId)) {
-                                        setSelected([targetId])
-                                        setInspectorTab('design')
-                                      }
-                                      setContextMenu({ x: event.clientX, y: event.clientY, nodeId: targetId })
-                                    }}
-                                    onDoubleClick={(event) => {
-                                      if (node.type !== 'text') return
-                                      event.stopPropagation()
-                                      startEditing(node)
-                                    }}
-                                  >
-                                    {node.type === 'image' ? (
-                                      node.src ? (
-                                        <img
-                                          src={node.src}
-                                          alt={node.name}
-                                          draggable={false}
-                                          style={{
-                                            width: '100%',
-                                            height: '100%',
-                                            objectFit: node.objectFit || 'cover',
-                                            display: 'block',
-                                            borderRadius: 'inherit',
-                                            pointerEvents: node.locked ? 'none' : 'auto',
-                                            userSelect: 'none',
-                                          }}
-                                        />
-                                      ) : (
-                                        <span className="design-image-placeholder">
-                                          <Icon name="layout" size={18} /> Image
-                                        </span>
-                                      )
-                                    ) : (
-                                      node.text
+                                  <React.Fragment key={node.id}>
+                                    {isFrame && effectiveVisible && zoom >= 0.22 && (
+                                      <div
+                                        className={`design-frame-label ${frameSelected ? 'is-selected' : ''} ${
+                                          frameFocused ? 'is-active-frame' : ''
+                                        }`}
+                                        style={{
+                                          left: node.x,
+                                          top: node.y - 6 / zoom,
+                                          fontSize: 11 / zoom,
+                                        }}
+                                      >
+                                        {node.name}
+                                        {(frameSelected || frameFocused) && (
+                                          <span className="design-frame-label-size">
+                                            {Math.round(node.width)} × {Math.round(node.height)}
+                                          </span>
+                                        )}
+                                      </div>
                                     )}
-                                  </div>
+                                    <div
+                                      data-node-id={node.id}
+                                      className={`design-node design-node-${node.type} ${effectiveLocked ? 'is-locked' : ''} ${
+                                        node.type === 'group' ? 'is-group' : ''
+                                      }${isFrame ? ' design-frame' : ''} ${animationClass}`}
+                                      style={{ ...style, ...frameStyle }}
+                                      onPointerDown={(event) => onNodePointerDown(event, node)}
+                                      onContextMenu={(event) => {
+                                        event.preventDefault()
+                                        event.stopPropagation()
+                                        const current = docRef.current
+                                        if (!current) return
+                                        const currentPage = activeDesignPage(current)
+                                        const targetId = designRootAncestor(currentPage.nodes, node.id)
+                                        if (!selectedRef.current.includes(targetId)) {
+                                          setSelected([targetId])
+                                          setInspectorTab('design')
+                                        }
+                                        setContextMenu({ x: event.clientX, y: event.clientY, nodeId: targetId })
+                                      }}
+                                      onDoubleClick={(event) => {
+                                        if (node.type !== 'text') return
+                                        event.stopPropagation()
+                                        startEditing(node)
+                                      }}
+                                    >
+                                      {node.type === 'image' ? (
+                                        node.src ? (
+                                          <img
+                                            src={node.src}
+                                            alt={node.name}
+                                            draggable={false}
+                                            style={{
+                                              width: '100%',
+                                              height: '100%',
+                                              objectFit: node.objectFit || 'cover',
+                                              display: 'block',
+                                              borderRadius: 'inherit',
+                                              pointerEvents: node.locked ? 'none' : 'auto',
+                                              userSelect: 'none',
+                                            }}
+                                          />
+                                        ) : (
+                                          <span className="design-image-placeholder">
+                                            <Icon name="layout" size={18} /> Image
+                                          </span>
+                                        )
+                                      ) : (
+                                        node.text
+                                      )}
+                                    </div>
+                                  </React.Fragment>
                                 )
                               })}
 
@@ -3885,6 +4226,89 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
               </div>
             )}
 
+            {doc && page && page.nodes.length === 0 && tool === 'select' && !editingNode && (
+              <div
+                className="design-start"
+                onPointerDown={(event) => event.stopPropagation()}
+                onContextMenu={(event) => {
+                  event.preventDefault()
+                  event.stopPropagation()
+                }}
+              >
+                <div className="design-start-card">
+                  <div className="design-start-head">
+                    <span className="design-start-mark">
+                      <Glyph name="frame" size={18} />
+                    </span>
+                    <div>
+                      <strong>Start your design</strong>
+                      <p>Pick a frame preset or let Ariadne generate an editable layout.</p>
+                    </div>
+                  </div>
+
+                  <div className="design-start-label">Blank frames</div>
+                  <div className="design-start-presets">
+                    {FRAME_PRESETS.slice(0, 5).map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className="design-start-preset"
+                        disabled={Boolean(busy)}
+                        title={`Add ${preset.label} frame — ${preset.width} × ${preset.height}`}
+                        onClick={() => void addCanvasFrame(preset.id)}
+                      >
+                        <span className={`design-start-preset-shape is-${preset.shape}`}>
+                          <span />
+                        </span>
+                        <span className="design-start-preset-name">{preset.label}</span>
+                        <small>
+                          {preset.width} × {preset.height}
+                        </small>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="design-start-divider">
+                    <span>or start from a template</span>
+                  </div>
+
+                  <div className="design-start-templates">
+                    {STARTER_TEMPLATES.map((template) => (
+                      <button
+                        key={template.title}
+                        type="button"
+                        className="design-start-template"
+                        disabled={Boolean(busy)}
+                        onClick={() => void startFromTemplate(template)}
+                      >
+                        <span
+                          className="design-start-template-thumb"
+                          style={{ '--tpl-accent': template.accent } as React.CSSProperties}
+                        >
+                          <span className="tpl-bar" />
+                          <span className="tpl-hero" />
+                          <span className="tpl-cards">
+                            <i />
+                            <i />
+                            <i />
+                          </span>
+                        </span>
+                        <span className="design-start-template-copy">
+                          <strong>{template.title}</strong>
+                          <small>{template.subtitle}</small>
+                        </span>
+                        <Glyph name="sparkle" size={12} />
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="design-start-foot">
+                    Tip: press <kbd>F</kbd> for the Frame tool, or drop an image anywhere on the canvas.
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="design-cursors">
               {cursorList.map((cursor) => (
                 <div
@@ -3906,7 +4330,9 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
           </div>
 
           <div className="design-status">
-            <span>{doc ? `${layerCount} layers` : 'No design'}</span>
+            <span>
+              {doc ? `${layerCount} ${layerCount === 1 ? 'layer' : 'layers'}` : loading ? 'Loading…' : 'No design'}
+            </span>
             {selected.length > 0 && (
               <span>
                 {selected.length} selected · X {Math.round(selectedNodes[0]?.x || 0)} Y {Math.round(selectedNodes[0]?.y || 0)}
@@ -4438,8 +4864,32 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                       <small>{page?.name}</small>
                     </div>
                     <div className="studio-empty-note">
-                      The canvas is unbounded. Frames group and clip layers, and define the areas you export. Hold{' '}
-                      <kbd>Space</kbd> to pan; use <kbd>Ctrl</kbd> + wheel to zoom.
+                      Frames group and clip layers, and define export areas. Hold <kbd>Space</kbd> to pan; use{' '}
+                      <kbd>Ctrl</kbd> + wheel to zoom.
+                    </div>
+                    <div className="studio-panel-head" style={{ marginTop: 4 }}>
+                      <span>Frame presets</span>
+                      <small>Click to add</small>
+                    </div>
+                    <div className="studio-preset-grid">
+                      {FRAME_PRESETS.slice(0, 4).map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className="studio-preset-btn"
+                          disabled={Boolean(busy)}
+                          onClick={() => void addCanvasFrame(preset.id)}
+                          title={`Add ${preset.label} — ${preset.width} × ${preset.height}`}
+                        >
+                          <span className={`studio-preset-shape is-${preset.shape}`} />
+                          <span className="studio-preset-copy">
+                            <strong>{preset.label}</strong>
+                            <small>
+                              {preset.width} × {preset.height}
+                            </small>
+                          </span>
+                        </button>
+                      ))}
                     </div>
                     <div className="studio-inspector-actions">
                       <button className="secondary-btn small" onClick={() => void addCanvasFrame('desktop')}>

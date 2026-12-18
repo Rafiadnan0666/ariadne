@@ -339,10 +339,12 @@ class DesignStore {
     }
 
     const downloads = app.getPath('downloads')
+    // Precompute node map for O(1) lookups
+    const nodeMap = new Map(page.nodes.map((n) => [n.id, n]))
     const selectedFrame = options.selectedFrameIds?.length === 1
-      ? page.nodes.find((node) => node.id === options.selectedFrameIds?.[0] && node.type === 'frame')
+      ? nodeMap.get(options.selectedFrameIds[0])
       : undefined
-    if (options.selectedFrameIds?.length === 1 && !selectedFrame) {
+    if (options.selectedFrameIds?.length === 1 && (!selectedFrame || selectedFrame.type !== 'frame')) {
       throw new Error(`Selected frame ${options.selectedFrameIds[0]} was not found on the active page`)
     }
     const frameSuffix = selectedFrame
@@ -359,13 +361,13 @@ class DesignStore {
     if (options.selectedFrameIds && options.selectedFrameIds.length > 0) {
       bounds = designExportBounds(page, options.selectedFrameIds)
       const selectedFrames = options.selectedFrameIds.map((id) => {
-        const frame = page.nodes.find((node) => node.id === id && node.type === 'frame')
-        if (!frame) throw new Error(`Selected frame ${id} was not found on the active page`)
+        const frame = nodeMap.get(id)
+        if (!frame || frame.type !== 'frame') throw new Error(`Selected frame ${id} was not found on the active page`)
         return frame
       })
       const includedIds = new Set<string>()
       const addSubtree = (nodeId: string) => {
-        const node = page.nodes.find((n) => n.id === nodeId)
+        const node = nodeMap.get(nodeId)
         if (!node || includedIds.has(node.id)) return
         includedIds.add(node.id)
         for (const child of page.nodes.filter((entry) => entry.parentId === node.id)) addSubtree(child.id)
@@ -376,7 +378,7 @@ class DesignStore {
         const seen = new Set<string>()
         while (parentId && !seen.has(parentId)) {
           seen.add(parentId)
-          const parent = page.nodes.find((node) => node.id === parentId)
+          const parent = nodeMap.get(parentId)
           if (!parent) break
           if (parent.type === 'frame') includedIds.add(parent.id)
           parentId = parent.parentId
@@ -467,9 +469,10 @@ function buildDesignExportHtml(
   scale: number,
   bounds: { x: number; y: number; width: number; height: number }
 ): string {
+  const nodeMap = new Map(page.nodes.map((n) => [n.id, n]))
   const layersHtml = page.nodes
     .filter((node) => designNodeIsVisible(node, page))
-    .map((node) => `<div class="node-wrap" style="${nodeToCss(node, page, bounds)}">${nodeContent(node)}</div>`)
+    .map((node) => `<div class="node-wrap" style="${nodeToCss(node, nodeMap, bounds)}">${nodeContent(node)}</div>`)
     .join('')
 
   return `<!DOCTYPE html>
@@ -502,13 +505,13 @@ function strokeCss(node: DesignNode): string {
   return `${node.strokeWidth}px ${style} ${safeCssValue(node.stroke, 'transparent')}`
 }
 
-function clipCssForNode(node: DesignNode, page: DesignPage): string {
+function clipCssForNode(node: DesignNode, nodeMap: Map<string, DesignNode>): string {
   let parentId = node.parentId
   const guard = new Set<string>()
   let clip: { x: number; y: number; width: number; height: number; radius: number } | null = null
   while (parentId && !guard.has(parentId)) {
     guard.add(parentId)
-    const parent = page.nodes.find((entry) => entry.id === parentId)
+    const parent = nodeMap.get(parentId)
     if (!parent) break
     if (parent.type === 'frame' && parent.clipContent !== false) {
       if (!clip) {
@@ -539,7 +542,7 @@ function clipCssForNode(node: DesignNode, page: DesignPage): string {
 
 function nodeToCss(
   node: DesignNode,
-  page?: DesignPage,
+  nodeMap: Map<string, DesignNode>,
   origin: { x: number; y: number } = { x: 0, y: 0 }
 ): string {
   const parts = [
@@ -563,8 +566,8 @@ function nodeToCss(
       `backdrop-filter: blur(${Math.min(100, node.backdropBlur)}px)`
     )
   }
-  if (page) {
-    const clip = clipCssForNode(node, page)
+  if (nodeMap) {
+    const clip = clipCssForNode(node, nodeMap)
     if (clip) parts.push(`clip-path: ${clip}`)
   }
   return parts.join('; ')

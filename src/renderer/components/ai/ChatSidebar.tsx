@@ -3,6 +3,7 @@ import type { ModelInfoDTO, ProviderConfigDTO, TabDTO } from '../../types'
 import { Icon } from '../Icon'
 import { Logo } from '../Logo'
 import { parseToolCallsInContent, type ParsedToolCall } from '../../../shared/tool-calls'
+import type { AgentPlanItem } from '../../../shared/agent'
 
 // Simple markdown renderer for AI responses
 const MarkdownRenderer: React.FC<{ content: string }> = ({ content }) => {
@@ -100,6 +101,7 @@ interface AgentToolDefinition {
 interface AgentStep {
   type: 'plan' | 'execute' | 'observe'
   content: string
+  plan?: AgentPlanItem[]
 }
 
 interface ToolResult {
@@ -141,6 +143,7 @@ interface ChatMessage {
   toolCalls?: ToolCall[]
   toolResults?: ToolResultEntry[]
   steps?: AgentStep[]
+  plan?: AgentPlanItem[]
   attachments?: ChatAttachment[]
   timestamp?: number
 }
@@ -237,6 +240,32 @@ const ToolResultList: React.FC<{ results: ToolResultEntry[] }> = ({ results }) =
     ))}
   </div>
 )
+
+const AgentPlanList: React.FC<{ plan: AgentPlanItem[]; compact?: boolean }> = ({ plan, compact }) => {
+  const completed = plan.filter((item) => item.status === 'completed').length
+  return (
+    <div className={`ai-agent-plan ${compact ? 'is-compact' : ''}`}>
+      <div className="ai-agent-plan-header">
+        <span className="ai-agent-plan-title">
+          <Icon name="layers" size={11} /> Plan
+        </span>
+        <span className="ai-agent-plan-count">
+          {completed}/{plan.length} done
+        </span>
+      </div>
+      <ol className="ai-agent-plan-items">
+        {plan.map((item, index) => (
+          <li key={`${index}-${item.content}`} className={`ai-agent-plan-item ${item.status}`}>
+            <span className="ai-agent-plan-marker" aria-hidden="true">
+              {item.status === 'completed' ? <Icon name="check" size={10} /> : null}
+            </span>
+            <span className="ai-agent-plan-content">{item.content}</span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  )
+}
 
 const AgentTrace: React.FC<{
   steps: AgentStep[]
@@ -428,6 +457,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const [agentMode, setAgentMode] = useState(false)
   const [agentTools, setAgentTools] = useState<AgentToolDefinition[]>([])
   const [agentSteps, setAgentSteps] = useState<AgentStep[]>([])
+  const [agentPlan, setAgentPlan] = useState<AgentPlanItem[]>([])
   const [agentRunning, setAgentRunning] = useState(false)
   const [pendingToolCall, setPendingToolCall] = useState<PendingToolCall | null>(null)
   const [pendingToolCalls, setPendingToolCalls] = useState<PendingToolCall[]>([])
@@ -444,6 +474,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   // Agent events arrive faster than React state updates; refs keep the final
   // message complete even when the loop finishes during a render.
   const agentTraceRef = useRef<AgentStep[]>([])
+  const agentPlanRef = useRef<AgentPlanItem[]>([])
   const agentCallsRef = useRef<ToolCall[]>([])
   const agentResultsRef = useRef<Array<{ toolCallId: string; success: boolean; result?: unknown; error?: string }>>([])
 
@@ -551,6 +582,8 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       setActiveSessionId(session.id)
       setMessages(restored)
       setAgentSteps([])
+      setAgentPlan([])
+      agentPlanRef.current = []
       setPendingToolCalls([])
       setAgentHandoff(null)
       setSwarmTasks([])
@@ -811,6 +844,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
     const unsub = window.electronAPI.ai.onAgentStep((step: AgentStep) => {
       agentTraceRef.current = [...agentTraceRef.current, step]
       setAgentSteps((prev) => [...prev, step])
+      if (Array.isArray(step.plan) && step.plan.length > 0) {
+        agentPlanRef.current = step.plan
+        setAgentPlan(step.plan)
+      }
     })
     return () => unsub()
   }, [isOpen])
@@ -1242,6 +1279,8 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
     setLoading(false)
     setAgentRunning(false)
     setAgentSteps([])
+    setAgentPlan([])
+    agentPlanRef.current = []
     setPendingToolCalls([])
     setAgentHandoff(null)
     setSwarmTasks([])
@@ -1340,6 +1379,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       }
 
       agentTraceRef.current = []
+      agentPlanRef.current = []
       agentCallsRef.current = []
       agentResultsRef.current = []
 
@@ -1349,6 +1389,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       setLoading(true)
       setAgentRunning(true)
       setAgentSteps([])
+      setAgentPlan([])
       setPendingToolCalls([])
       setAgentHandoff(null)
       setSwarmTasks([])
@@ -1363,6 +1404,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         const finalToolCalls = agentCallsRef.current
         const finalToolResults = agentResultsRef.current
         const finalSteps = agentTraceRef.current
+        const finalPlan = agentPlanRef.current.length > 0 ? agentPlanRef.current : undefined
         const rawContent = result.choices?.[0]?.message?.content
         const finalContent = Array.isArray(rawContent)
           ? rawContent
@@ -1390,6 +1432,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                   toolCalls: finalToolCalls,
                   toolResults: finalToolResults,
                   steps: finalSteps,
+                  plan: finalPlan,
                 }
               : message
           )
@@ -1407,6 +1450,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                   toolCalls: agentCallsRef.current,
                   toolResults: agentResultsRef.current,
                   steps: agentTraceRef.current,
+                  plan: agentPlanRef.current.length > 0 ? agentPlanRef.current : undefined,
                 }
               : entry
           )
@@ -1449,6 +1493,8 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const clearChat = useCallback(() => {
     setMessages([])
     setAgentSteps([])
+    setAgentPlan([])
+    agentPlanRef.current = []
     setPendingToolCalls([])
     setAgentHandoff(null)
     setSwarmTasks([])
@@ -2224,7 +2270,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         </span>
       </div>
 
-      {agentMode && agentRunning && agentSteps.length > 0 && (
+      {agentMode && agentRunning && (agentSteps.length > 0 || agentPlan.length > 0) && (
         <div className="ai-agent-steps">
           <div className="ai-agent-steps-header">
             <span className="ai-agent-steps-title">
@@ -2238,6 +2284,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               </span>
             )}
           </div>
+          {agentPlan.length > 0 && <AgentPlanList plan={agentPlan} compact />}
           <div className="ai-agent-steps-list">
             {agentSteps.map((step, index) => (
               <div key={index} className={`ai-agent-step ${step.type}`}>
@@ -2474,6 +2521,9 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                       )
                     )}
                   </div>
+                )}
+                {message.plan && message.plan.length > 0 && (
+                  <AgentPlanList plan={message.plan} />
                 )}
                 {message.steps && message.steps.length > 0 ? (
                   <AgentTrace

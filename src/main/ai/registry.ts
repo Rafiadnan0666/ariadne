@@ -41,12 +41,14 @@ import {
   runSwarmTasks,
 } from './swarm';
 import {
+  AgentPlanItem,
   DEFAULT_AGENT_PERMISSIONS,
   FORM_APPROVAL_TOOLS,
   RESEARCH_APPROVAL_TOOLS,
   TOOL_PERMISSION,
   permissionDeniedMessage,
 } from '../../shared/agent';
+import { compactOldToolResults, toolCallSignature } from './loop-guards';
 import { researchStore } from '../research/store';
 import { designStore } from '../design/store';
 import { docsStore } from '../docs/store';
@@ -984,7 +986,7 @@ export class ProviderRegistry {
     request: ChatCompletionRequest,
     context: AgentToolContext,
     onToolCall: (toolCall: ToolCall, result: { success: boolean; result?: unknown; error?: string; denied?: boolean }) => void,
-    onStep: (step: { type: 'plan' | 'execute' | 'observe'; content: string }) => void,
+    onStep: (step: { type: 'plan' | 'execute' | 'observe'; content: string; plan?: AgentPlanItem[] }) => void,
     maxSteps: number = 12
   ): Promise<ChatCompletionResponse> {
     const modelId = request.model;
@@ -1118,6 +1120,7 @@ export class ProviderRegistry {
 You drive real Chromium tabs, read pages, fill forms on the user's behalf, and produce citation-rich research in a local workspace.
 
 AVAILABLE TOOLS — USE EXACT PARAMETER NAMES:
+- update_plan({ "plan": [{ "content": "step description", "status": "pending" | "in_progress" | "completed" }] }) — maintain a short live checklist for multi-step work. This is planning only and is NOT a real action.
 - navigate({ "url": "https://..." }) — go to URL or search query in CURRENT tab only
 - search({ "query": "search terms" }) — search web, returns links + snippets directly
 - research({ "query": "topic", "maxSources": 4 }) — SEARCH + OPEN MULTIPLE TABS + READ EVERY PAGE in one call. Use this first for research, comparisons, papers and fact-checking
@@ -1206,8 +1209,16 @@ LOGINS AND HUMAN CHECKS
 - You must NEVER type a password, one-time code, or account credential, and never submit a login/sign-up/authentication form. This is enforced at runtime.
 - If a login, CAPTCHA, payment confirmation, or identity check blocks progress, call request_user_action with clear instructions and stop. Do not attempt to bypass it.
 
+PLANNING AND CONTINUOUS EXECUTION
+- For any task that needs two or more tool calls, call update_plan FIRST with 2-6 short, concrete steps and exactly one item in_progress.
+- After update_plan, immediately call the next real tool for the in-progress step. Never stop after only updating the plan.
+- Keep working autonomously until the user's request is complete or blocked. Do not pause to ask permission between steps; use the tools you have.
+- Update the plan as steps finish: mark the finished item completed and the next one in_progress. Mark all items completed before writing the final answer.
+- If a tool fails, read the error and change approach once (different tool, query, selector or arguments). Never loop on the same failing action; after repeated failures, report the blocker clearly with what you tried.
+- Prefer batching related reads and edits in one step; avoid unnecessary round trips.
+
 RULES
-1. NEVER call the same tool with identical arguments twice. Duplicates are rejected automatically.
+1. NEVER call the same tool with identical arguments twice (including nested arguments). Duplicates are rejected automatically.
 2. Treat user requests to open, find, or search a named site as browser actions: search the web for that site/person, then use open_tabs({"urls":[...]}) for the actual matching result URLs. Never claim browsing is unavailable when tools are listed.
 3. Respect the exact content type and action named by the user: profile/page, post, reel, comment, link, and button are different targets. Never substitute a reel/post for a profile, a profile for a post, or a comment action for opening a page. Use the matching URL path or visible control, then verify the resulting URL/state before claiming success. If the target is ambiguous, ask; do not guess.
 4. For requests asking for official social-media profiles, do not use a post, reel, video, hashtag, or search page as a profile. Search each person separately with the platform domain, verify a profile URL, then open only profile URLs. Never guess handles; report names you could not verify.
@@ -1266,10 +1277,14 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     ]);
     let lastAssistantText = '';
     let consecutiveBlockedSteps = 0;
+    let consecutiveToolFailures = 0;
     let emptyResponseRetries = 0;
     let unparsedCallRetries = 0;
     let planOnlyRetries = 0;
+    let planUpdateOnlySteps = 0;
+    let planUpdateNudged = false;
     let hasExecutedTool = false;
+    let latestPlan: AgentPlanItem[] = [];
 
     // Native tool calls are preferred, but many proxies/models either omit the
     // capability flag or reject the `tools` field. Both cases fall back to the
@@ -1294,16 +1309,7 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         : usage;
     };
 
-    const signatureOf = (toolCall: ToolCall): string => {
-      const raw = toolCall.function.arguments || '{}';
-      try {
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        const stable = JSON.stringify(parsed, Object.keys(parsed).sort());
-        return `${toolCall.function.name}:${stable}`;
-      } catch {
-        return `${toolCall.function.name}:${raw}`;
-      }
-    };
+    const signatureOf = (toolCall: ToolCall): string => toolCallSignature(toolCall);
 
     const finalize = (content: string, finishReason = 'stop'): ChatCompletionResponse => {
       const safeContent =
@@ -1391,13 +1397,17 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
       // with a usable response instead of a stream of tool calls.
       const nearStepLimit = steps >= stepBudget - 1;
 
+      // Long continuous runs should not overflow the model context. Trim very
+      // old large tool outputs while keeping the most recent evidence intact.
+      compactOldToolResults(messages);
+
       // Get model response with tools, or with the text protocol when the
       // provider/model cannot accept native tools.
-      const requestMessages = useNativeTools ? messages : textModeMessages(messages);
-      if (!useNativeTools && nearStepLimit) {
+      const requestMessages = useNativeTools ? [...messages] : textModeMessages(messages);
+      if (nearStepLimit) {
         requestMessages.push({
           role: 'user',
-          content: 'Step limit reached. Do not call any tools. Write the final answer now using the evidence already gathered.',
+          content: 'Step limit reached. Do not call any tools. Mark finished plan items completed if you can, then write the final answer now using the evidence already gathered.',
         });
       }
 
@@ -1518,8 +1528,10 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
       if (toolCalls.length > 0) {
         messages.push(message);
         let blockedThisStep = 0;
+        let onlyPlanUpdates = true;
 
         for (const toolCall of toolCalls) {
+          if (toolCall.function.name !== 'update_plan') onlyPlanUpdates = false;
           const signature = signatureOf(toolCall);
           const timesCalled = callSignatures.get(signature) ?? 0;
           const maxSameCall = repeatableReads.has(toolCall.function.name) ? 2 : 1;
@@ -1563,7 +1575,12 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
           if (termination) {
             return finalize(terminationMessage());
           }
-          hasExecutedTool = true;
+          if (toolCall.function.name !== 'update_plan') hasExecutedTool = true;
+          if (toolResult.success) {
+            consecutiveToolFailures = 0;
+          } else {
+            consecutiveToolFailures++;
+          }
           onToolCall(toolCall, toolResult);
 
           const resultValue =
@@ -1583,12 +1600,26 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
             content: toolContent as any,
           });
 
-          onStep({
-            type: 'observe',
-            content: toolResult.success
-              ? `Result: ${JSON.stringify(resultValue).slice(0, 200)}`
-              : `Error: ${toolResult.error}`,
-          });
+          if (toolCall.function.name === 'update_plan' && toolResult.success) {
+            const planResult = toolResult.result as { plan?: AgentPlanItem[] } | undefined;
+            if (Array.isArray(planResult?.plan) && planResult.plan.length > 0) {
+              latestPlan = planResult.plan;
+            }
+            const completed = latestPlan.filter((item) => item.status === 'completed').length;
+            const active = latestPlan.find((item) => item.status === 'in_progress');
+            onStep({
+              type: 'plan',
+              content: `Plan updated (${completed}/${latestPlan.length} done)${active ? ` · next: ${active.content}` : ''}`,
+              plan: latestPlan,
+            });
+          } else {
+            onStep({
+              type: 'observe',
+              content: toolResult.success
+                ? `Result: ${JSON.stringify(resultValue).slice(0, 200)}`
+                : `Error: ${toolResult.error}`,
+            });
+          }
 
           // Hand control back to the user for logins/CAPTCHAs instead of
           // letting the model keep probing an authentication form.
@@ -1616,6 +1647,47 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
             lastAssistantText ||
               'I stopped because the agent kept repeating the same actions without making progress. Please rephrase the request or try again.'
           );
+        }
+
+        // Repeated distinct failures (wrong selector, broken URL, denied
+        // action) should change the approach, not burn the whole step budget.
+        if (consecutiveToolFailures >= 6) {
+          onStep({ type: 'observe', content: 'Six consecutive tool failures; stopping instead of repeating the same approach.' });
+          return finalize(
+            lastAssistantText ||
+              'I stopped after several tool calls failed in a row. Check the target, permissions or network access, then ask me to continue with a different approach.'
+          );
+        }
+        if (consecutiveToolFailures === 3) {
+          messages.push({
+            role: 'user',
+            content:
+              'The last three tool calls failed. Do not repeat the same approach. Diagnose the error and try a different tool or different arguments once, or finish with a clear explanation of what blocked you.',
+          });
+          onStep({ type: 'observe', content: 'Three consecutive tool calls failed; asking the model to change approach.' });
+        }
+
+        // Updating only the plan is not real progress. Allow one update before
+        // nudging, and stop if the model keeps rewriting the plan forever.
+        if (onlyPlanUpdates && blockedThisStep === 0) {
+          planUpdateOnlySteps++;
+          if (planUpdateOnlySteps === 2 && !planUpdateNudged) {
+            planUpdateNudged = true;
+            messages.push({
+              role: 'user',
+              content:
+                'You updated the plan without executing any real tool. Do not stop at planning: call the tool for the in-progress step now, or mark all steps completed and write the final answer.',
+            });
+            onStep({ type: 'observe', content: 'Plan updated without action; reminding the model to execute the next step.' });
+          } else if (planUpdateOnlySteps >= 4) {
+            return finalize(
+              lastAssistantText ||
+                'I stopped because the plan kept being rewritten without any action. Please rephrase the request or try again.'
+            );
+          }
+        } else if (!onlyPlanUpdates) {
+          planUpdateOnlySteps = 0;
+          planUpdateNudged = false;
         }
 
         emptyResponseRetries = 0;
@@ -1686,14 +1758,21 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
       const unresolvedPlan = requestedToolAction && promisedToolAction;
       if ((unresolvedPlan || missingRequestedSources || missingOpenAction || actionIntent && !hasExecutedTool) && planOnlyRetries < 2) {
         planOnlyRetries++;
-        useNativeTools = false;
+        // Keep native tool calling enabled for models that support it; the
+        // nudge works in both protocols and avoids permanently downgrading
+        // the rest of the run to the text protocol.
         messages.push({ role: 'assistant', content: finalText });
         messages.push({
           role: 'user',
           content:
-            'Do not describe or promise an action. If the user asked to open URLs already present in this conversation, call open_tabs now with those exact URLs and background:true. For other actions, call the matching tool using exactly one JSON line, e.g. {"tool":"research","args":{"query":"...","maxSources":5}}. Use search for a simple lookup; research for multiple sources. Do not claim success until the tool returns success.',
+            'Do not describe or promise an action. If the user asked to open URLs already present in this conversation, call open_tabs now with those exact URLs and background:true. For other actions, call the matching tool now (native tool call if available, otherwise exactly one JSON line, e.g. {"tool":"research","args":{"query":"...","maxSources":5}}). Use search for a simple lookup; research for multiple sources. Do not claim success until the tool returns success.',
         });
-        onStep({ type: 'observe', content: `The model announced a plan without acting; forcing a text-protocol tool call (${planOnlyRetries}/2).` });
+        onStep({
+          type: 'observe',
+          content: useNativeTools
+            ? `The model announced a plan without acting; requiring a real tool call (${planOnlyRetries}/2).`
+            : `The model announced a plan without acting; forcing a text-protocol tool call (${planOnlyRetries}/2).`,
+        });
         continue;
       }
 

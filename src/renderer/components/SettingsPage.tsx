@@ -1630,11 +1630,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       <input
                         type="number"
                         min="2"
-                        max="60"
+                        max="200"
                         value={permissions.maxSteps}
                         onChange={(event) => patchPermissions({ maxSteps: Number(event.target.value) })}
                       />
-                      <small>Tool calls allowed per run.</small>
+                      <small>Tool calls allowed per run (set higher for complex tasks).</small>
                     </label>
                   </div>
                 </div>
