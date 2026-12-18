@@ -2336,30 +2336,31 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     const animation = node.animation
     if (!animation || animation.trigger !== 'click' || animation.type === 'none') return
     const id = node.id
+    // Clean up any existing timer for this node
     const existing = animationTimersRef.current.get(id)
-    if (existing) window.clearTimeout(existing)
-    const finish = () => {
+    if (existing) {
+      window.clearTimeout(existing)
       animationTimersRef.current.delete(id)
-      setPlayingAnimations((current) => {
-        if (!(id in current)) return current
-        const copy = { ...current }
-        delete copy[id]
-        return copy
-      })
     }
-    // Restart cleanly even if the animation is still playing from a previous click.
+    // Immediately remove any playing state so we start fresh
     setPlayingAnimations((current) => {
-      if (!(id in current)) return current
       const copy = { ...current }
       delete copy[id]
       return copy
     })
+    // Start the animation after a small delay
     const start = window.setTimeout(() => {
       setPlayingAnimations((current) => ({ ...current, [id]: Date.now() }))
-      const timer = window.setTimeout(finish, animation.duration + animation.delay + 80)
+      const timer = window.setTimeout(() => {
+        animationTimersRef.current.delete(id)
+        setPlayingAnimations((current) => {
+          const copy = { ...current }
+          delete copy[id]
+          return copy
+        })
+      }, animation.duration + animation.delay + 80)
       animationTimersRef.current.set(id, timer)
     }, 24)
-    animationTimersRef.current.set(id, start)
   }, [])
 
   useEffect(() => {

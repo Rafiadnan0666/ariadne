@@ -9410,13 +9410,7 @@ body {
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
-  background-color: color-mix(in srgb, var(--bg-darker) 92%, #000000);
-  background-image: radial-gradient(
-    circle at 1px 1px,
-    color-mix(in srgb, var(--text-primary) 10%, transparent) 1px,
-    transparent 0
-  );
-  background-size: 22px 22px;
+  background-color: var(--bg-darker);
   cursor: default;
 }
 
@@ -9429,7 +9423,6 @@ body {
   top: 0;
   left: 0;
   transform-origin: 0 0;
-  will-change: transform;
 }
 
 .design-frame {
