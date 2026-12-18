@@ -251,7 +251,10 @@ export function createDesignNode(input: Partial<DesignNode> = {}): DesignNode {
     blur: clamp(Number(input.blur) || 0, 0, 200),
     backdropBlur: clamp(Number(input.backdropBlur) || 0, 0, 100),
     clipContent: type === 'frame' ? input.clipContent !== false : false,
-    animation: sanitizeDesignAnimation(input.animation),
+    animation:
+      input.animation !== undefined
+        ? sanitizeDesignAnimation(input.animation)
+        : { type: 'none', duration: 0, delay: 0, easing: 'ease', loop: false, trigger: 'load' },
     visible: input.visible !== false,
     locked: input.locked === true,
     parentId: input.parentId || null,
