@@ -1285,6 +1285,11 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
     let planUpdateNudged = false;
     let hasExecutedTool = false;
     let latestPlan: AgentPlanItem[] = [];
+    // Track recent assistant text outputs to catch repetition loops without tool calls
+    const recentAssistantTexts: string[] = [];
+    const MAX_RECENT_TEXTS = 3;
+    // Track consecutive text-only (no tool call) responses
+    let consecutiveTextOnlySteps = 0;
 
     // Native tool calls are preferred, but many proxies/models either omit the
     // capability flag or reject the `tools` field. Both cases fall back to the
@@ -1519,13 +1524,30 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         // Never store a punctuation-only fragment (e.g. "}") as the last
         // assistant text; it would later be shown as the final answer.
         const cleanedVisible = cleanAssistantText(visibleText, '');
-        if (cleanedVisible) lastAssistantText = cleanedVisible;
+        if (cleanedVisible) {
+          // Track recent assistant texts to detect output repetition loops
+          recentAssistantTexts.push(cleanedVisible);
+          if (recentAssistantTexts.length > MAX_RECENT_TEXTS) recentAssistantTexts.shift();
+          // Check for repeated output (same text 3+ times in recent history)
+          if (recentAssistantTexts.length === MAX_RECENT_TEXTS) {
+            const allSame = recentAssistantTexts.every(t => t === cleanedVisible);
+            if (allSame) {
+              onStep({ type: 'observe', content: 'Model repeated the same output; stopping to avoid loop.' });
+              return finalize(
+                lastAssistantText ||
+                  'I stopped because the model kept repeating the same response. Please rephrase the request or try again.'
+              );
+            }
+          }
+          lastAssistantText = cleanedVisible;
+        }
         if (toolCalls.length > 0 && cleanedVisible) {
           onStep({ type: 'plan', content: cleanedVisible.slice(0, 600) });
         }
       }
 
       if (toolCalls.length > 0) {
+        consecutiveTextOnlySteps = 0;
         messages.push(message);
         let blockedThisStep = 0;
         let onlyPlanUpdates = true;
@@ -1710,6 +1732,17 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
         return finalize(
           lastAssistantText ||
             (finalText ? GARBAGE_REPLY_FALLBACK : 'The model returned an empty response instead of an action or an answer. Try again, or switch to a model with tool calling.')
+        );
+      }
+
+      // Track consecutive text-only steps (no tool calls) - if the model keeps
+      // outputting text without acting, it's likely stuck in a loop.
+      consecutiveTextOnlySteps++;
+      if (consecutiveTextOnlySteps >= 4) {
+        onStep({ type: 'observe', content: 'Model produced text without tool calls for 4 consecutive steps; stopping to avoid loop.' });
+        return finalize(
+          lastAssistantText ||
+            'I stopped because the model kept responding without taking action. Please rephrase the request or try again.'
         );
       }
       const requestedAction = [...messages].reverse().find((entry) => entry.role === 'user')?.content;
