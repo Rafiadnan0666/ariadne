@@ -734,11 +734,11 @@ export function applyDesignOperations(document: DesignDocument, operations: Desi
         if (page.nodes.length < before) structureChanged = true
         // If we had exactly 2 nodes (target + 1 source), apply the operation
         if (sourceNodes.length === 1) {
-          const source = sourceNodes[0]
+          const source = sourceNodes[0]!
           // Merge source's fill/stroke into target
           if (source.fill && source.fill !== 'transparent') target.fill = source.fill
           if (source.stroke && source.stroke !== 'transparent') target.stroke = source.stroke
-          target.strokeWidth = Math.max(1, Math.min(target.strokeWidth, source.strokeWidth || 1))
+          target.strokeWidth = Math.max(1, Math.min(target.strokeWidth, source.strokeWidth!))
         }
         break
       }

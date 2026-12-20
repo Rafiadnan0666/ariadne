@@ -769,10 +769,11 @@ async function renderDesignToPng(design: DesignDocument): Promise<{ dataUrl: str
     if (node.type === 'pen') {
       const color = node.stroke && node.stroke !== 'transparent' ? node.stroke : '#7aa2f7'
       const thickness = Math.max(1, node.strokeWidth || 1)
+      const pts = node.points || []
       context.beginPath()
       context.moveTo(node.x, node.y)
-      for (let i = 1; i < node.points.length; i++) {
-        const p = node.points[i]
+      for (let i = 1; i < pts.length; i++) {
+        const p = pts[i]
         context.lineTo(p.x, p.y)
       }
       context.strokeStyle = color
@@ -2665,28 +2666,6 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     setBusy('ai')
     try {
       window.electronAPI.design.apply(String(doc.id), [
-        { op: 'boolean', targetId, operation, sourceIds }
-      ])
-      notify(`Boolean ${operation} applied.`, 'success')
-    } catch (error) {
-      notify(error instanceof Error ? error.message : String(error), 'error')
-    } finally {
-      setBusy(null)
-    }
-  }, [active, doc])
-    if (!active || !doc) return
-    if (!active || !doc) return
-    const selectedIds = selectedRef.current
-    if (selectedIds.length < 2) {
-      notify('Select at least 2 nodes for a boolean operation.', 'warning')
-      return
-    }
-    // Find the target (first selected) and sources (rest)
-    const targetId = selectedIds[0]
-    const sourceIds = selectedIds.slice(1)
-    setBusy('ai')
-    try {
-      window.electronAPI.design.applyOperations(String(doc.id), [
         { op: 'boolean', targetId, operation, sourceIds }
       ])
       notify(`Boolean ${operation} applied.`, 'success')
