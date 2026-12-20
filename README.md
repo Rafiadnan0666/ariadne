@@ -69,6 +69,7 @@ npm run dev
 - **Fit-to-width zoom** — Auto-adjusts to sidebar width; manual override with segmented control
 - **Keyboard shortcuts** — `Ctrl+Enter` new block, `Ctrl+F` find, `Ctrl+Z/Y` undo/redo, `Esc` closes menus
 - **DOCX import/export** — Preserves styles, theme, headers/footers, page setup, citations
+- **PPTX export** — Export designs to PPTX (PowerPoint) via OOXML writer; export DOCX documents to PPTX
 - **Inline dialogs** — Link, image URL/alt, citation forms replace all `window.prompt/confirm`
 - **AI writer** — Improve block, rewrite document, draft new; in-place with undo
 
@@ -76,8 +77,10 @@ npm run dev
 - **Free canvas** — Pan/zoom, multi-select, drag-reorder layers
 - **Frames** — Presets (Desktop, Tablet, Mobile, Presentation, Custom), nested frames, clip content
 - **Layer panel** — Figma-like hierarchy (roots reversed, children nested/indented), lock/visibility, rename on double-click
-- **Tools** — Select (V), Hand (H), Frame (F), Rectangle (R), Ellipse (E), Text (T), Line (L), Image (I)
+- **Tools** — Select (V), Hand (H), Frame (F), Rectangle (R), Ellipse (E), Text (T), Line (L), Pen (P), Image (I)
+- **Boolean operations** — Union, Subtract, Intersect, Divide on selected nodes
 - **Starter templates** — SaaS landing, Dashboard, Mobile app, Presentation, E-commerce
+- **Chart tables** — Add tables via DOCX block type; rendered in PPTX export
 - **AI generation** — Draw with prompt, find images, upscale, remove background
 - **Export** — PNG, JPG, PDF (2× scale), selected frames or full canvas
 - **Live sessions** — Real-time collaboration via WebRTC
