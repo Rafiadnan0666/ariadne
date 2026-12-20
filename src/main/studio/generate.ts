@@ -1,6 +1,7 @@
 import { aiSystem } from '../ai'
 import { designStore } from '../design/store'
 import { docsStore } from '../docs/store'
+import type { SessionLinkOptions } from '../../shared/sessions'
 import {
   DesignDocument,
   DesignNode,
@@ -16,7 +17,6 @@ import {
   DocDocument,
   DocOperation,
   createDocBlock,
-  createDocDocument,
   docBlockToMarkdown,
   docDocumentToMarkdown,
   htmlToPlainText,
@@ -154,7 +154,12 @@ async function generateDesignContent(
 
 export async function generateDesign(
   prompt: string,
-  options: { width?: number; height?: number; title?: string; referenceImages?: string[] } = {}
+  options: {
+    width?: number
+    height?: number
+    title?: string
+    referenceImages?: string[]
+  } & SessionLinkOptions = {}
 ): Promise<{ document: DesignDocument; engine: 'ai' | 'local'; note?: string }> {
   const cleanPrompt = String(prompt || '').trim() || 'A modern product landing page'
   const content = await generateDesignContent(cleanPrompt, options)
@@ -165,6 +170,8 @@ export async function generateDesign(
     nodes: content.nodes,
     background: content.background,
     source: content.engine === 'ai' ? 'ai' : 'template',
+    chatSessionId: options.chatSessionId,
+    researchSessionId: options.researchSessionId,
   })
   return { document, engine: content.engine, note: content.note }
 }
@@ -173,7 +180,11 @@ export type DocsGenerateMode = 'new' | 'edit'
 
 export async function generateDocument(
   prompt: string,
-  options: { title?: string; documentId?: string; mode?: DocsGenerateMode } = {}
+  options: {
+    title?: string
+    documentId?: string
+    mode?: DocsGenerateMode
+  } & SessionLinkOptions = {}
 ): Promise<{ document: DocDocument; engine: 'ai' | 'local'; note?: string }> {
   // "Edit this document" rewrites the open document in place — the user
   // explicitly chose the current workspace instead of a new instance.
@@ -197,12 +208,18 @@ export async function generateDocument(
       })
       const markdown = extractMarkdown(String(response.choices[0]?.message?.content || ''))
       if (markdown.length > 40) {
-        const document = docsStore.createDocument({ title, markdown, source: 'ai' })
+        const document = docsStore.createDocument({
+          title,
+          markdown,
+          source: 'ai',
+          chatSessionId: options.chatSessionId,
+          researchSessionId: options.researchSessionId,
+        })
         return { document, engine: 'ai' }
       }
       throw new Error('The model returned an empty document')
     } catch (error) {
-      const document = localDocument(cleanPrompt, title)
+      const document = localDocument(cleanPrompt, title, options)
       return {
         document,
         engine: 'local',
@@ -211,13 +228,13 @@ export async function generateDocument(
     }
   }
   return {
-    document: localDocument(cleanPrompt, title),
+    document: localDocument(cleanPrompt, title, options),
     engine: 'local',
     note: 'No AI model is configured, so Ariadne created a local draft. Add a provider in Settings → AI for generated prose.',
   }
 }
 
-function localDocument(prompt: string, title: string): DocDocument {
+function localDocument(prompt: string, title: string, links: SessionLinkOptions = {}): DocDocument {
   const blocks = [
     createDocBlock({ type: 'title', html: title }),
     createDocBlock({ type: 'subtitle', html: 'A working draft created in Ariadne Documents' }),
@@ -242,9 +259,13 @@ function localDocument(prompt: string, title: string): DocDocument {
       html: 'Add an AI provider in Settings → AI to turn prompts like this into finished prose.',
     }),
   ]
-  const document = createDocDocument(title, { blocks, source: 'template' })
-  docsStore.replaceDocument(document)
-  return document
+  return docsStore.createDocument({
+    title,
+    blocks,
+    source: 'template',
+    chatSessionId: links.chatSessionId,
+    researchSessionId: links.researchSessionId,
+  })
 }
 
 /* ------------------------------------------------------------------ */

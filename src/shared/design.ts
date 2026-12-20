@@ -13,6 +13,7 @@ export type DesignNodeType =
   | 'text'
   | 'image'
   | 'line'
+  | 'pen'
   | 'group'
 
 export interface DesignShadow {
@@ -131,6 +132,8 @@ export interface DesignNode {
   objectFit?: 'cover' | 'contain' | 'fill'
   shadow?: DesignShadow | null
   updatedAt: number
+  /** Pen nodes */
+  points?: Array<{ x: number; y: number }>
 }
 
 export interface DesignPage {
@@ -152,6 +155,10 @@ export interface DesignDocument {
   revision: number
   /** Short human hint about where the document came from. */
   source?: 'blank' | 'template' | 'html' | 'ai' | 'import'
+  /** Chat session that created or owns this design (if any). */
+  chatSessionId?: string
+  /** Research session whose findings/sources fed this design (if any). */
+  researchSessionId?: string
 }
 
 export interface DesignState {
@@ -175,6 +182,7 @@ export type DesignOperation =
   | { op: 'add-page'; name?: string; background?: string }
   | { op: 'delete-page'; pageId: string }
   | { op: 'set-page'; pageId: string }
+  | { op: 'boolean'; targetId: string; operation: 'union' | 'subtract' | 'intersect' | 'divide'; sourceIds: string[] }
 
 export interface DesignRect {
   x: number
@@ -295,6 +303,8 @@ export function createDesignDocument(
     background?: string
     source?: DesignDocument['source']
     pages?: DesignPage[]
+    chatSessionId?: string
+    researchSessionId?: string
   } = {}
 ): DesignDocument {
   const now = Date.now()
@@ -311,6 +321,8 @@ export function createDesignDocument(
     updatedAt: now,
     revision: 1,
     source: options.source || 'blank',
+    chatSessionId: typeof options.chatSessionId === 'string' && options.chatSessionId.trim() ? options.chatSessionId.trim().slice(0, 160) : undefined,
+    researchSessionId: typeof options.researchSessionId === 'string' && options.researchSessionId.trim() ? options.researchSessionId.trim().slice(0, 160) : undefined,
   }
 }
 
@@ -708,6 +720,26 @@ export function applyDesignOperations(document: DesignDocument, operations: Desi
       case 'size': {
         next.width = clamp(Number(operation.width) || next.width, 240, 6000)
         next.height = clamp(Number(operation.height) || next.height, 240, 6000)
+        break
+      }
+      case 'boolean': {
+        const target = page.nodes.find((node) => node.id === operation.targetId)
+        if (!target) break
+        const sources = new Set(operation.sourceIds.map((id) => page.nodes.find((node) => node.id === id)?.type).filter(Boolean))
+        // Basic boolean: keep target, remove source nodes, apply fill/stroke from first source
+        const sourceNodes = operation.sourceIds.map((id) => page.nodes.find((node) => node.id === id)).filter(Boolean)
+        // Remove source nodes from the page
+        const before = page.nodes.length
+        page.nodes = page.nodes.filter((node) => !operation.sourceIds.includes(node.id))
+        if (page.nodes.length < before) structureChanged = true
+        // If we had exactly 2 nodes (target + 1 source), apply the operation
+        if (sourceNodes.length === 1) {
+          const source = sourceNodes[0]
+          // Merge source's fill/stroke into target
+          if (source.fill && source.fill !== 'transparent') target.fill = source.fill
+          if (source.stroke && source.stroke !== 'transparent') target.stroke = source.stroke
+          target.strokeWidth = Math.max(1, Math.min(target.strokeWidth, source.strokeWidth || 1))
+        }
         break
       }
       case 'add-page': {
@@ -2273,5 +2305,10 @@ export function sanitizeDesignDocument(input: unknown): DesignDocument | null {
     updatedAt: Number(raw.updatedAt) || Date.now(),
     revision: Number(raw.revision) || 1,
     source: raw.source || 'import',
+    chatSessionId: typeof raw.chatSessionId === 'string' && raw.chatSessionId.trim() ? raw.chatSessionId.trim().slice(0, 160) : undefined,
+    researchSessionId:
+      typeof raw.researchSessionId === 'string' && raw.researchSessionId.trim()
+        ? raw.researchSessionId.trim().slice(0, 160)
+        : undefined,
   }
 }

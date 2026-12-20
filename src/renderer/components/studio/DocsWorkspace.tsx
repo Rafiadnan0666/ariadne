@@ -2018,6 +2018,25 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [active, docsMenu, findOpen, flushTyping, insertBlock, newDocMenu, redo, slashMenu, undo])
 
+  // Flush pending edits when the workspace is hidden or unmounted so switching
+  // to Design (or closing Studio) never drops the last debounce window.
+  useEffect(() => {
+    if (active) return
+    const activeElement = document.activeElement as HTMLElement | null
+    if (activeElement?.closest?.('.docs-workspace')) activeElement.blur()
+    setFindOpen(false)
+    setDocsMenu(null)
+    setSlashMenu(null)
+    setNewDocMenu(null)
+    setImproveFor(null)
+    setLinkDialog(null)
+    setImageEdit(null)
+    if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current)
+    if (patchTimerRef.current) window.clearTimeout(patchTimerRef.current)
+    void flushTyping()
+    void flushPatches()
+  }, [active, flushPatches, flushTyping])
+
   // Unmount/flush: commit pending typing and table/caption patches instead
   // of dropping the last ~300ms of edits when the workspace closes.
   useEffect(() => {
@@ -2030,7 +2049,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
   }, [flushPatches, flushTyping])
 
   useEffect(() => {
-    if (!docsMenu && !slashMenu) return
+    if (!active || (!docsMenu && !slashMenu)) return
     const close = (event: MouseEvent) => {
       const target = event.target as HTMLElement | null
       if (target?.closest('.docs-context-menu, .docs-slash-menu')) return
@@ -2039,7 +2058,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     }
     window.addEventListener('pointerdown', close)
     return () => window.removeEventListener('pointerdown', close)
-  }, [docsMenu, slashMenu])
+  }, [active, docsMenu, slashMenu])
 
   useEffect(() => {
     setFindCursor(0)
@@ -2054,8 +2073,8 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     try {
       highlightApi.delete('docs-find')
       highlightApi.delete('docs-find-current')
-      if (!findOpen || !findQuery || !doc) return
-      const root = document.querySelector('.docs-page')
+      if (!active || !findOpen || !findQuery || !doc) return
+      const root = document.querySelector('.docs-workspace.is-active .docs-page')
       if (!root) return
       const ranges: Range[] = []
       const currentRanges: Range[] = []
@@ -2094,10 +2113,10 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
         // ignore cleanup failures
       }
     }
-  }, [doc, findCase, findCursor, findMatches, findOpen, findQuery])
+  }, [active, doc, findCase, findCursor, findMatches, findOpen, findQuery])
 
   useEffect(() => {
-    if (!newDocMenu) return
+    if (!active || !newDocMenu) return
     const close = (event: MouseEvent) => {
       const target = event.target as HTMLElement | null
       if (target?.closest('.docs-template-menu, .docs-template-trigger')) return
@@ -2105,7 +2124,7 @@ export const DocsWorkspace: React.FC<DocsWorkspaceProps> = ({
     }
     window.addEventListener('pointerdown', close)
     return () => window.removeEventListener('pointerdown', close)
-  }, [newDocMenu])
+  }, [active, newDocMenu])
 
   const startBlockDrag = useCallback((event: React.DragEvent, blockId: string) => {
     event.stopPropagation()

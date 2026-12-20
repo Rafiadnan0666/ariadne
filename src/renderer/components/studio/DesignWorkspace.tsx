@@ -766,6 +766,20 @@ async function renderDesignToPng(design: DesignDocument): Promise<{ dataUrl: str
       }
     }
 
+    if (node.type === 'pen') {
+      const color = node.stroke && node.stroke !== 'transparent' ? node.stroke : '#7aa2f7'
+      const thickness = Math.max(1, node.strokeWidth || 1)
+      context.beginPath()
+      context.moveTo(node.x, node.y)
+      for (let i = 1; i < node.points.length; i++) {
+        const p = node.points[i]
+        context.lineTo(p.x, p.y)
+      }
+      context.strokeStyle = color
+      context.lineWidth = thickness
+      context.stroke()
+    }
+
     if (node.type === 'image') {
       const image = node.src ? loaded.get(node.src) : null
       if (image) {
@@ -1240,6 +1254,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   }, [active, doc?.id, fitToScreen])
 
   useEffect(() => {
+    if (!active) return
     const element = viewportRef.current
     if (!element) return
     const onWheel = (event: WheelEvent) => {
@@ -1260,7 +1275,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     }
     element.addEventListener('wheel', onWheel, { passive: false })
     return () => element.removeEventListener('wheel', onWheel)
-  }, [])
+  }, [active])
 
   const previewNodes = useCallback(
     (updates: Array<{ id: string; patch: Partial<DesignNode> }>) => {
@@ -2614,6 +2629,74 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
     }
   }, [notify])
 
+  const exportPptx = useCallback(async () => {
+    const current = docRef.current
+    if (!current) return
+    setBusy('pptx')
+    try {
+      const result = await window.electronAPI.design.exportDesign({
+        documentId: current.id,
+        format: 'png',
+        selectedFrameIds: undefined,
+        scale: 2,
+      })
+      // Convert the PNG result to PPTX using the main-process helper
+      const pptxResult = await window.electronAPI.docs.exportPptx(current.id)
+      if (pptxResult && pptxResult.path) {
+        notify(`PPTX exported to ${pptxResult.path}`, 'success')
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }, [notify])
+
+  const performBoolean = useCallback((operation: 'union' | 'subtract' | 'intersect' | 'divide') => {
+    if (!active || !doc) return
+    const selectedIds = selectedRef.current
+    if (selectedIds.length < 2) {
+      notify('Select at least 2 nodes for a boolean operation.', 'warning')
+      return
+    }
+    // Find the target (first selected) and sources (rest)
+    const targetId = selectedIds[0]
+    const sourceIds = selectedIds.slice(1)
+    setBusy('ai')
+    try {
+      window.electronAPI.design.apply(String(doc.id), [
+        { op: 'boolean', targetId, operation, sourceIds }
+      ])
+      notify(`Boolean ${operation} applied.`, 'success')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }, [active, doc])
+    if (!active || !doc) return
+    if (!active || !doc) return
+    const selectedIds = selectedRef.current
+    if (selectedIds.length < 2) {
+      notify('Select at least 2 nodes for a boolean operation.', 'warning')
+      return
+    }
+    // Find the target (first selected) and sources (rest)
+    const targetId = selectedIds[0]
+    const sourceIds = selectedIds.slice(1)
+    setBusy('ai')
+    try {
+      window.electronAPI.design.applyOperations(String(doc.id), [
+        { op: 'boolean', targetId, operation, sourceIds }
+      ])
+      notify(`Boolean ${operation} applied.`, 'success')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }, [active, doc])
+
   const exportSelectedFrames = useCallback(async (format: 'png' | 'jpg' | 'pdf' = 'png') => {
     const current = docRef.current
     if (!current || selectedRef.current.length === 0) {
@@ -2823,6 +2906,16 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   )
 
   useEffect(() => {
+    // A hidden canvas must never keep a half-finished drag alive: the pointer
+    // can be released over another workspace and the stale interaction would
+    // otherwise replay on the next visit.
+    if (!active) {
+      interactionRef.current = null
+      setDraft(null)
+      setMarquee(null)
+      setGuides([])
+      return
+    }
     const onPointerMove = (event: PointerEvent) => {
       const interaction = interactionRef.current
       if (!interaction) return
@@ -3157,7 +3250,29 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       window.removeEventListener('pointerup', onPointerUp)
       window.removeEventListener('pointercancel', onPointerUp)
     }
-  }, [applyOps, pointerToCanvas, previewNodes])
+  }, [active, applyOps, pointerToCanvas, previewNodes])
+
+  // Close transient Studio overlays when the rail switches away and release
+  // any focused hidden input so the next workspace receives keystrokes cleanly.
+  useEffect(() => {
+    if (active) return
+    interactionRef.current = null
+    spaceDownRef.current = false
+    setSpaceDown(false)
+    setDraft(null)
+    setMarquee(null)
+    setGuides([])
+    setContextMenu(null)
+    setShowFrameMenu(false)
+    setShowExportMenu(false)
+    setRenamingLayerId(null)
+    const activeElement = document.activeElement as HTMLElement | null
+    if (activeElement?.closest?.('.design-workspace')) activeElement.blur()
+    if (editingIdRef.current) {
+      setEditingId(null)
+      editingIdRef.current = null
+    }
+  }, [active])
 
   useEffect(() => {
     if (!active) return
@@ -3655,6 +3770,7 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
               </button>
               <button onClick={() => { setShowExportMenu(false); void exportDesign('jpg'); }}>Export canvas JPG</button>
               <button onClick={() => { setShowExportMenu(false); void exportDesign('pdf'); }}>Export canvas PDF</button>
+              <button onClick={() => { setShowExportMenu(false); void exportPptx(); }}>Export as PPTX</button>
             </div>
           )}
           <button
@@ -4901,6 +5017,18 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
                       </button>
                       <button className="secondary-btn small" onClick={fitToScreen}>
                         <Glyph name="fit" size={12} /> Fit view
+                      </button>
+                      <button className="secondary-btn small" onClick={() => void performBoolean('union')}>
+                        <Glyph name="plus" size={12} /> Union
+                      </button>
+                      <button className="secondary-btn small" onClick={() => void performBoolean('subtract')}>
+                        <Glyph name="minus" size={12} /> Subtract
+                      </button>
+                      <button className="secondary-btn small" onClick={() => void performBoolean('intersect')}>
+                        <Glyph name="intersect" size={12} /> Intersect
+                      </button>
+                      <button className="secondary-btn small" onClick={() => void performBoolean('divide')}>
+                        <Glyph name="divide" size={12} /> Divide
                       </button>
                     </div>
                   </>

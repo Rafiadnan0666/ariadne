@@ -86,6 +86,8 @@ export interface ResearchSession {
   activePaperId: string | null
   createdAt: number
   updatedAt: number
+  /** Chat session that created or is currently linked to this research. */
+  chatSessionId?: string
 }
 
 export interface ResearchState {

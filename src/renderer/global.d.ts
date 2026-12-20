@@ -203,8 +203,8 @@ declare global {
         getUsage: (providerId?: string, since?: number) => Promise<any[]>
         getTotalUsage: (since?: number) => Promise<any>
         getAgentTools: () => Promise<any[]>
-        runAgent: (request: any, context: { tabId: string; windowId?: number; runId?: string }) => Promise<any>
-        executeAgentTools: (toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>, context: { tabId: string; windowId?: number }) => Promise<any>
+        runAgent: (request: any, context: { tabId: string; windowId?: number; runId?: string; chatSessionId?: string }) => Promise<any>
+        executeAgentTools: (toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>, context: { tabId: string; windowId?: number; chatSessionId?: string }) => Promise<any>
         onAgentStep: (
           callback: (step: {
             type: 'plan' | 'execute' | 'observe'
@@ -257,7 +257,7 @@ declare global {
         openDetachedTab: (tabId: string) => Promise<void>
         openDetachedSettings: () => Promise<void>
         // Chat history persistence
-        listChatSessions: () => Promise<any[]>
+        listChatSessions: () => Promise<import('../shared/sessions').ChatSessionSummary[]>
         getChatSessionState: () => Promise<any>
         getChatSession: (sessionId: string) => Promise<any>
         createChatSession: (input?: any) => Promise<any>
@@ -265,6 +265,7 @@ declare global {
         deleteChatSession: (sessionId: string) => Promise<any>
         setActiveChatSession: (sessionId: string | null) => Promise<any>
         renameChatSession: (sessionId: string, title: string) => Promise<any>
+        linkChatSession: (payload: { chatSessionId: string; kind: 'research' | 'design' | 'docs'; artifactId: string }) => Promise<any>
         saveAttachment: (payload: { name?: string; type?: string; dataBase64: string }) => Promise<{ path: string; size: number }>
       }
       memory: {
@@ -332,8 +333,9 @@ declare global {
       research: {
         state: () => Promise<ResearchState>
         get: (sessionId?: string) => Promise<ResearchSession>
-        createSession: (title: string, topic?: string) => Promise<ResearchSession>
+        createSession: (title: string, topic?: string, chatSessionId?: string | null) => Promise<ResearchSession>
         setActiveSession: (sessionId: string) => Promise<ResearchState>
+        setChatSession: (sessionId: string, chatSessionId: string | null) => Promise<ResearchSession | null>
         deleteSession: (sessionId: string) => Promise<ResearchState>
         updateSession: (
           sessionId: string | undefined,
@@ -373,19 +375,27 @@ declare global {
           paperId?: string
         }) => Promise<{ canceled: boolean; path?: string }>
         copyLink: (sessionId?: string) => Promise<{ link: string; copied: boolean }>
+        createDoc: (payload: {
+          sessionId?: string
+          target?: 'summary' | 'paper'
+          paperId?: string
+          title?: string
+        }) => Promise<import('../shared/docs').DocDocument>
         onUpdated: (callback: (state: ResearchState) => void) => () => void
       }
       design: {
         state: () => Promise<import('../shared/design').DesignState>
         get: (documentId?: string) => Promise<import('../shared/design').DesignDocument | null>
-        create: (input?: { title?: string; width?: number; height?: number }) => Promise<import('../shared/design').DesignDocument>
-        createTemplate: (prompt: string, title?: string) => Promise<import('../shared/design').DesignDocument>
+        create: (input?: { title?: string; width?: number; height?: number; chatSessionId?: string | null; researchSessionId?: string | null }) => Promise<import('../shared/design').DesignDocument>
+        createTemplate: (prompt: string, title?: string, linkInput?: { chatSessionId?: string | null; researchSessionId?: string | null }) => Promise<import('../shared/design').DesignDocument>
         fromHtml: (payload: {
           html: string
           title?: string
           width?: number
           height?: number
           replaceId?: string
+          chatSessionId?: string | null
+          researchSessionId?: string | null
         }) => Promise<import('../shared/design').DesignDocument>
         apply: (
           documentId: string,
@@ -398,7 +408,14 @@ declare global {
         duplicate: (documentId: string) => Promise<import('../shared/design').DesignDocument | null>
         generate: (
           prompt: string,
-          options?: { title?: string; width?: number; height?: number; referenceImages?: string[] }
+          options?: {
+            title?: string
+            width?: number
+            height?: number
+            referenceImages?: string[]
+            chatSessionId?: string | null
+            researchSessionId?: string | null
+          }
         ) => Promise<{
           document: import('../shared/design').DesignDocument
           engine: 'ai' | 'local'
@@ -434,6 +451,7 @@ declare global {
         }>
         saveImage: (payload: { dataUrl: string; title?: string }) => Promise<{ canceled: boolean; path?: string }>
         exportDesign: (payload: { documentId: string; format: 'png' | 'jpg' | 'pdf'; scale?: number; selectedFrameIds?: string[] }) => Promise<{ canceled: boolean; path?: string; paths?: string[]; title?: string }>
+        exportPptx: (documentId: string) => Promise<{ path: string; format: 'pptx'; title: string }>
         imageGenerate: (payload: {
           prompt: string
           width?: number
@@ -495,6 +513,8 @@ declare global {
           page?: Partial<import('../shared/docs').DocPageSetup>
           template?: Partial<import('../shared/docs').DocTemplate> | null
           source?: 'blank' | 'docx' | 'ai' | 'template'
+          chatSessionId?: string | null
+          researchSessionId?: string | null
         }) => Promise<import('../shared/docs').DocDocument>
         apply: (
           documentId: string,
@@ -518,11 +538,18 @@ declare global {
           document?: import('../shared/docs').DocDocument
         }>
         export: (payload: { documentId?: string; title?: string }) => Promise<{ canceled: boolean; path?: string }>
+        exportPptx: (documentId: string) => Promise<{ path: string; format: 'pptx'; title: string }>
         mirrorPath: (documentId: string) => Promise<string | null>
         openFolder: () => Promise<string>
         generate: (
           prompt: string,
-          options?: { title?: string; documentId?: string; mode?: 'new' | 'edit' }
+          options?: {
+            title?: string
+            documentId?: string
+            mode?: 'new' | 'edit'
+            chatSessionId?: string | null
+            researchSessionId?: string | null
+          }
         ) => Promise<{
           document: import('../shared/docs').DocDocument
           engine: 'ai' | 'local'
@@ -545,11 +572,16 @@ declare global {
           kind: 'design' | 'docs'
           documentId: string
         }) => Promise<import('../main/collab/hub').CollabInvite>
-        invite: () => Promise<import('../main/collab/hub').CollabInvite | null>
-        stop: () => Promise<{ success: boolean }>
-        cursor: (payload: { x: number; y: number }) => Promise<{ success: boolean }>
-        onPresence: (callback: (participants: import('../main/collab/hub').CollabParticipant[]) => void) => () => void
-        onStopped: (callback: () => void) => () => void
+        invite: (payload?: { roomId?: string }) => Promise<import('../main/collab/hub').CollabInvite | null>
+        stop: (payload?: { roomId?: string; kind?: 'design' | 'docs'; documentId?: string }) => Promise<{ success: boolean }>
+        cursor: (payload: {
+          kind?: 'design' | 'docs'
+          documentId?: string
+          x: number
+          y: number
+        }) => Promise<{ success: boolean }>
+        onPresence: (callback: (event: import('../main/collab/hub').CollabPresenceEvent) => void) => () => void
+        onStopped: (callback: (event?: import('../main/collab/hub').CollabRoomRef) => void) => () => void
       }
       personality: {
         list: () => Promise<PersonalityNoteDTO[]>

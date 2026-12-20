@@ -53,7 +53,7 @@ This workspace collects the sources, findings and draft papers produced in Ariad
 `
 }
 
-function emptySession(title: string, topic: string): ResearchSession {
+function emptySession(title: string, topic: string, chatSessionId?: string): ResearchSession {
   const timestamp = now()
   return {
     id: uid('session'),
@@ -66,6 +66,7 @@ function emptySession(title: string, topic: string): ResearchSession {
     activePaperId: null,
     createdAt: timestamp,
     updatedAt: timestamp,
+    chatSessionId: chatSessionId || undefined,
   }
 }
 
@@ -140,6 +141,10 @@ export class ResearchStore {
       activePaperId: raw.activePaperId ?? raw.papers?.[0]?.id ?? null,
       createdAt: raw.createdAt || timestamp,
       updatedAt: raw.updatedAt || timestamp,
+      chatSessionId:
+        typeof raw.chatSessionId === 'string' && raw.chatSessionId.trim()
+          ? raw.chatSessionId.trim().slice(0, 160)
+          : undefined,
     }
   }
 
@@ -189,13 +194,53 @@ export class ResearchStore {
     return JSON.parse(JSON.stringify(this.session(sessionId))) as ResearchSession
   }
 
-  createSession(title: string, topic = ''): ResearchSession {
+  /** Look up a research session without falling back to the active/first one. */
+  findSession(sessionId?: string): ResearchSession | null {
     this.ensureLoaded()
-    const session = emptySession(clean(title) || 'Untitled research', clean(topic))
+    if (!sessionId) return null
+    const found = this.state.sessions.find((session) => session.id === sessionId)
+    return found ? (JSON.parse(JSON.stringify(found)) as ResearchSession) : null
+  }
+
+  hasSession(sessionId?: string): boolean {
+    this.ensureLoaded()
+    return Boolean(sessionId && this.state.sessions.some((session) => session.id === sessionId))
+  }
+
+  createSession(title: string, topic = '', chatSessionId?: string): ResearchSession {
+    this.ensureLoaded()
+    const session = emptySession(clean(title) || 'Untitled research', clean(topic), chatSessionId)
     this.state.sessions.unshift(session)
     this.state.activeSessionId = session.id
     this.changed()
-    return session
+    return JSON.parse(JSON.stringify(session)) as ResearchSession
+  }
+
+  /** Link (or clear) the chat session this research workspace belongs to. */
+  setChatSession(sessionId: string | undefined, chatSessionId: string | undefined): ResearchSession | null {
+    this.ensureLoaded()
+    const target = sessionId
+      ? this.state.sessions.find((entry) => entry.id === sessionId)
+      : this.state.sessions.find((entry) => entry.id === this.state.activeSessionId)
+    if (!target) return null
+    const next = clean(chatSessionId || '') || undefined
+    if (target.chatSessionId === next) return JSON.parse(JSON.stringify(target)) as ResearchSession
+    target.chatSessionId = next
+    this.changed()
+    return JSON.parse(JSON.stringify(target)) as ResearchSession
+  }
+
+  /** Clear chat linkage from every research session that belonged to a deleted chat. */
+  unlinkChatSession(chatSessionId: string): number {
+    this.ensureLoaded()
+    let count = 0
+    for (const session of this.state.sessions) {
+      if (session.chatSessionId !== chatSessionId) continue
+      delete session.chatSessionId
+      count += 1
+    }
+    if (count > 0) this.changed()
+    return count
   }
 
   setActiveSession(sessionId: string): ResearchState {

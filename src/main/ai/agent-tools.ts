@@ -8,6 +8,14 @@ import { CitationStyle, NewSourceInput, ResearchSource } from '../../shared/rese
 import { researchStore } from '../research/store';
 import { designStore } from '../design/store';
 import { docsStore } from '../docs/store';
+import { chatSessionStore } from './chat-sessions';
+import {
+  ensureResearchForChat,
+  linkArtifactToSession,
+  prepareArtifactLinks,
+  syncArtifactChatLink,
+  type LinkContext,
+} from '../sessions/links';
 import { activeDesignPage, designOutline, type DesignDocument } from '../../shared/design';
 import { fetchDesignImage, generateDesignImage, searchDesignImages, upscaleDesignImage } from '../studio/images';
 import { docOutline, docWordCount } from '../../shared/docs';
@@ -52,6 +60,8 @@ export interface AgentToolContext {
   activeTabId?: string;
   permissions?: AgentPermissions;
   sessionId?: string;
+  /** Chat session that owns this agent run; research/design/docs links derive from it. */
+  chatSessionId?: string;
   /** Resolve a tab's live WebContents without changing the visible tab. */
   getTabContents?: (tabId: string) => Electron.WebContents | null;
   listTabs?: () => AgentTabInfo[];
@@ -661,14 +671,85 @@ function templateSummary(template: import('../../shared/docs').DocTemplate | und
   };
 }
 
+function linkContextFor(context: AgentToolContext): LinkContext {
+  return prepareArtifactLinks({
+    chatSessionId: context.chatSessionId,
+    researchSessionId: context.sessionId,
+  });
+}
+
+/**
+ * Make sure the run's research workspace belongs to the chat session. If a
+ * caller handed us a research session owned by a different chat, switch to the
+ * chat's own workspace instead of stealing it.
+ */
+function ensureChatResearch(context: AgentToolContext): void {
+  const chatSessionId = context.chatSessionId;
+  if (!chatSessionId) return;
+  if (context.sessionId) {
+    const existing = researchStore.findSession(context.sessionId);
+    if (existing) {
+      if (!existing.chatSessionId || existing.chatSessionId === chatSessionId) {
+        const linked = linkArtifactToSession('research', existing.id, { chatSessionId });
+        if (linked) return;
+      }
+    }
+  }
+  const ensured = ensureResearchForChat(chatSessionId);
+  if (ensured?.researchSessionId) context.sessionId = ensured.researchSessionId;
+}
+
+/** Attach a chat reference so the source survives beyond the tool result. */
+function addChatReference(
+  context: AgentToolContext,
+  reference: { id?: string; title?: string; url?: string }
+): void {
+  if (!context.chatSessionId) return;
+  const url =
+    typeof reference.url === 'string' && /^https?:\/\//i.test(reference.url.trim())
+      ? reference.url.trim()
+      : undefined;
+  const title = String(reference.title || url || '').trim();
+  if (!title && !url) return;
+  chatSessionStore.addReference(context.chatSessionId, {
+    id: reference.id || url || title.toLowerCase(),
+    title: title || url || 'Untitled source',
+    url,
+  });
+}
+
+/**
+ * Link an artifact touched by an agent tool to the current chat when it is
+ * unowned (or already belongs to this chat). Artifacts owned by another chat
+ * keep their existing ownership.
+ */
+function attachArtifactToContext(
+  context: AgentToolContext,
+  kind: 'design' | 'docs',
+  artifact: { id: string; chatSessionId?: string }
+): void {
+  if (!context.chatSessionId) return;
+  if (artifact.chatSessionId && artifact.chatSessionId !== context.chatSessionId) {
+    chatSessionStore.linkArtifact(artifact.chatSessionId, kind, artifact.id);
+    return;
+  }
+  const links = linkContextFor(context);
+  linkArtifactToSession(kind, artifact.id, links);
+}
+
 function sourceForUrl(context: AgentToolContext, url: string): ResearchSource {
   const openTab = context.listTabs?.().find((tab) => tab.url && url && tab.url.startsWith(url));
-  return researchStore.addOrUpdateSource({
-    title: openTab?.title || url,
-    url,
-    type: 'website',
-    accessedAt: Date.now(),
-  });
+  const source = researchStore.addOrUpdateSource(
+    {
+      title: openTab?.title || url,
+      url,
+      type: 'website',
+      accessedAt: Date.now(),
+    },
+    context.sessionId
+  );
+  addChatReference(context, { id: source.id, title: source.title || openTab?.title || url, url: source.url || url });
+  return source;
 }
 
 async function runScript(wc: Electron.WebContents, body: string): Promise<unknown> {
@@ -2171,19 +2252,31 @@ function addDesignImageLayer(
     name: string;
     x?: unknown;
     y?: unknown;
-  }
+  },
+  context?: AgentToolContext
 ): { documentId: string; nodeId: string; document: DesignDocument; width: number; height: number } {
   let document = documentId ? designStore.getDocument(documentId) : designStore.getDocument();
   if (documentId && !document) throw new Error(`Design ${documentId} not found`);
+  let createdDocument = false;
   if (!document) {
     const canvasWidth = clampNumber(Math.round(input.width * 0.9), 768, 2048);
     const canvasHeight = clampNumber(Math.round(input.height * 0.9), 768, 2048);
+    const links = context ? linkContextFor(context) : {};
     document = designStore.createDocument({
       title: input.name.slice(0, 60) || 'Untitled design',
       width: canvasWidth,
       height: canvasHeight,
       source: 'ai',
+      chatSessionId: links.chatSessionId,
+      researchSessionId: links.researchSessionId,
     });
+    createdDocument = true;
+  } else if (context) {
+    attachArtifactToContext(context, 'design', document);
+  }
+  if (createdDocument && context) {
+    const links = linkContextFor(context);
+    syncArtifactChatLink('design', document.id, undefined, links);
   }
   const page = activeDesignPage(document);
   const existingImages = page.nodes.filter((node) => node.type === 'image').length;
@@ -2838,6 +2931,10 @@ export async function executeAgentTool(
   const wc = contents as Electron.WebContents;
 
   try {
+    // Every tool run inside a chat belongs to that chat's research workspace,
+    // even before the renderer has saved the chat session on disk.
+    if (context.chatSessionId) ensureChatResearch(context);
+
     switch (toolName) {
       case 'open_tabs': {
         const requested = Array.isArray(args.urls) ? args.urls.map((url) => String(url)).filter(Boolean) : [];
@@ -2940,6 +3037,7 @@ export async function executeAgentTool(
       case 'add_source': {
         if (!String(args.title ?? '').trim()) return { success: false, error: 'Source title is required' };
         const source = researchStore.addOrUpdateSource(asSourceInput(args), context.sessionId);
+        addChatReference(context, { id: source.id, title: source.title, url: source.url });
         return {
           success: true,
           result: {
@@ -3161,14 +3259,18 @@ export async function executeAgentTool(
       case 'design_create': {
         const title = String(args.title ?? '').trim() || 'Untitled design';
         const template = args.template ? String(args.template) : '';
+        const links = linkContextFor(context);
         const document = template
-          ? designStore.createFromTemplate(template, title)
+          ? designStore.createFromTemplate(template, title, links)
           : designStore.createDocument({
               title,
               width: Number(args.width) || undefined,
               height: Number(args.height) || undefined,
               source: 'ai',
+              chatSessionId: links.chatSessionId,
+              researchSessionId: links.researchSessionId,
             });
+        syncArtifactChatLink('design', document.id, undefined, links);
         return {
           success: true,
           result: {
@@ -3188,6 +3290,7 @@ export async function executeAgentTool(
         if (operations.length === 0) return { success: false, error: 'At least one operation is required' };
         const updated = designStore.applyOperations(document.id, operations as any);
         if (!updated) return { success: false, error: `Design ${document.id} not found` };
+        attachArtifactToContext(context, 'design', updated);
         return {
           success: true,
           result: {
@@ -3203,10 +3306,22 @@ export async function executeAgentTool(
       case 'design_from_html': {
         const html = String(args.html ?? '').trim();
         if (!html) return { success: false, error: 'HTML is required' };
+        const replaceId = args.documentId ? String(args.documentId) : undefined;
+        const existing = replaceId ? designStore.getDocument(replaceId) : null;
+        const links = linkContextFor(context);
+        const keepExisting = Boolean(
+          existing?.chatSessionId && links.chatSessionId && existing.chatSessionId !== links.chatSessionId
+        );
         const document = designStore.createFromHtml(html, args.title ? String(args.title) : undefined, {
           width: Number(args.width) || undefined,
           height: Number(args.height) || undefined,
-          replaceId: args.documentId ? String(args.documentId) : undefined,
+          replaceId,
+          chatSessionId: keepExisting ? undefined : links.chatSessionId,
+          researchSessionId: keepExisting ? undefined : links.researchSessionId,
+        });
+        syncArtifactChatLink('design', document.id, existing?.chatSessionId, {
+          chatSessionId: document.chatSessionId || (!existing ? links.chatSessionId : undefined),
+          researchSessionId: document.researchSessionId || (!existing ? links.researchSessionId : undefined),
         });
         return {
           success: true,
@@ -3284,7 +3399,7 @@ export async function executeAgentTool(
             name: String(args.name ?? '').trim() || prompt.slice(0, 60),
             x: args.x,
             y: args.y,
-          });
+          }, context);
           return {
             success: true,
             result: {
@@ -3364,7 +3479,7 @@ export async function executeAgentTool(
             name: String(args.name ?? '').trim() || fetched.name,
             x: args.x,
             y: args.y,
-          });
+          }, context);
           return {
             success: true,
             result: {
@@ -3426,6 +3541,7 @@ export async function executeAgentTool(
               { op: 'update', id: node.id, patch: patch as any },
             ]);
             if (!updated) return { success: false, error: `Design ${document.id} not found` };
+            attachArtifactToContext(context, 'design', updated);
             return {
               success: true,
               result: {
@@ -3482,7 +3598,7 @@ export async function executeAgentTool(
             name: String(args.name ?? '').trim() || 'Upscaled image',
             x: args.x,
             y: args.y,
-          });
+          }, context);
           return {
             success: true,
             result: {
@@ -3575,13 +3691,17 @@ export async function executeAgentTool(
         const citations = Array.isArray(args.citations)
           ? args.citations.map((citation) => resolveCitationInput(context, citation))
           : [];
+        const links = linkContextFor(context);
         const document = docsStore.createDocument({
           title,
           markdown,
           source: 'ai',
           template,
           citations: citations.length > 0 ? citations : undefined,
+          chatSessionId: links.chatSessionId,
+          researchSessionId: links.researchSessionId,
         });
+        syncArtifactChatLink('docs', document.id, undefined, links);
         return {
           success: true,
           result: {
@@ -3606,6 +3726,7 @@ export async function executeAgentTool(
         if (operations.length === 0) return { success: false, error: 'At least one operation is required' };
         const updated = docsStore.applyOperations(document.id, resolveDocOperations(context, operations) as any);
         if (!updated) return { success: false, error: `Document ${document.id} not found` };
+        attachArtifactToContext(context, 'docs', updated);
         return {
           success: true,
           result: {
@@ -3641,6 +3762,7 @@ export async function executeAgentTool(
           return { success: false, error: 'Could not read the template file' };
         }
         const applied = docsStore.importTemplate(resolved, args.documentId ? String(args.documentId) : undefined);
+        attachArtifactToContext(context, 'docs', applied.document);
         return {
           success: true,
           result: {

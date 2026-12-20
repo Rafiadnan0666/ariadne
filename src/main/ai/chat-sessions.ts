@@ -4,8 +4,18 @@ import * as path from 'path'
 import { randomUUID } from 'crypto'
 import { app } from 'electron'
 import { log } from '../safe-logger'
+import { cleanSessionId, cleanSessionIds } from '../../shared/sessions'
 
-interface ChatSession {
+export type ChatLinkKind = 'research' | 'design' | 'docs'
+
+export interface ChatReference {
+  id: string
+  title: string
+  url?: string
+  addedAt: number
+}
+
+export interface ChatSession {
   id: string
   title: string
   createdAt: number
@@ -13,12 +23,54 @@ interface ChatSession {
   messages: Array<Record<string, unknown>>
   modelId?: string
   agentMode?: boolean
+  researchSessionIds: string[]
+  designDocumentIds: string[]
+  docDocumentIds: string[]
+  references: ChatReference[]
   [key: string]: unknown
+}
+
+export interface ChatSessionListEntry {
+  id: string
+  title: string
+  createdAt: number
+  updatedAt: number
+  messageCount: number
+  preview: string
+  researchSessionIds: string[]
+  designDocumentIds: string[]
+  docDocumentIds: string[]
+  references: ChatReference[]
 }
 
 interface ChatStoreState {
   sessions: ChatSession[]
   activeSessionId: string | null
+}
+
+function normalizeReferences(value: unknown): ChatReference[] {
+  if (!Array.isArray(value)) return []
+  const seen = new Set<string>()
+  const references: ChatReference[] = []
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') continue
+    const raw = entry as Partial<ChatReference>
+    const title = String(raw.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 240)
+    const url = typeof raw.url === 'string' && /^https?:\/\//i.test(raw.url.trim()) ? raw.url.trim().slice(0, 2000) : undefined
+    if (!title && !url) continue
+    const id = String(raw.id ?? '').trim().slice(0, 160) || url || title.toLowerCase()
+    const key = `${url || ''}|${title.toLowerCase()}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    references.push({
+      id,
+      title: title || url || 'Untitled source',
+      url,
+      addedAt: Number(raw.addedAt) || Date.now(),
+    })
+    if (references.length >= 200) break
+  }
+  return references
 }
 
 class ChatSessionStore {
@@ -50,9 +102,17 @@ class ChatSessionStore {
       if (!parsed || typeof parsed !== 'object') throw new Error('Invalid chat-session store format')
       const source = parsed as Partial<ChatStoreState>
       const sessions = Array.isArray(source.sessions)
-        ? source.sessions.filter((session): session is ChatSession =>
-            Boolean(session && typeof session.id === 'string' && Array.isArray(session.messages))
-          )
+        ? source.sessions
+            .filter((session): session is ChatSession =>
+              Boolean(session && typeof session.id === 'string' && Array.isArray(session.messages))
+            )
+            .map((session) => ({
+              ...session,
+              researchSessionIds: cleanSessionIds(session.researchSessionIds),
+              designDocumentIds: cleanSessionIds(session.designDocumentIds),
+              docDocumentIds: cleanSessionIds(session.docDocumentIds),
+              references: normalizeReferences(session.references),
+            }))
         : []
       this.state = {
         sessions,
@@ -83,10 +143,7 @@ class ChatSessionStore {
     }
   }
 
-  list(): Array<Pick<ChatSession, 'id' | 'title' | 'createdAt' | 'updatedAt'> & {
-    messageCount: number
-    preview: string
-  }> {
+  list(): ChatSessionListEntry[] {
     this.ensureLoaded()
     return [...this.state.sessions]
       .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -101,6 +158,10 @@ class ChatSessionStore {
           updatedAt: session.updatedAt,
           messageCount: session.messages.length,
           preview: typeof lastMessage?.content === 'string' ? lastMessage.content.slice(0, 120) : '',
+          researchSessionIds: cleanSessionIds(session.researchSessionIds),
+          designDocumentIds: cleanSessionIds(session.designDocumentIds),
+          docDocumentIds: cleanSessionIds(session.docDocumentIds),
+          references: normalizeReferences(session.references),
         }
       })
   }
@@ -128,6 +189,10 @@ class ChatSessionStore {
       createdAt: now,
       updatedAt: now,
       messages: Array.isArray(input.messages) ? input.messages : [],
+      researchSessionIds: cleanSessionIds(input.researchSessionIds),
+      designDocumentIds: cleanSessionIds(input.designDocumentIds),
+      docDocumentIds: cleanSessionIds(input.docDocumentIds),
+      references: normalizeReferences(input.references),
     }
     this.state.sessions.push(session)
     this.state.activeSessionId = session.id
@@ -149,6 +214,20 @@ class ChatSessionStore {
       createdAt: existing.createdAt,
       updatedAt: Date.now(),
       messages: Array.isArray(input.messages) ? input.messages : existing.messages,
+      researchSessionIds:
+        input.researchSessionIds !== undefined
+          ? cleanSessionIds(input.researchSessionIds)
+          : cleanSessionIds(existing.researchSessionIds),
+      designDocumentIds:
+        input.designDocumentIds !== undefined
+          ? cleanSessionIds(input.designDocumentIds)
+          : cleanSessionIds(existing.designDocumentIds),
+      docDocumentIds:
+        input.docDocumentIds !== undefined
+          ? cleanSessionIds(input.docDocumentIds)
+          : cleanSessionIds(existing.docDocumentIds),
+      references:
+        input.references !== undefined ? normalizeReferences(input.references) : normalizeReferences(existing.references),
     }
     this.state.sessions = this.state.sessions.map((session) => (session.id === id ? updated : session))
     this.state.activeSessionId = id
@@ -184,6 +263,70 @@ class ChatSessionStore {
     if (!session) throw new Error(`Chat session ${sessionId} not found`)
     session.title = this.normalizeTitle(title)
     session.updatedAt = Date.now()
+    this.persist()
+    return session
+  }
+
+  /** Attach a research session, design or document to a chat session. */
+  linkArtifact(chatSessionId: string, kind: ChatLinkKind, artifactId: string): ChatSession | null {
+    this.ensureLoaded()
+    const chatId = cleanSessionId(chatSessionId)
+    const targetId = cleanSessionId(artifactId)
+    if (!chatId || !targetId) return null
+    const session = this.state.sessions.find((entry) => entry.id === chatId)
+    if (!session) return null
+    const field = kind === 'research' ? 'researchSessionIds' : kind === 'design' ? 'designDocumentIds' : 'docDocumentIds'
+    const current = cleanSessionIds(session[field])
+    if (current.includes(targetId)) return session
+    session[field] = [...current, targetId]
+    this.persist()
+    return session
+  }
+
+  /** Remove an artifact reference from a specific chat session. */
+  unlinkArtifact(chatSessionId: string, kind: ChatLinkKind, artifactId: string): ChatSession | null {
+    this.ensureLoaded()
+    const session = this.state.sessions.find((entry) => entry.id === chatSessionId)
+    if (!session) return null
+    const field = kind === 'research' ? 'researchSessionIds' : kind === 'design' ? 'designDocumentIds' : 'docDocumentIds'
+    const current = cleanSessionIds(session[field])
+    const next = current.filter((id) => id !== artifactId)
+    if (next.length === current.length) return session
+    session[field] = next
+    this.persist()
+    return session
+  }
+
+  /** Remove a deleted artifact/research session from every chat session. */
+  unlinkArtifactEverywhere(kind: ChatLinkKind, artifactId: string): void {
+    this.ensureLoaded()
+    const field = kind === 'research' ? 'researchSessionIds' : kind === 'design' ? 'designDocumentIds' : 'docDocumentIds'
+    let mutated = false
+    for (const session of this.state.sessions) {
+      const current = cleanSessionIds(session[field])
+      if (!current.includes(artifactId)) continue
+      session[field] = current.filter((id) => id !== artifactId)
+      mutated = true
+    }
+    if (mutated) this.persist()
+  }
+
+  addReference(chatSessionId: string, reference: Partial<ChatReference>): ChatSession | null {
+    this.ensureLoaded()
+    const session = this.state.sessions.find((entry) => entry.id === chatSessionId)
+    if (!session) return null
+    const incoming = normalizeReferences([{ ...reference, addedAt: reference.addedAt || Date.now() }])
+    if (incoming.length === 0) return session
+    const existing = normalizeReferences(session.references)
+    const urlKey = (incoming[0].url || '').toLowerCase()
+    const titleKey = incoming[0].title.toLowerCase()
+    const duplicate = existing.some(
+      (entry) =>
+        (urlKey && (entry.url || '').toLowerCase() === urlKey) ||
+        (!urlKey && entry.title.toLowerCase() === titleKey)
+    )
+    if (duplicate) return session
+    session.references = [...existing, ...incoming].slice(-200)
     this.persist()
     return session
   }

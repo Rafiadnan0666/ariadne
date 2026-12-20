@@ -4,6 +4,12 @@ import { Icon } from '../Icon'
 import { Logo } from '../Logo'
 import { parseToolCallsInContent, type ParsedToolCall } from '../../../shared/tool-calls'
 import type { AgentPlanItem } from '../../../shared/agent'
+import type {
+  ChatSessionLinks,
+  LinkedArtifactSummary,
+  LinkedResearchSummary,
+  SessionReferenceSummary,
+} from '../../../shared/sessions'
 
 // Simple markdown renderer for AI responses
 const MarkdownRenderer: React.FC<{ content: string }> = ({ content }) => {
@@ -148,13 +154,65 @@ interface ChatMessage {
   timestamp?: number
 }
 
-interface SavedChatSummary {
+interface SavedChatSummary extends ChatSessionLinks {
   id: string
   title: string
   createdAt: number
   updatedAt: number
   messageCount?: number
   preview?: string
+}
+
+type StudioOpenTarget = {
+  sessionId?: string
+  documentId?: string
+}
+
+function emptyChatLinks(): ChatSessionLinks {
+  return { researchSessions: [], designs: [], docs: [], references: [] }
+}
+
+function normalizeArtifactList(value: unknown): LinkedArtifactSummary[] {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+    .map((entry) => ({
+      id: String(entry.id || ''),
+      title: String(entry.title || 'Untitled'),
+      updatedAt: Number(entry.updatedAt) || 0,
+      meta: typeof entry.meta === 'string' ? entry.meta : undefined,
+    }))
+    .filter((entry) => entry.id)
+}
+
+function normalizeResearchList(value: unknown): LinkedResearchSummary[] {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+    .map((entry) => ({
+      id: String(entry.id || ''),
+      title: String(entry.title || 'Untitled research'),
+      topic: String(entry.topic || ''),
+      updatedAt: Number(entry.updatedAt) || 0,
+      sources: Number(entry.sources) || 0,
+      findings: Number(entry.findings) || 0,
+      papers: Number(entry.papers) || 0,
+    }))
+    .filter((entry) => entry.id)
+}
+
+function normalizeReferenceList(value: unknown): SessionReferenceSummary[] {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+    .map((entry) => ({
+      id: String(entry.id || ''),
+      title: String(entry.title || 'Untitled source'),
+      url: typeof entry.url === 'string' ? entry.url : undefined,
+      kind: entry.kind === 'source' ? 'source' as const : 'web' as const,
+      sourceId: typeof entry.sourceId === 'string' ? entry.sourceId : undefined,
+    }))
+    .filter((entry) => entry.id)
 }
 
 function timeAgo(timestamp: number): string {
@@ -310,6 +368,11 @@ interface ChatSidebarProps {
   onOpenTab: (tabId: string) => void
   onOpenContext: () => void
   onOpenSettings: () => void
+  /** Jump to a linked Studio workspace (research summary, design or document). */
+  onOpenStudioPage?: (
+    page: 'summary' | 'design' | 'docs',
+    target?: StudioOpenTarget
+  ) => void
   notify: (message: string, type?: 'info' | 'success' | 'error' | 'warning') => void
 }
 
@@ -394,6 +457,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   onOpenTab,
   onOpenContext,
   onOpenSettings,
+  onOpenStudioPage,
   notify,
 }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -561,12 +625,57 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           updatedAt: Number(entry.updatedAt) || Date.now(),
           messageCount: Number(entry.messageCount) || 0,
           preview: typeof entry.preview === 'string' ? entry.preview : '',
+          researchSessions: normalizeResearchList(entry.researchSessions),
+          designs: normalizeArtifactList(entry.designs),
+          docs: normalizeArtifactList(entry.docs),
+          references: normalizeReferenceList(entry.references),
         }))
       )
     } catch {
       /* history is best-effort */
     }
   }, [])
+
+  /** Ensure a chat session exists in the main store before an agent run. */
+  const ensureActiveChatSession = useCallback(
+    async (titleHint?: string): Promise<string | null> => {
+      if (activeSessionIdRef.current) return activeSessionIdRef.current
+      const firstUser = messagesRef.current.find((message) => message.role === 'user')
+      const title = String(firstUser?.content || titleHint || 'New chat')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80)
+      try {
+        const created = await window.electronAPI.ai.createChatSession({
+          title: title || 'New chat',
+          messages: messagesRef.current.map((message) => ({ ...message, streaming: false })),
+          modelId: slots[selectedSlot] || undefined,
+          agentMode,
+        })
+        if (!created?.id) return null
+        activeSessionIdRef.current = created.id
+        setActiveSessionId(created.id)
+        await refreshSessionList()
+        return String(created.id)
+      } catch {
+        return null
+      }
+    },
+    [refreshSessionList, slots, selectedSlot, agentMode]
+  )
+
+  const activeChatSummary = useMemo(
+    () => chatSessions.find((entry) => entry.id === activeSessionId) || null,
+    [chatSessions, activeSessionId]
+  )
+
+  const openLinked = useCallback(
+    (page: 'summary' | 'design' | 'docs', target?: StudioOpenTarget) => {
+      setShowHistory(false)
+      if (onOpenStudioPage) onOpenStudioPage(page, target)
+    },
+    [onOpenStudioPage]
+  )
 
   const openSavedSession = useCallback(async (sessionId: string) => {
     try {
@@ -590,10 +699,29 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       if (session.agentMode === true) setAgentMode(true)
       setShowHistory(false)
       void window.electronAPI.ai.setActiveChatSession(session.id).catch(() => undefined)
+      void refreshSessionList()
     } catch (error) {
       notify(`Could not open the saved chat: ${errorText(error)}`, 'error')
     }
-  }, [notify])
+  }, [notify, refreshSessionList])
+
+  // Cross-workspace navigation: Research/Design/Docs pages can request a chat
+  // session to open without remounting the always-on Studio chat surface.
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ chatSessionId?: string; sessionId?: string }>).detail || {}
+      const sessionId =
+        typeof detail.chatSessionId === 'string'
+          ? detail.chatSessionId
+          : typeof detail.sessionId === 'string'
+            ? detail.sessionId
+            : ''
+      if (!sessionId) return
+      void openSavedSession(sessionId)
+    }
+    window.addEventListener('ariadne:open-chat-session', handler)
+    return () => window.removeEventListener('ariadne:open-chat-session', handler)
+  }, [openSavedSession])
 
   const deleteSavedSession = useCallback(
     async (sessionId: string) => {

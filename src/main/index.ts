@@ -113,6 +113,19 @@ import { AgentPermissions, normalizeAgentPermissions } from '../shared/agent'
 import { researchStore } from './research/store'
 import { designStore } from './design/store'
 import { docsStore } from './docs/store'
+import {
+  cleanupArtifact,
+  cleanupChatSession,
+  ensureResearchForChat,
+  getActiveChatSessionId,
+  linkArtifactToSession,
+  linkResearchToChat,
+  resolveLinkContext,
+  syncArtifactChatLink,
+  withChatSessionLinks,
+  type LinkContext,
+} from './sessions/links'
+import { cleanSessionId, type SessionLinkOptions } from '../shared/sessions'
 import { createDocDocument, escapeDocHtml, markdownToDocBlocks, type DocBlock, type DocTemplate } from '../shared/docs'
 import { extractDocxTemplate, writeDocModel } from './docs/docx-io'
 import {
@@ -145,6 +158,8 @@ import {
   applyHttpsOnly,
   applyInsecureWarnings,
   initAdBlocker,
+  applyCosmeticFiltering,
+  reapplyCosmeticFilters,
   applySecurityHeaders,
   shutdownSecurity,
   checkUrlSafe,
@@ -760,6 +775,9 @@ function applySettings(settings: AppSettings): void {
       // Session may already be destroyed during shutdown.
     }
   }
+  // Cosmetic filtering (element hiding) also follows the ad/tracker toggles
+  // and allowlist, so refresh already-open tabs when settings change.
+  void reapplyCosmeticFilters().catch(() => undefined)
 }
 
 function configureSession(ses: Session, isPrivate: boolean, partition: string): void {
@@ -1200,17 +1218,14 @@ function ensureTabView(tab: TabState): WebContentsView | null {
   attachTabEvents(tab.id, contents)
   wireTabContents(tab.id, view)
 
-  // Handle certificate errors - allow user to proceed for known issues
-  contents.on('certificate-error', (event, url, error, certificate, callback) => {
+  // Certificate errors are always shown to the user instead of silently
+  // bypassing validation. Auto-accepting common-name mismatches broke
+  // sign-in redirects on sites with valid certificates and weakened every
+  // tab's transport security.
+  contents.on('certificate-error', (event, url, error, _certificate, callback) => {
     log.warn(`[certificate-error] ${url}: ${error}`)
-    // For self-signed or common name mismatch, allow user to proceed via permission prompt
-    // For now, allow common name mismatch (some search engines redirect through CDN)
-    if (error === 'ERR_CERT_COMMON_NAME_INVALID') {
-      event.preventDefault()
-      callback(true)
-    } else {
-      callback(false)
-    }
+    event.preventDefault()
+    callback(false)
   })
 
   if (!isNewTabUrl(tab.url)) {
@@ -1412,6 +1427,8 @@ async function checkGoogleAccounts(
 
 function attachTabEvents(tabId: string, contents: Electron.WebContents): void {
   if (tabContents.get(contents.id) === tabId) return
+  // Note: contents.id can be reused after destruction; always delete the
+  // mapping on 'destroyed' so a new tab's events are not dropped.
   tabContents.set(contents.id, tabId)
 
   const refresh = (options: { history?: boolean; title?: boolean } = {}): void => {
@@ -1437,6 +1454,21 @@ function attachTabEvents(tabId: string, contents: Electron.WebContents): void {
     if (tab && !tab.isPrivate && isGoogleAccountSurface(tab.url)) {
       scheduleGoogleAccountCheck(1500, googleAuthUserIndex(tab.url))
     }
+  })
+
+  contents.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
+    if (!isMainFrame || isInPlace) return
+    // Clear any previous error state as soon as a fresh navigation starts.
+    sendToWindow(getTabById(tabId)?.windowId, 'tab-load-error', {
+      tabId,
+      url,
+      errorDescription: '',
+      cleared: true,
+    })
+  })
+
+  contents.on('dom-ready', () => {
+    void applyCosmeticFiltering(contents)
   })
 
   contents.on('did-navigate', (_event, url) => {
@@ -1478,7 +1510,9 @@ function attachTabEvents(tabId: string, contents: Electron.WebContents): void {
   contents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (!isMainFrame || errorCode === -3) return
     setTabLoading(tabId, false)
-    sendToWindow(getTabById(tabId)?.windowId, 'tab-load-error', {
+    const failedTab = getTabById(tabId)
+    if (failedTab) sendTab(failedTab)
+    sendToWindow(failedTab?.windowId, 'tab-load-error', {
       tabId,
       errorCode,
       errorDescription,
@@ -1655,7 +1689,12 @@ function allowAuthPopup(
   // GSI and some OAuth SDKs open an empty popup first and then navigate it to
   // the identity provider. Treat a user-gesture about:blank popup as auth too.
   const isBlankPopup = !url || url === 'about:blank' || url === 'about:srcdoc'
-  if (!isAuth && !isBlankPopup) return null
+  if (!isAuth && !isBlankPopup) {
+    // window.open(url, name, 'width=...') with window features is almost
+    // always an OAuth / SSO popup that needs window.opener. target="_blank"
+    // links arrive as foreground-tab/background-tab and still open as tabs.
+    if (disposition !== 'new-window') return null
+  }
   if (isBlankPopup && disposition === 'background-tab') return null
   wirePopupOpener(sourceContents)
   return { action: 'allow', overrideBrowserWindowOptions: authPopupOptions(sourceContents) }
@@ -1873,12 +1912,8 @@ async function writePdfDocument(
   }
 }
 
-/** Convert a research export payload into editable Studio blocks for template export. */
-function exportInputToDocDocument(
-  input: DocumentExportInput,
-  template: DocTemplate,
-  fallbackTitle = 'Untitled document'
-): ReturnType<typeof createDocDocument> {
+/** Convert a research export payload into editable Studio blocks. */
+function exportBlocksForInput(input: DocumentExportInput, fallbackTitle = 'Untitled document'): Array<Partial<DocBlock>> {
   const title = input.title || fallbackTitle
   const blocks: Array<Partial<DocBlock>> = [{ type: 'title', html: escapeDocHtml(title) }]
   if (input.subtitle) blocks.push({ type: 'subtitle', html: escapeDocHtml(input.subtitle) })
@@ -1902,8 +1937,18 @@ function exportInputToDocDocument(
     }
   }
   if (input.footerNote) blocks.push({ type: 'caption', html: escapeDocHtml(input.footerNote) })
+  return blocks
+}
+
+/** Convert a research export payload into editable Studio blocks for template export. */
+function exportInputToDocDocument(
+  input: DocumentExportInput,
+  template: DocTemplate,
+  fallbackTitle = 'Untitled document'
+): ReturnType<typeof createDocDocument> {
+  const title = input.title || fallbackTitle
   return createDocDocument(title, {
-    blocks,
+    blocks: exportBlocksForInput(input, fallbackTitle),
     template,
     page: {
       size: template.pageSize || 'letter',
@@ -1984,14 +2029,66 @@ async function exportResearchDocument(
   return { path: filePath, format, title }
 }
 
+/** Read session linkage options from an IPC payload, defaulting to the active chat. */
+function sessionLinksFrom(
+  payload: unknown,
+  defaults: { activeChat?: boolean } = {}
+): SessionLinkOptions {
+  const record = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {}
+  const hasChat = Object.prototype.hasOwnProperty.call(record, 'chatSessionId')
+  const hasResearch = Object.prototype.hasOwnProperty.call(record, 'researchSessionId')
+  const chatSessionId = hasChat
+    ? cleanSessionId(record.chatSessionId)
+    : hasResearch || defaults.activeChat === false
+      ? undefined
+      : getActiveChatSessionId()
+  const researchSessionId = hasResearch ? cleanSessionId(record.researchSessionId) : undefined
+  return { chatSessionId, researchSessionId }
+}
+
+/** Register a freshly-created artifact on its chat/research back-links. */
+function registerNewArtifact(kind: 'design' | 'docs', artifactId: string, links: SessionLinkOptions | LinkContext): void {
+  syncArtifactChatLink(kind, artifactId, undefined, links)
+}
+
+/**
+ * Link an existing artifact to the current context only when it has no owner
+ * yet; artifacts that already belong to a chat keep that ownership.
+ */
+function linkUnownedArtifact(
+  kind: 'design' | 'docs',
+  artifact: { id: string; chatSessionId?: string; researchSessionId?: string } | null | undefined,
+  links?: SessionLinkOptions
+): void {
+  if (!artifact) return
+  if (artifact.chatSessionId) {
+    chatSessionStore.linkArtifact(artifact.chatSessionId, kind, artifact.id)
+    return
+  }
+  const resolved = resolveLinkContext(links || sessionLinksFrom(undefined), { ensureResearch: true })
+  if (!resolved.chatSessionId && !resolved.researchSessionId) return
+  if (kind === 'design') designStore.linkSession(artifact.id, resolved)
+  else docsStore.linkSession(artifact.id, resolved)
+  syncArtifactChatLink(kind, artifact.id, undefined, resolved)
+}
+
+function resolveRunChatSessionId(explicit?: string): string | undefined {
+  const requested = cleanSessionId(explicit)
+  if (requested && chatSessionStore.get(requested)) return requested
+  return getActiveChatSessionId()
+}
+
 /** Shared agent tool context for both full agent runs and direct tool batches. */
 function createAgentToolContext(
   winState: WindowState,
   tab: TabState,
   sender: Electron.WebContents,
   autoApprove: boolean,
-  runOptions?: { runId?: string; signal?: AbortSignal }
+  runOptions?: { runId?: string; signal?: AbortSignal; chatSessionId?: string }
 ): AgentToolContext {
+  const chatSessionId = resolveRunChatSessionId(runOptions?.chatSessionId)
+  const linked = chatSessionId ? ensureResearchForChat(chatSessionId) : null
+  const researchSessionId = linked?.researchSessionId || researchStore.getState().activeSessionId || undefined
   const context: AgentToolContext = {
     tabId: tab.id,
     webContentsId: tab.webContentsId || 0,
@@ -1999,9 +2096,10 @@ function createAgentToolContext(
     window: winState.window,
     signal: runOptions?.signal,
     permissions: getSettings().agentPermissions,
-    sessionId: researchStore.getState().activeSessionId || undefined,
+    chatSessionId,
+    sessionId: researchSessionId,
     exportDocument: (input) =>
-      exportResearchDocument(researchStore.getState().activeSessionId || undefined, input),
+      exportResearchDocument(researchSessionId || researchStore.getState().activeSessionId || undefined, input),
     getTabContents: (tabId: string) => {
       const target = getTabById(tabId)
       if (!target?.webContentsId) return null
@@ -3610,6 +3708,7 @@ function registerIpc(): void {
     const toolContext = createAgentToolContext(winState, tab, agentSender, autoApprove, {
       runId,
       signal: controller.signal,
+      chatSessionId: typeof context?.chatSessionId === 'string' ? context.chatSessionId : undefined,
     })
 
     let hardTimer: NodeJS.Timeout | undefined
@@ -3672,7 +3771,7 @@ function registerIpc(): void {
     }
   })
 
-  handle('ai:agent:execute-tools', async (event, toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>, context: { tabId: string; windowId: number }) => {
+  handle('ai:agent:execute-tools', async (event, toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>, context: { tabId: string; windowId: number; chatSessionId?: string }) => {
     const winState = ownerWindow(event)
     if (!winState) throw new Error('No window')
     const tab = getTabById(context.tabId)
@@ -3680,7 +3779,9 @@ function registerIpc(): void {
     ensureTabView(tab)
     if (!tab.webContentsId) throw new Error('Tab has no web contents')
 
-    const toolContext = createAgentToolContext(winState, tab, event.sender, false)
+    const toolContext = createAgentToolContext(winState, tab, event.sender, false, {
+      chatSessionId: typeof context?.chatSessionId === 'string' ? context.chatSessionId : undefined,
+    })
 
     if (!Array.isArray(toolCalls) || toolCalls.length > 20) throw new Error('Invalid tool call batch')
     const results = []
@@ -3750,14 +3851,30 @@ function registerIpc(): void {
   })
 
   // Chat history persistence ------------------------------------------------
-  handle('ai:chat:session:list', async () => chatSessionStore.list())
+  handle('ai:chat:session:list', async () => chatSessionStore.list().map((entry) => withChatSessionLinks(entry)))
   handle('ai:chat:session:state', async () => chatSessionStore.getState())
   handle('ai:chat:session:get', async (_event, sessionId: string) => chatSessionStore.get(sessionId))
   handle('ai:chat:session:create', async (_event, input: any) => chatSessionStore.create(input || {}))
   handle('ai:chat:session:save', async (_event, session: any) => chatSessionStore.save(session || {}))
-  handle('ai:chat:session:delete', async (_event, sessionId: string) => chatSessionStore.delete(sessionId))
+  handle('ai:chat:session:delete', async (_event, sessionId: string) => {
+    const chatId = String(sessionId || '')
+    const removed = chatSessionStore.delete(chatId)
+    if (removed) cleanupChatSession(chatId)
+    return removed
+  })
   handle('ai:chat:session:set-active', async (_event, sessionId: string | null) => chatSessionStore.setActive(sessionId))
   handle('ai:chat:session:rename', async (_event, sessionId: string, title: string) => chatSessionStore.rename(sessionId, title))
+  handle('ai:chat:session:link', async (
+    _event,
+    payload: { chatSessionId?: string; kind?: 'research' | 'design' | 'docs'; artifactId?: string }
+  ) => {
+    const chatId = cleanSessionId(payload?.chatSessionId)
+    const artifactId = cleanSessionId(payload?.artifactId)
+    const kind = payload?.kind === 'research' || payload?.kind === 'design' || payload?.kind === 'docs' ? payload.kind : null
+    if (!chatId || !artifactId || !kind) return null
+    const linked = linkArtifactToSession(kind, artifactId, { chatSessionId: chatId })
+    return linked ? { id: linked.id } : null
+  })
   handle('ai:chat:attachment:save', async (_event, payload: { name?: string; type?: string; dataBase64: string }) =>
     chatSessionStore.saveTempAttachment(payload || { dataBase64: '' })
   )
@@ -3765,15 +3882,41 @@ function registerIpc(): void {
   // Research workspace -------------------------------------------------------
   handle('research:state', async () => researchStore.getState())
   handle('research:get', async (_event, sessionId?: string) => researchStore.getSession(sessionId))
-  handle('research:create-session', async (_event, title: string, topic?: string) =>
-    researchStore.createSession(String(title || 'Untitled research'), String(topic || ''))
-  )
+  handle('research:create-session', async (_event, title: string, topic?: string, chatSessionId?: string | null) => {
+    let chatId: string | undefined
+    if (chatSessionId === null) chatId = undefined
+    else if (typeof chatSessionId === 'string') {
+      const requested = cleanSessionId(chatSessionId)
+      chatId = requested && chatSessionStore.get(requested) ? requested : undefined
+    } else {
+      chatId = getActiveChatSessionId()
+    }
+    const created = researchStore.createSession(String(title || 'Untitled research'), String(topic || ''), chatId)
+    if (chatId) chatSessionStore.linkArtifact(chatId, 'research', created.id)
+    return created
+  })
   handle('research:set-active-session', async (_event, sessionId: string) =>
     researchStore.setActiveSession(String(sessionId))
   )
-  handle('research:delete-session', async (_event, sessionId: string) =>
-    researchStore.deleteSession(String(sessionId))
-  )
+  handle('research:set-chat-session', async (_event, sessionId: string, chatSessionId: string | null) => {
+    const researchId = String(sessionId || '')
+    const current = researchStore.findSession(researchId)
+    if (!current) return null
+    if (chatSessionId) {
+      const linked = linkResearchToChat(researchId, String(chatSessionId))
+      return linked ? researchStore.findSession(researchId) : null
+    }
+    const oldChat = cleanSessionId(current.chatSessionId)
+    researchStore.setChatSession(researchId, undefined)
+    if (oldChat) chatSessionStore.unlinkArtifact(oldChat, 'research', researchId)
+    return researchStore.findSession(researchId)
+  })
+  handle('research:delete-session', async (_event, sessionId: string) => {
+    const researchId = String(sessionId || '')
+    const state = researchStore.deleteSession(researchId)
+    cleanupArtifact('research', researchId)
+    return state
+  })
   handle('research:update-session', async (_event, sessionId: string | undefined, patch: any) => {
     const safePatch = patch && typeof patch === 'object' ? patch : {}
     return researchStore.updateSession(sessionId, {
@@ -3914,29 +4057,94 @@ function registerIpc(): void {
     clipboard.writeText(link)
     return { link, copied: true }
   })
+  handle('research:create-doc', async (
+    _event,
+    payload: { sessionId?: string; target?: 'summary' | 'paper'; paperId?: string; title?: string } = {}
+  ) => {
+    const session =
+      researchStore.findSession(cleanSessionId(payload?.sessionId)) ||
+      researchStore.getSession(payload?.sessionId)
+    if (!session) throw new Error('Research session not found')
+    const target = payload?.target === 'paper' ? 'paper' : 'summary'
+    let input: DocumentExportInput
+    if (target === 'paper') {
+      const paper =
+        session.papers.find((candidate) => candidate.id === payload?.paperId) ||
+        session.papers.find((candidate) => candidate.id === session.activePaperId) ||
+        session.papers[0]
+      if (!paper) throw new Error('Create a paper in this research session first.')
+      input = exportInputForPaper(session, paper)
+    } else {
+      input = exportInputForSummary(session)
+    }
+    const links = resolveLinkContext({
+      chatSessionId: session.chatSessionId,
+      researchSessionId: session.id,
+    })
+    const title = String(payload?.title || input.title || session.title || 'Untitled document').slice(0, 200)
+    const document = docsStore.createDocument({
+      title,
+      blocks: exportBlocksForInput(input, title),
+      source: 'template',
+      chatSessionId: links.chatSessionId,
+      researchSessionId: links.researchSessionId,
+    })
+    registerNewArtifact('docs', document.id, links)
+    return document
+  })
 
   // Ariadne Studio: design canvas --------------------------------------------
   handle('design:state', async () => designStore.getState())
   handle('design:get', async (_event, documentId?: string) => designStore.getDocument(documentId))
-  handle('design:create', async (_event, input?: Record<string, unknown>) =>
-    designStore.createDocument({
+  handle('design:create', async (_event, input?: Record<string, unknown>) => {
+    const links = resolveLinkContext(sessionLinksFrom(input), { ensureResearch: true })
+    const document = designStore.createDocument({
       title: input?.title ? String(input.title) : undefined,
       width: input?.width ? Number(input.width) : undefined,
       height: input?.height ? Number(input.height) : undefined,
+      template: input?.template ? String(input.template) : undefined,
       source: input?.source === 'ai' ? 'ai' : 'blank',
+      chatSessionId: links.chatSessionId,
+      researchSessionId: links.researchSessionId,
     })
-  )
-  handle('design:create-template', async (_event, prompt: string, title?: string) =>
-    designStore.createFromTemplate(String(prompt || 'A modern product page'), title ? String(title) : undefined)
-  )
-  handle('design:from-html', async (_event, payload: { html?: string; title?: string; width?: number; height?: number; replaceId?: string }) => {
+    registerNewArtifact('design', document.id, links)
+    return document
+  })
+  handle('design:create-template', async (_event, prompt: string, title?: string, linkInput?: Record<string, unknown>) => {
+    const links = resolveLinkContext(sessionLinksFrom(linkInput), { ensureResearch: true })
+    const document = designStore.createFromTemplate(
+      String(prompt || 'A modern product page'),
+      title ? String(title) : undefined,
+      links
+    )
+    registerNewArtifact('design', document.id, links)
+    return document
+  })
+  handle('design:from-html', async (_event, payload: { html?: string; title?: string; width?: number; height?: number; replaceId?: string; chatSessionId?: string | null; researchSessionId?: string | null }) => {
     const html = String(payload?.html || '').trim()
     if (!html) throw new Error('HTML is required')
-    return designStore.createFromHtml(html, payload?.title ? String(payload.title) : undefined, {
+    const replaceId = payload?.replaceId ? String(payload.replaceId) : undefined
+    const existing = replaceId ? designStore.getDocument(replaceId) : null
+    const explicit =
+      Boolean(payload) &&
+      (Object.prototype.hasOwnProperty.call(payload, 'chatSessionId') ||
+        Object.prototype.hasOwnProperty.call(payload, 'researchSessionId'))
+    const links =
+      existing?.chatSessionId && !explicit
+        ? { chatSessionId: existing.chatSessionId, researchSessionId: existing.researchSessionId }
+        : resolveLinkContext(sessionLinksFrom(payload), { ensureResearch: true })
+    const document = designStore.createFromHtml(html, payload?.title ? String(payload.title) : undefined, {
       width: Number(payload?.width) || undefined,
       height: Number(payload?.height) || undefined,
-      replaceId: payload?.replaceId ? String(payload.replaceId) : undefined,
+      replaceId,
+      chatSessionId: links.chatSessionId,
+      researchSessionId: links.researchSessionId,
     })
+    syncArtifactChatLink('design', document.id, existing?.chatSessionId, {
+      chatSessionId: document.chatSessionId,
+      researchSessionId: document.researchSessionId,
+    })
+    return document
   })
   handle('design:apply', async (_event, documentId: string, operations: unknown[]) =>
     designStore.applyOperations(String(documentId), Array.isArray(operations) ? (operations as any) : [])
@@ -3946,38 +4154,64 @@ function registerIpc(): void {
   handle('design:rename', async (_event, documentId: string, title: string) =>
     designStore.renameDocument(String(documentId), String(title || ''))
   )
-  handle('design:delete', async (_event, documentId: string) => designStore.deleteDocument(String(documentId)))
-  handle('design:duplicate', async (_event, documentId: string) => designStore.duplicateDocument(String(documentId)))
+  handle('design:delete', async (_event, documentId: string) => {
+    const targetId = String(documentId || '')
+    const state = designStore.deleteDocument(targetId)
+    cleanupArtifact('design', targetId)
+    return state
+  })
+  handle('design:duplicate', async (_event, documentId: string) => {
+    const copy = designStore.duplicateDocument(String(documentId))
+    if (copy) {
+      registerNewArtifact('design', copy.id, {
+        chatSessionId: copy.chatSessionId,
+        researchSessionId: copy.researchSessionId,
+      })
+    }
+    return copy
+  })
   handle('design:generate', async (
     _event,
     prompt: string,
-    options?: { title?: string; width?: number; height?: number; referenceImages?: string[] }
-  ) => generateDesign(String(prompt || ''), options || {})
-  )
+    options?: { title?: string; width?: number; height?: number; referenceImages?: string[]; chatSessionId?: string | null; researchSessionId?: string | null }
+  ) => {
+    const links = resolveLinkContext(sessionLinksFrom(options), { ensureResearch: true })
+    const result = await generateDesign(String(prompt || ''), {
+      ...(options || {}),
+      chatSessionId: links.chatSessionId,
+      researchSessionId: links.researchSessionId,
+    })
+    registerNewArtifact('design', result.document.id, links)
+    return result
+  })
   handle('design:generate-page', async (
     _event,
     payload: { documentId?: string; prompt?: string; width?: number; height?: number; pageName?: string; referenceImages?: string[] }
   ) => {
     if (!payload?.documentId) throw new Error('Open a design first, then generate a page into it.')
-    return generateDesignPageInPlace(String(payload.documentId), String(payload.prompt || ''), {
+    const result = await generateDesignPageInPlace(String(payload.documentId), String(payload.prompt || ''), {
       width: payload.width ? Number(payload.width) : undefined,
       height: payload.height ? Number(payload.height) : undefined,
       pageName: payload.pageName ? String(payload.pageName) : undefined,
       referenceImages: Array.isArray(payload.referenceImages) ? payload.referenceImages.map(String) : undefined,
     })
+    linkUnownedArtifact('design', result.document)
+    return result
   })
   handle('design:revise', async (
     _event,
     payload: { documentId?: string; instruction?: string; targetNodeIds?: string[]; pageId?: string; referenceImages?: string[] }
   ) => {
     if (!payload?.documentId) throw new Error('Open a design first.')
-    return reviseDesign(
+    const result = await reviseDesign(
       String(payload.documentId),
       String(payload.instruction || ''),
       Array.isArray(payload.targetNodeIds) ? payload.targetNodeIds.map(String) : [],
       payload.pageId ? String(payload.pageId) : undefined,
       Array.isArray(payload.referenceImages) ? payload.referenceImages.map(String) : []
     )
+    linkUnownedArtifact('design', result.document)
+    return result
   })
   handle('design:image:generate', async (
     _event,
@@ -3998,6 +4232,10 @@ function registerIpc(): void {
     if (!payload?.url) throw new Error('An image URL is required.')
     return fetchDesignImage(String(payload.url), payload?.name ? String(payload.name) : undefined)
   })
+  handle('design:export-pptx', async (_event, documentId: string) => {
+    const result = await designStore.exportPptx(String(documentId))
+    return result
+  })
   handle('design:image:upscale', async (
     _event,
     payload: { dataUrl?: string; src?: string; scale?: number; sharpen?: boolean; denoise?: boolean } = {}
@@ -4012,7 +4250,9 @@ function registerIpc(): void {
   )
   handle('design:breakdown', async (_event, payload: { documentId?: string; nodeId?: string }) => {
     if (!payload?.documentId || !payload?.nodeId) throw new Error('Select an image layer first, then press Break down.')
-    return breakdownDesignImage(String(payload.documentId), String(payload.nodeId))
+    const result = await breakdownDesignImage(String(payload.documentId), String(payload.nodeId))
+    linkUnownedArtifact('design', result.document)
+    return result
   })
   handle('design:save-image', async (event, payload: { dataUrl?: string; title?: string }) => {
     const owner = ownerWindow(event)
@@ -4034,8 +4274,9 @@ function registerIpc(): void {
   // Ariadne Studio: documents -----------------------------------------------
   handle('docs:state', async () => docsStore.getState())
   handle('docs:get', async (_event, documentId?: string) => docsStore.getDocument(documentId))
-  handle('docs:create', async (_event, input?: Record<string, unknown>) =>
-    docsStore.createDocument({
+  handle('docs:create', async (_event, input?: Record<string, unknown>) => {
+    const links = resolveLinkContext(sessionLinksFrom(input), { ensureResearch: true })
+    const document = docsStore.createDocument({
       title: input?.title ? String(input.title) : undefined,
       markdown: input?.markdown ? String(input.markdown) : undefined,
       blocks: Array.isArray(input?.blocks) ? (input.blocks as never) : undefined,
@@ -4046,15 +4287,33 @@ function registerIpc(): void {
         input?.source === 'ai' || input?.source === 'docx' || input?.source === 'template' || input?.source === 'blank'
           ? input.source
           : 'blank',
+      chatSessionId: links.chatSessionId,
+      researchSessionId: links.researchSessionId,
     })
-  )
+    registerNewArtifact('docs', document.id, links)
+    return document
+  })
   handle('docs:apply', async (_event, documentId: string, operations: unknown[]) =>
     docsStore.applyOperations(String(documentId), Array.isArray(operations) ? (operations as any) : [])
   )
   handle('docs:replace', async (_event, document: unknown) => docsStore.replaceDocument(document))
   handle('docs:set-active', async (_event, documentId: string) => docsStore.setActiveDocument(String(documentId)))
-  handle('docs:delete', async (_event, documentId: string) => docsStore.deleteDocument(String(documentId)))
-  handle('docs:duplicate', async (_event, documentId: string) => docsStore.duplicateDocument(String(documentId)))
+  handle('docs:delete', async (_event, documentId: string) => {
+    const targetId = String(documentId || '')
+    const state = docsStore.deleteDocument(targetId)
+    cleanupArtifact('docs', targetId)
+    return state
+  })
+  handle('docs:duplicate', async (_event, documentId: string) => {
+    const copy = docsStore.duplicateDocument(String(documentId))
+    if (copy) {
+      registerNewArtifact('docs', copy.id, {
+        chatSessionId: copy.chatSessionId,
+        researchSessionId: copy.researchSessionId,
+      })
+    }
+    return copy
+  })
   handle('docs:import', async (event) => {
     const owner = ownerWindow(event)
     const result = await dialog.showOpenDialog(owner.window, {
@@ -4068,6 +4327,7 @@ function registerIpc(): void {
     })
     if (result.canceled || result.filePaths.length === 0) return { canceled: true }
     const document = docsStore.importFile(result.filePaths[0])
+    linkUnownedArtifact('docs', document)
     return { canceled: false, document }
   })
   handle('docs:import-buffer', async (_event, payload: { name?: string; dataBase64?: string }) => {
@@ -4076,6 +4336,7 @@ function registerIpc(): void {
     const data = Buffer.from(raw.replace(/^data:[^,]*,/, ''), 'base64')
     if (data.length > 60 * 1024 * 1024) throw new Error('File is too large (max 60 MB).')
     const document = docsStore.importFileBuffer(String(payload?.name || 'Upload'), data)
+    linkUnownedArtifact('docs', document)
     return { canceled: false, document }
   })
   handle('docs:import-template', async (event, documentId?: string) => {
@@ -4087,6 +4348,7 @@ function registerIpc(): void {
     })
     if (result.canceled || result.filePaths.length === 0) return { canceled: true }
     const applied = docsStore.importTemplate(result.filePaths[0], documentId ? String(documentId) : undefined)
+    linkUnownedArtifact('docs', applied.document)
     return { canceled: false, ...applied }
   })
   handle('docs:export', async (event, payload: { documentId?: string; title?: string }) => {
@@ -4106,20 +4368,46 @@ function registerIpc(): void {
   })
   handle('docs:mirror-path', async (_event, documentId: string) => docsStore.getMirrorPath(String(documentId)))
   handle('docs:open-folder', async () => docsStore.openFolder())
-  handle('docs:generate', async (_event, prompt: string, options?: { title?: string; documentId?: string; mode?: 'new' | 'edit' }) =>
-    generateDocument(String(prompt || ''), options || {})
-  )
+  handle('docs:generate', async (
+    _event,
+    prompt: string,
+    options?: { title?: string; documentId?: string; mode?: 'new' | 'edit'; chatSessionId?: string | null; researchSessionId?: string | null }
+  ) => {
+    if (options?.mode === 'edit' && options.documentId) {
+      const result = await generateDocument(String(prompt || ''), {
+        title: options.title,
+        documentId: options.documentId,
+        mode: 'edit',
+      })
+      linkUnownedArtifact('docs', result.document, sessionLinksFrom(options))
+      return result
+    }
+    const links = resolveLinkContext(sessionLinksFrom(options), { ensureResearch: true })
+    const result = await generateDocument(String(prompt || ''), {
+      ...(options || {}),
+      chatSessionId: links.chatSessionId,
+      researchSessionId: links.researchSessionId,
+    })
+    registerNewArtifact('docs', result.document.id, links)
+    return result
+  })
   handle('docs:improve-block', async (
     _event,
     payload: { documentId?: string; blockId?: string; instruction?: string }
   ) => {
     if (!payload?.documentId || !payload?.blockId) throw new Error('Select a block first, then ask AI to improve it.')
-    return improveDocBlock(String(payload.documentId), String(payload.blockId), String(payload.instruction || ''))
+    const result = await improveDocBlock(String(payload.documentId), String(payload.blockId), String(payload.instruction || ''))
+    linkUnownedArtifact('docs', result.document)
+    return result
   })
   handle('docs:save-original', async (_event, documentId: string) => {
     const savedPath = docsStore.saveToOriginal(String(documentId))
     if (!savedPath) throw new Error('This document was not opened from a file, so there is no original to overwrite. Use Export instead.')
     return { canceled: false, path: savedPath }
+  })
+  handle('docs:export-pptx', async (_event, documentId: string) => {
+    const result = await docsStore.exportPptx(String(documentId))
+    return result
   })
 
   // Live collaboration -------------------------------------------------------
@@ -4136,13 +4424,22 @@ function registerIpc(): void {
       revision: document.revision,
     })
   })
-  handle('collab:invite', async () => collabHub.getInvite())
-  handle('collab:stop', async () => {
-    await collabHub.stop()
+  handle('collab:invite', async (_event, payload?: { roomId?: string }) => collabHub.getInvite(payload?.roomId))
+  handle('collab:stop', async (
+    _event,
+    payload?: { roomId?: string; kind?: 'design' | 'docs'; documentId?: string }
+  ) => {
+    await collabHub.stop(payload || undefined)
     return { success: true }
   })
-  handle('collab:cursor', async (_event, payload: { x?: number; y?: number }) => {
-    collabHub.broadcastHostCursor(Number(payload?.x) || 0, Number(payload?.y) || 0)
+  handle('collab:cursor', async (
+    _event,
+    payload: { kind?: 'design' | 'docs'; documentId?: string; x?: number; y?: number }
+  ) => {
+    const kind = payload?.kind === 'docs' ? 'docs' : 'design'
+    if (payload?.documentId) {
+      collabHub.broadcastHostCursor(kind, payload.documentId, Number(payload?.x) || 0, Number(payload?.y) || 0)
+    }
     return { success: true }
   })
 
@@ -4330,7 +4627,7 @@ designStore.onChange = () => {
     broadcast('design:updated', designStore.getState())
     const document = designStore.getActiveDocument()
     if (document && collabHub.isHosting('design', document.id)) {
-      collabHub.publishLocal(document, document.revision)
+      collabHub.publishLocal('design', document.id, document, document.revision)
     }
   } catch (error) {
     log.warn('[Design] Could not broadcast update:', error)
@@ -4342,7 +4639,7 @@ docsStore.onChange = () => {
     broadcast('docs:updated', docsStore.getState())
     const document = docsStore.getActiveDocument()
     if (document && collabHub.isHosting('docs', document.id)) {
-      collabHub.publishLocal(document, document.revision)
+      collabHub.publishLocal('docs', document.id, document, document.revision)
     }
   } catch (error) {
     log.warn('[Docs] Could not broadcast update:', error)
@@ -4353,16 +4650,16 @@ collabHub.onRemoteDocument = (kind, _documentId, payload) => {
   if (kind === 'design') designStore.replaceDocument(payload, { remote: true })
   else docsStore.replaceDocument(payload, { remote: true })
 }
-collabHub.onPresence = (participants) => {
+collabHub.onPresence = (room, participants) => {
   try {
-    broadcast('collab:presence', participants)
+    broadcast('collab:presence', { ...room, participants })
   } catch {
     // A window may be closing while a guest disconnects.
   }
 }
-collabHub.onStopped = () => {
+collabHub.onStopped = (room) => {
   try {
-    broadcast('collab:stopped')
+    broadcast('collab:stopped', room)
   } catch {
     // Ignore closed windows.
   }

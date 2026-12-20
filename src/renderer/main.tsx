@@ -79,6 +79,31 @@ function hostOf(url: string): string {
   }
 }
 
+function describeLoadError(description: string, code?: number): string {
+  const known: Record<number, string> = {
+    [-105]: 'Server address could not be found',
+    [-106]: 'No internet connection',
+    [-102]: 'Connection was refused',
+    [-7]: 'The server took too long to respond',
+    [-118]: 'The connection timed out',
+    [-324]: 'The server sent an empty response',
+    [-21]: 'The network changed while loading',
+    [-200]: 'The site’s security certificate is not trusted',
+    [-201]: 'The site’s security certificate has expired',
+    [-202]: 'The site’s security certificate is invalid',
+    [-501]: 'The connection is not secure enough to continue',
+  }
+  if (code !== undefined && known[code]) return known[code]
+  if (!description) return 'The page failed to load'
+  if (/ERR_NAME_NOT_RESOLVED/i.test(description)) return 'Server address could not be found'
+  if (/ERR_INTERNET_DISCONNECTED/i.test(description)) return 'No internet connection'
+  if (/ERR_CONNECTION_REFUSED/i.test(description)) return 'Connection was refused'
+  if (/ERR_CONNECTION_TIMED_OUT|ERR_TIMED_OUT/i.test(description)) return 'The connection timed out'
+  if (/ERR_CERT/i.test(description)) return 'The site’s security certificate is not trusted'
+  // Chromium sends codes like "ERR_ABORTED"; show them in a friendlier form.
+  return description.replace(/^ERR_/i, '').replace(/_/g, ' ').toLowerCase().replace(/^./, (c) => c.toUpperCase())
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message
   return String(error)
@@ -143,7 +168,18 @@ export default function App() {
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findResult, setFindResult] = useState({ matches: 0, activeMatchOrdinal: 0 })
-  const [loadError, setLoadError] = useState<{ tabId: string; url: string; errorDescription: string } | null>(null)
+  const [loadError, setLoadError] = useState<{
+    tabId: string
+    url: string
+    errorDescription: string
+    errorCode?: number
+  } | null>(null)
+  const retryLoadError = useCallback((error: { tabId: string; url: string }) => {
+    setLoadError(null)
+    void window.electronAPI.tab
+      .navigate(error.tabId, error.url)
+      .catch((reason) => console.error('Retry failed', reason))
+  }, [])
   const [suggestionsOpen, setSuggestionsOpen] = useState(false)
   const [permission, setPermission] = useState<{ id: string; origin: string; permission: string } | null>(null)
   const [toast, setToast] = useState<{ text: string; kind: 'info' | 'error' | 'success' | 'warning' } | null>(null)
@@ -310,9 +346,16 @@ export default function App() {
       window.electronAPI.on('tab-updated', (updated: TabDTO) => {
         setTabs((current) => current.map((tab) => (tab.id === updated.id ? { ...tab, ...updated } : tab)))
       }),
-      window.electronAPI.on('tab-load-error', (payload: { tabId: string; url: string; errorDescription: string }) => {
-        setLoadError(payload)
-      }),
+      window.electronAPI.on(
+        'tab-load-error',
+        (payload: { tabId: string; url: string; errorDescription: string; errorCode?: number; cleared?: boolean }) => {
+          if (payload?.cleared) {
+            setLoadError((current) => (current && current.tabId === payload.tabId ? null : current))
+            return
+          }
+          setLoadError(payload)
+        }
+      ),
       window.electronAPI.on('settings-updated', (next: AppSettingsDTO & { searchEngines?: unknown }) => {
         const { searchEngines: _engines, ...rest } = next
         setSettings({ ...DEFAULT_SETTINGS, ...rest })
@@ -481,7 +524,9 @@ export default function App() {
   }, [openInternal])
 
   // HTML overlays cannot paint above a WebContentsView, so hide the native
-  // view while a modal, menu or suggestion dropdown needs the content area.
+  // view while a modal, menu, suggestion dropdown or full-page load error
+  // needs the content area.
+  const activeLoadError = loadError && activeTab && loadError.tabId === activeTab.id ? loadError : null
   const overlayOpen =
     internalRoute !== null ||
     settingsOpen ||
@@ -491,7 +536,8 @@ export default function App() {
     translateOpen ||
     extensionsOpen ||
     suggestionsOpen ||
-    permission !== null
+    permission !== null ||
+    (!splitActive && activeLoadError !== null)
   useEffect(() => {
     if (!ready) return
     void window.electronAPI.tab.setOverlay(overlayOpen).catch(() => undefined)
@@ -1564,20 +1610,14 @@ export default function App() {
           </div>
         )}
 
-        {loadError && (
+        {activeLoadError && splitActive && (
           <div className="error-banner" role="alert">
             <Icon name="alert" size={15} />
             <span>
-              <strong>{loadError.errorDescription || 'Page failed to load'}</strong>
-              <span className="error-url">{hostOf(loadError.url)}</span>
+              <strong>{describeLoadError(activeLoadError.errorDescription, activeLoadError.errorCode)}</strong>
+              <span className="error-url">{hostOf(activeLoadError.url)}</span>
             </span>
-            <button
-              className="text-btn"
-              onClick={() => {
-                void window.electronAPI.tab.navigate(loadError.tabId, loadError.url).catch((error) => notify(errorMessage(error), 'error'))
-                setLoadError(null)
-              }}
-            >
+            <button className="text-btn" onClick={() => retryLoadError(activeLoadError)}>
               Retry
             </button>
             <button className="icon-btn" onClick={() => setLoadError(null)} title="Dismiss">
@@ -1602,6 +1642,34 @@ export default function App() {
                 onClosePane={closeSplitPane}
                 setPaneRef={setPaneRef}
               />
+            ) : activeLoadError ? (
+              <div className="load-error-layer" role="alert">
+                <div className="load-error-card">
+                  <div className="load-error-icon" aria-hidden="true">
+                    <Icon name="alert" size={26} />
+                  </div>
+                  <p className="load-error-eyebrow">This page couldn’t load</p>
+                  <h2>{describeLoadError(activeLoadError.errorDescription, activeLoadError.errorCode)}</h2>
+                  <p className="load-error-url">{activeLoadError.url || 'Unknown address'}</p>
+                  <p className="load-error-detail">
+                    Check your connection, the address, or your security settings and try again.
+                  </p>
+                  <div className="load-error-actions">
+                    <button className="primary-btn" onClick={() => retryLoadError(activeLoadError)}>
+                      <Icon name="reload" size={14} /> Try again
+                    </button>
+                    <button
+                      className="secondary-btn"
+                      onClick={() => {
+                        setLoadError(null)
+                        void window.electronAPI.tab.close(activeLoadError.tabId).catch(() => undefined)
+                      }}
+                    >
+                      Close tab
+                    </button>
+                  </div>
+                </div>
+              </div>
             ) : (
               <>
                 {activeTab && isNewTab(activeTab.url) && (

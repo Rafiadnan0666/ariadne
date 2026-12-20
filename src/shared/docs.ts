@@ -106,6 +106,10 @@ export interface DocDocument {
   revision: number
   source?: 'blank' | 'docx' | 'ai' | 'template'
   originalPath?: string
+  /** Chat session that created or owns this document (if any). */
+  chatSessionId?: string
+  /** Research session whose findings/sources fed this document (if any). */
+  researchSessionId?: string
 }
 
 export interface DocsState {
@@ -321,6 +325,8 @@ export function createDocDocument(
     template?: Partial<DocTemplate> | null
     source?: DocDocument['source']
     originalPath?: string
+    chatSessionId?: string
+    researchSessionId?: string
   } = {}
 ): DocDocument {
   const now = Date.now()
@@ -358,6 +364,14 @@ export function createDocDocument(
     revision: 1,
     source: options.source || 'blank',
     originalPath: options.originalPath,
+    chatSessionId:
+      typeof options.chatSessionId === 'string' && options.chatSessionId.trim()
+        ? options.chatSessionId.trim().slice(0, 160)
+        : undefined,
+    researchSessionId:
+      typeof options.researchSessionId === 'string' && options.researchSessionId.trim()
+        ? options.researchSessionId.trim().slice(0, 160)
+        : undefined,
   }
 }
 
@@ -829,6 +843,14 @@ export function sanitizeDocDocument(input: unknown): DocDocument | null {
     revision: Number(raw.revision) || 1,
     source: raw.source || 'blank',
     originalPath: raw.originalPath ? String(raw.originalPath) : undefined,
+    chatSessionId:
+      typeof raw.chatSessionId === 'string' && raw.chatSessionId.trim()
+        ? raw.chatSessionId.trim().slice(0, 160)
+        : undefined,
+    researchSessionId:
+      typeof raw.researchSessionId === 'string' && raw.researchSessionId.trim()
+        ? raw.researchSessionId.trim().slice(0, 160)
+        : undefined,
   }
 }
 

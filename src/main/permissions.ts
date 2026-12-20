@@ -16,7 +16,18 @@ const store = new Store({ name: 'permissions' }) as unknown as {
 }
 
 const decisions = new Map<string, PermissionSetting>()
+// Grants given with "allow this once" live only in memory so media capture
+// and clipboard reads keep working after the prompt closes.
+const sessionGrants = new Map<string, number>()
+const GRANT_TTL_MS = 12 * 60 * 60 * 1000
 const pending = new Map<string, PendingPermission>()
+
+// Permissions that cannot be abused to read user data or start recording.
+const AUTO_ALLOWED_PERMISSIONS = new Set([
+  'fullscreen',
+  'clipboard-sanitized-write',
+  'pointerLock',
+])
 
 function key(origin: string, permission: string): string {
   return `${origin}|${permission}`
@@ -60,6 +71,10 @@ export function respondToPermission(id: string, granted: boolean, remember: bool
       persist()
     }
   } else {
+    const entry = pendingOrigins.get(id)
+    if (entry && granted) {
+      sessionGrants.set(key(entry.origin, entry.permission), Date.now() + GRANT_TTL_MS)
+    }
     pendingOrigins.delete(id)
   }
   return true
@@ -67,12 +82,31 @@ export function respondToPermission(id: string, granted: boolean, remember: bool
 
 const pendingOrigins = new Map<string, { origin: string; permission: string }>()
 
+function hasActiveSessionGrant(entry: string): boolean {
+  const expires = sessionGrants.get(entry)
+  if (!expires) return false
+  if (expires <= Date.now()) {
+    sessionGrants.delete(entry)
+    return false
+  }
+  return true
+}
+
+function isGranted(entry: string): boolean {
+  if (decisions.get(entry) === 'grant') return true
+  return hasActiveSessionGrant(entry)
+}
+
 export function clearPermissionDecisions(origin?: string): void {
   if (!origin) {
     decisions.clear()
+    sessionGrants.clear()
   } else {
     for (const entry of Array.from(decisions.keys())) {
       if (entry.startsWith(`${origin}|`)) decisions.delete(entry)
+    }
+    for (const entry of Array.from(sessionGrants.keys())) {
+      if (entry.startsWith(`${origin}|`)) sessionGrants.delete(entry)
     }
   }
   persist()
@@ -89,6 +123,21 @@ function shellWindowFor(contents: WebContents): BrowserWindow | null {
 }
 
 export function configureSessionPermissions(session: Session, isPrivateWindow: (windowId: number) => boolean): void {
+  // Chromium queries the check handler synchronously before firing the
+  // request handler (and for APIs like media devices it may skip the prompt
+  // when this returns false). Deny by default and honour remembered or
+  // session grants so sign-in widgets, video calls and notifications behave
+  // like a normal browser instead of silently failing.
+  session.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    if (AUTO_ALLOWED_PERMISSIONS.has(permission)) return true
+    let origin = originOf(requestingOrigin || '')
+    if (!origin && webContents && !webContents.isDestroyed()) {
+      origin = originOf(webContents.getURL())
+    }
+    if (!origin) return false
+    return isGranted(key(origin, permission))
+  })
+
   session.setPermissionRequestHandler((contents, permission, callback, details) => {
     const origin = originOf(details.requestingUrl || contents.getURL())
     if (!origin) {
@@ -96,9 +145,23 @@ export function configureSessionPermissions(session: Session, isPrivateWindow: (
       return
     }
 
-    const remembered = decisions.get(key(origin, permission))
-    if (remembered) {
-      callback(remembered === 'grant')
+    if (AUTO_ALLOWED_PERMISSIONS.has(permission)) {
+      callback(true)
+      return
+    }
+
+    const entry = key(origin, permission)
+    const remembered = decisions.get(entry)
+    if (remembered === 'grant') {
+      callback(true)
+      return
+    }
+    if (remembered === 'deny') {
+      callback(false)
+      return
+    }
+    if (hasActiveSessionGrant(entry)) {
+      callback(true)
       return
     }
 

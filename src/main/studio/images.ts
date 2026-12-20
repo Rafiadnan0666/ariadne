@@ -105,15 +105,19 @@ async function readLimitedResponse(response: Response): Promise<Buffer> {
   const reader = response.body.getReader()
   const chunks: Buffer[] = []
   let size = 0
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    size += value.byteLength
-    if (size > MAX_IMAGE_BYTES) {
-      await reader.cancel()
-      throw new Error('The image is larger than 25 MB.')
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > MAX_IMAGE_BYTES) {
+        await reader.cancel()
+        throw new Error('The image is larger than 25 MB.')
+      }
+      chunks.push(Buffer.from(value))
     }
-    chunks.push(Buffer.from(value))
+  } finally {
+    reader.releaseLock()
   }
   return Buffer.concat(chunks, size)
 }

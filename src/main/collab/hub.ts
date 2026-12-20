@@ -12,6 +12,17 @@ export interface CollabParticipant {
   cursor?: { x: number; y: number } | null
 }
 
+export interface CollabRoomRef {
+  kind: CollabKind
+  roomId: string
+  documentId: string
+  title: string
+}
+
+export interface CollabPresenceEvent extends CollabRoomRef {
+  participants: CollabParticipant[]
+}
+
 export interface CollabInvite {
   kind: CollabKind
   roomId: string
@@ -41,6 +52,9 @@ interface RoomState {
   revision: number
   clients: Map<string, ClientState>
   hostId: string
+  /** True while applying a guest snapshot into the local store so the store
+   *  change handler does not echo it straight back to the room. */
+  applyingRemote: boolean
 }
 
 const COLORS = ['#7aa2f7', '#f78aa2', '#7ad4a7', '#e7b96e', '#b18aff', '#6ed0e7', '#e78a6e', '#8fd17a']
@@ -72,63 +86,135 @@ function safeName(value: unknown): string {
   return String(value || 'Guest').replace(/[\r\n<>]/g, ' ').slice(0, 48) || 'Guest'
 }
 
+function roomRef(room: RoomState): CollabRoomRef {
+  return { kind: room.kind, roomId: room.roomId, documentId: room.documentId, title: room.title }
+}
+
 /**
  * LAN live-session relay.
  *
- * A host Ariadne instance opens a token-protected WebSocket room. Guests join
- * from another Ariadne and receive the current document plus every subsequent
- * edit. The transport is deliberately plain JSON so a guest can also be a
- * future browser client; the relay, not the renderer, owns the room revision.
+ * A single host WebSocket server can carry several isolated rooms at once, so
+ * a Design live session and a Documents live session can run side by side
+ * without stopping each other or crossing presence/stopped events. Each
+ * token-protected room owns its own revision clock and document snapshot.
  */
 export class CollabHub {
   private server: WebSocketServer | null = null
-  private room: RoomState | null = null
-  private applyingRemote = false
-  onPresence: ((participants: CollabParticipant[]) => void) | null = null
+  private serverPromise: Promise<WebSocketServer> | null = null
+  private rooms = new Map<string, RoomState>()
+  onPresence: ((room: CollabRoomRef, participants: CollabParticipant[]) => void) | null = null
   onRemoteDocument: ((kind: CollabKind, documentId: string, payload: unknown, revision: number) => void) | null = null
-  onStopped: (() => void) | null = null
+  onStopped: ((room: CollabRoomRef) => void) | null = null
 
   isHosting(kind?: CollabKind, documentId?: string): boolean {
-    if (!this.room) return false
-    if (kind && this.room.kind !== kind) return false
-    if (documentId && this.room.documentId !== documentId) return false
-    return true
+    return this.matchingRooms(kind, documentId).length > 0
   }
 
-  getInvite(): CollabInvite | null {
-    if (!this.room) return null
+  private matchingRooms(kind?: CollabKind, documentId?: string): RoomState[] {
+    const matches: RoomState[] = []
+    for (const room of this.rooms.values()) {
+      if (kind && room.kind !== kind) continue
+      if (documentId && room.documentId !== documentId) continue
+      matches.push(room)
+    }
+    return matches
+  }
+
+  private inviteFor(room: RoomState): CollabInvite {
     const address = this.server?.address()
     const port = typeof address === 'object' && address ? address.port : 0
     const url = `ws://${lanAddress()}:${port}`
-    const kind = this.room.kind
-    const invite = `ariadne://live?kind=${encodeURIComponent(kind)}&url=${encodeURIComponent(url)}&room=${encodeURIComponent(
-      this.room.roomId
-    )}&token=${encodeURIComponent(this.room.token)}&doc=${encodeURIComponent(this.room.documentId)}&title=${encodeURIComponent(
-      this.room.title
+    const invite = `ariadne://live?kind=${encodeURIComponent(room.kind)}&url=${encodeURIComponent(url)}&room=${encodeURIComponent(
+      room.roomId
+    )}&token=${encodeURIComponent(room.token)}&doc=${encodeURIComponent(room.documentId)}&title=${encodeURIComponent(
+      room.title
     )}`
     return {
-      kind,
-      roomId: this.room.roomId,
+      kind: room.kind,
+      roomId: room.roomId,
       url,
-      token: this.room.token,
+      token: room.token,
       invite,
-      documentId: this.room.documentId,
-      title: this.room.title,
-      participants: this.participants(),
+      documentId: room.documentId,
+      title: room.title,
+      participants: this.participantsFor(room),
     }
   }
 
-  participants(): CollabParticipant[] {
-    if (!this.room) return []
+  getInvite(roomId?: string): CollabInvite | null {
+    const room = roomId ? this.rooms.get(roomId) : this.rooms.values().next().value
+    if (!room) return null
+    return this.inviteFor(room)
+  }
+
+  participants(roomId?: string): CollabParticipant[] {
+    const room = roomId ? this.rooms.get(roomId) : this.rooms.values().next().value
+    return room ? this.participantsFor(room) : []
+  }
+
+  private participantsFor(room: RoomState): CollabParticipant[] {
     return [
-      { clientId: this.room.hostId, name: os.hostname() || 'Host', color: '#7aa2f7', isHost: true },
-      ...Array.from(this.room.clients.values()).map((client) => ({
+      { clientId: room.hostId, name: os.hostname() || 'Host', color: '#7aa2f7', isHost: true },
+      ...Array.from(room.clients.values()).map((client) => ({
         clientId: client.id,
         name: client.name,
         color: client.color,
         cursor: client.cursor,
       })),
     ]
+  }
+
+  private async ensureServer(): Promise<WebSocketServer> {
+    if (this.server) return this.server
+    if (this.serverPromise) return this.serverPromise
+    this.serverPromise = (async () => {
+      const start = (port: number): Promise<WebSocketServer> =>
+        new Promise((resolve, reject) => {
+          const candidate = new WebSocketServer({ host: '0.0.0.0', port, maxPayload: MAX_MESSAGE_BYTES })
+          const onError = (error: Error) => {
+            candidate.off('listening', onListening)
+            reject(error)
+          }
+          const onListening = () => {
+            candidate.off('error', onError)
+            resolve(candidate)
+          }
+          candidate.once('error', onError)
+          candidate.once('listening', onListening)
+        })
+
+      let server: WebSocketServer
+      try {
+        server = await start(7817)
+      } catch (error) {
+        log.warn('[Collab] Port 7817 unavailable; using a random port:', error)
+        server = await start(0)
+      }
+      server.on('connection', (socket, request) => {
+        let url: URL
+        try {
+          url = new URL(request.url || '', 'ws://localhost')
+        } catch {
+          socket.close(1008, 'Invalid session URL')
+          return
+        }
+        const room = this.rooms.get(url.searchParams.get('room') || '')
+        if (!room) {
+          socket.close(1008, 'Session not found')
+          return
+        }
+        this.onConnection(room, socket, request.url || '')
+      })
+      server.on('error', (error) => log.warn('[Collab] Server error:', error))
+      server.on('close', () => {
+        if (this.server === server) this.server = null
+      })
+      this.server = server
+      return server
+    })().finally(() => {
+      this.serverPromise = null
+    })
+    return this.serverPromise
   }
 
   async host(input: {
@@ -138,7 +224,12 @@ export class CollabHub {
     payload: unknown
     revision: number
   }): Promise<CollabInvite> {
-    await this.stop()
+    // Re-hosting the same document replaces only that room; any live room for
+    // the other workspace stays untouched.
+    const existing = this.matchingRooms(input.kind, input.documentId)
+    for (const room of existing) this.removeRoom(room)
+    if (existing.length > 0 && this.rooms.size === 0) await this.closeServer()
+
     const room: RoomState = {
       kind: input.kind,
       roomId: uid('room'),
@@ -149,40 +240,22 @@ export class CollabHub {
       revision: Number(input.revision) || 1,
       clients: new Map(),
       hostId: 'host',
+      applyingRemote: false,
     }
-    this.room = room
-
-    const start = (port: number): Promise<WebSocketServer> =>
-      new Promise((resolve, reject) => {
-        const server = new WebSocketServer({ host: '0.0.0.0', port, maxPayload: MAX_MESSAGE_BYTES })
-        const onError = (error: Error) => {
-          server.off('listening', onListening)
-          reject(error)
-        }
-        const onListening = () => {
-          server.off('error', onError)
-          resolve(server)
-        }
-        server.once('error', onError)
-        server.once('listening', onListening)
-      })
-
-    let server: WebSocketServer
+    this.rooms.set(room.roomId, room)
     try {
-      server = await start(7817)
+      await this.ensureServer()
     } catch (error) {
-      log.warn('[Collab] Port 7817 unavailable; using a random port:', error)
-      server = await start(0)
+      this.rooms.delete(room.roomId)
+      throw error
     }
-    this.server = server
-    server.on('connection', (socket, request) => this.onConnection(room, socket, request.url || ''))
-    server.on('error', (error) => log.warn('[Collab] Server error:', error))
-    this.broadcastParticipants()
-    return this.getInvite() as CollabInvite
+    this.broadcastParticipants(room)
+    this.emitPresence(room)
+    return this.inviteFor(room)
   }
 
   private onConnection(room: RoomState, socket: WebSocket, rawUrl: string): void {
-    if (this.room !== room) {
+    if (this.rooms.get(room.roomId) !== room) {
       socket.close(1012, 'Session ended')
       return
     }
@@ -191,6 +264,10 @@ export class CollabHub {
       url = new URL(rawUrl, 'ws://localhost')
     } catch {
       socket.close(1008, 'Invalid session URL')
+      return
+    }
+    if (url.searchParams.get('room') && url.searchParams.get('room') !== room.roomId) {
+      socket.close(1008, 'Room mismatch')
       return
     }
     if (url.searchParams.get('token') !== room.token) {
@@ -221,14 +298,14 @@ export class CollabHub {
       documentId: room.documentId,
       revision: room.revision,
       payload: room.payload,
-      participants: this.participants(),
+      participants: this.participantsFor(room),
       color,
     })
-    this.broadcastParticipants()
-    this.emitPresence()
+    this.broadcastParticipants(room)
+    this.emitPresence(room)
 
     socket.on('message', (data) => {
-      if (this.room !== room) return
+      if (this.rooms.get(room.roomId) !== room) return
       let message: any
       try {
         message = JSON.parse(data.toString())
@@ -252,21 +329,21 @@ export class CollabHub {
             documentId: room.documentId,
             revision: room.revision,
             payload: room.payload,
-            participants: this.participants(),
+            participants: this.participantsFor(room),
             color,
           })
           return
         }
         room.payload = payload
         room.revision = Math.max(room.revision, revision)
-        this.broadcast({ type: 'patch', payload, revision: room.revision, from: id }, id)
+        this.broadcast(room, { type: 'patch', payload, revision: room.revision, from: id }, id)
         try {
-          this.applyingRemote = true
+          room.applyingRemote = true
           this.onRemoteDocument?.(room.kind, room.documentId, payload, room.revision)
         } catch (error) {
           log.warn('[Collab] Remote document apply failed:', error)
         } finally {
-          this.applyingRemote = false
+          room.applyingRemote = false
         }
         return
       }
@@ -275,57 +352,59 @@ export class CollabHub {
         const y = Number(message.y)
         if (!Number.isFinite(x) || !Number.isFinite(y)) return
         client.cursor = { x, y }
-        this.broadcast(
-          { type: 'cursor', clientId: id, name: client.name, color: client.color, x, y },
-          id
-        )
-        this.emitPresence()
+        this.broadcast(room, { type: 'cursor', clientId: id, name: client.name, color: client.color, x, y }, id)
+        this.emitPresence(room)
         return
       }
       if (message.type === 'pointer-leave') {
         client.cursor = null
-        this.broadcast({ type: 'cursor-leave', clientId: id }, id)
-        this.emitPresence()
+        this.broadcast(room, { type: 'cursor-leave', clientId: id }, id)
+        this.emitPresence(room)
         return
       }
       if (message.type === 'hello') {
         client.name = safeName(message.name || client.name)
-        this.broadcastParticipants()
-        this.emitPresence()
+        this.broadcastParticipants(room)
+        this.emitPresence(room)
       }
     })
 
     socket.on('close', () => {
-      room.clients.delete(id)
-      this.broadcastParticipants()
-      this.emitPresence()
+      if (room.clients.delete(id)) {
+        if (this.rooms.get(room.roomId) === room) {
+          this.broadcastParticipants(room)
+          this.emitPresence(room)
+        }
+      }
     })
     socket.on('error', () => {
       room.clients.delete(id)
     })
   }
 
-  /** Called by the main process when the host edits the shared document. */
-  publishLocal(payload: unknown, revision: number): void {
-    if (!this.room || this.applyingRemote) return
-    this.room.payload = payload
-    this.room.revision = Math.max(this.room.revision, Number(revision) || this.room.revision + 1)
-    this.broadcast({ type: 'patch', payload, revision: this.room.revision, from: 'host' })
+  /** Called by the main process when the host edits a shared document. */
+  publishLocal(kind: CollabKind, documentId: string, payload: unknown, revision: number): void {
+    for (const room of this.matchingRooms(kind, documentId)) {
+      if (room.applyingRemote) continue
+      room.payload = payload
+      room.revision = Math.max(room.revision, Number(revision) || room.revision + 1)
+      this.broadcast(room, { type: 'patch', payload, revision: room.revision, from: 'host' })
+    }
   }
 
-  broadcastHostCursor(x: number, y: number): void {
-    if (!this.room) return
-    this.broadcast({ type: 'cursor', clientId: 'host', name: os.hostname() || 'Host', color: '#7aa2f7', x, y })
+  broadcastHostCursor(kind: CollabKind, documentId: string, x: number, y: number): void {
+    for (const room of this.matchingRooms(kind, documentId)) {
+      this.broadcast(room, { type: 'cursor', clientId: room.hostId, name: os.hostname() || 'Host', color: '#7aa2f7', x, y })
+    }
   }
 
-  private broadcastParticipants(): void {
-    if (!this.room) return
-    this.broadcast({ type: 'participants', participants: this.participants() })
+  private broadcastParticipants(room: RoomState): void {
+    this.broadcast(room, { type: 'participants', roomId: room.roomId, participants: this.participantsFor(room) })
   }
 
-  private emitPresence(): void {
+  private emitPresence(room: RoomState): void {
     try {
-      this.onPresence?.(this.participants())
+      this.onPresence?.(roomRef(room), this.participantsFor(room))
     } catch (error) {
       log.warn('[Collab] Presence listener failed:', error)
     }
@@ -340,41 +419,59 @@ export class CollabHub {
     }
   }
 
-  private broadcast(payload: unknown, exceptId?: string): void {
-    if (!this.room) return
-    for (const client of this.room.clients.values()) {
+  private broadcast(room: RoomState, payload: unknown, exceptId?: string): void {
+    for (const client of room.clients.values()) {
       if (client.id === exceptId) continue
       this.send(client.socket, payload)
     }
   }
 
-  async stop(): Promise<void> {
-    const server = this.server
-    this.server = null
-    const room = this.room
-    this.room = null
-    if (room) {
-      for (const client of room.clients.values()) {
-        try {
-          client.socket.close(1001, 'Host ended the session')
-        } catch {
-          // Already closed.
-        }
+  private removeRoom(room: RoomState): void {
+    if (this.rooms.get(room.roomId) !== room) return
+    this.rooms.delete(room.roomId)
+    for (const client of room.clients.values()) {
+      try {
+        client.socket.close(1001, 'Host ended the session')
+      } catch {
+        // Already closed.
       }
-      room.clients.clear()
     }
-    if (server) {
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve())
-        // Do not wait forever for a half-open client socket.
-        setTimeout(resolve, 800).unref?.()
-      })
-    }
+    room.clients.clear()
     try {
-      this.onStopped?.()
+      this.onStopped?.(roomRef(room))
     } catch {
       // The window may be closing.
     }
+  }
+
+  private async closeServer(): Promise<void> {
+    const server = this.server
+    this.server = null
+    if (!server) return
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve())
+      // Do not wait forever for a half-open client socket.
+      setTimeout(resolve, 800).unref?.()
+    })
+  }
+
+  /**
+   * Stop one room, a selection by kind/document, or every room when no target
+   * is supplied. Other live rooms keep running on the same server.
+   */
+  async stop(target?: { roomId?: string; kind?: CollabKind; documentId?: string }): Promise<void> {
+    const hasTarget = Boolean(target && (target.roomId || target.kind || target.documentId))
+    const rooms = hasTarget
+      ? Array.from(this.rooms.values()).filter((room) => {
+          if (target?.roomId && room.roomId !== target.roomId) return false
+          if (target?.kind && room.kind !== target.kind) return false
+          if (target?.documentId && room.documentId !== target.documentId) return false
+          return true
+        })
+      : Array.from(this.rooms.values())
+    if (rooms.length === 0) return
+    for (const room of rooms) this.removeRoom(room)
+    if (this.rooms.size === 0) await this.closeServer()
   }
 }
 

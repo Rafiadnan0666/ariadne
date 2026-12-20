@@ -52,6 +52,7 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
   const socketRef = useRef<WebSocket | null>(null)
   const lastRemoteRef = useRef('')
   const sessionRef = useRef<LiveSessionInfo | null>(null)
+  const hostingRef = useRef(false)
   const documentRef = useRef(document)
   const appliedRevisionRef = useRef(0)
 
@@ -64,6 +65,11 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
     const socket = socketRef.current
     socketRef.current = null
     if (socket) {
+      // Detach handlers first so a late close event cannot clear a newer room.
+      socket.onopen = null
+      socket.onmessage = null
+      socket.onerror = null
+      socket.onclose = null
       try {
         socket.close()
       } catch {
@@ -73,10 +79,14 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
   }, [])
 
   const stop = useCallback(async () => {
+    const current = sessionRef.current
+    const wasHosting = hostingRef.current
     closeSocket()
-    if (hosting) {
+    sessionRef.current = null
+    hostingRef.current = false
+    if (wasHosting && current?.roomId) {
       try {
-        await window.electronAPI.collab.stop()
+        await window.electronAPI.collab.stop({ roomId: current.roomId })
       } catch {
 
       }
@@ -86,10 +96,13 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
     setParticipants([])
     clearCursors()
     setError('')
-  }, [hosting, closeSocket, clearCursors])
+  }, [closeSocket, clearCursors])
 
   const host = useCallback(async () => {
     if (!documentId) return null
+    // Starting a new room for this workspace replaces only this hook's old
+    // room; the other workspace keeps its own live session.
+    if (sessionRef.current) await stop()
     setConnecting(true)
     setError('')
     try {
@@ -103,12 +116,16 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
         documentId: invite.documentId,
         title: invite.title,
       }
+      sessionRef.current = info
+      hostingRef.current = true
       setSession(info)
       setHosting(true)
       setParticipants(invite.participants || [])
       onNotice?.('Live session started. Share the invite with your teammate.', 'success')
       return info
     } catch (err) {
+      sessionRef.current = null
+      hostingRef.current = false
       const message = err instanceof Error ? err.message : String(err)
       setError(message)
       onNotice?.(message, 'error')
@@ -116,7 +133,7 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
     } finally {
       setConnecting(false)
     }
-  }, [kind, documentId, onNotice])
+  }, [kind, documentId, onNotice, stop])
 
   const join = useCallback(
     async (rawInvite: string, name?: string) => {
@@ -173,14 +190,20 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
           )}`
         )
         socketRef.current = socket
+        lastRemoteRef.current = ''
+        appliedRevisionRef.current = 0
+        sessionRef.current = info
+        hostingRef.current = false
         setSession(info)
         setHosting(false)
 
         socket.onopen = () => {
+          if (socketRef.current !== socket) return
           setConnecting(false)
           onNotice?.(`Connected to "${title}".`, 'success')
         }
         socket.onmessage = (event) => {
+          if (socketRef.current !== socket) return
           let message: any
           try {
             message = JSON.parse(String(event.data))
@@ -237,6 +260,7 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
           }
         }
         socket.onerror = () => {
+          if (socketRef.current !== socket) return
           setError('Could not reach the live session host.')
         }
         socket.onclose = (event) => {
@@ -244,6 +268,8 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
           socketRef.current = null
           setConnecting(false)
           if (event.code === 1001) {
+            sessionRef.current = null
+            hostingRef.current = false
             setSession(null)
             setParticipants([])
             clearCursors()
@@ -258,6 +284,10 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
         }
         return info
       } catch (err) {
+        closeSocket()
+        sessionRef.current = null
+        hostingRef.current = false
+        setSession(null)
         const message = err instanceof Error ? err.message : String(err)
         setError(message)
         onNotice?.(message, 'error')
@@ -265,7 +295,7 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
         return null
       }
     },
-    [kind, applyRemote, onNotice, stop]
+    [kind, applyRemote, onNotice, stop, closeSocket]
   )
 
   // Push local changes from a guest to the relay. The host is published by the
@@ -292,35 +322,45 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
   }, [session, hosting, documentId, stop])
 
   useEffect(() => {
-    const unsubscribePresence = window.electronAPI.collab.onPresence((list) => {
-      setParticipants(Array.isArray(list) ? list : [])
+    const unsubscribePresence = window.electronAPI.collab.onPresence((event: any) => {
+      const info = sessionRef.current
+      if (!info || !event) return
+      // Ignore presence from other Studio workspaces/rooms.
+      if (Array.isArray(event)) return
+      if (event.roomId && event.roomId !== info.roomId) return
+      setParticipants(Array.isArray(event.participants) ? event.participants : [])
     })
-    const unsubscribeStopped = window.electronAPI.collab.onStopped(() => {
-      if (hosting) {
-        setSession(null)
-        setHosting(false)
-        setParticipants([])
-        onNotice?.('The live session was stopped.', 'info')
-      }
+    const unsubscribeStopped = window.electronAPI.collab.onStopped((event: any) => {
+      const info = sessionRef.current
+      if (!info || !hostingRef.current) return
+      if (event?.roomId && event.roomId !== info.roomId) return
+      sessionRef.current = null
+      hostingRef.current = false
+      setSession(null)
+      setHosting(false)
+      setParticipants([])
+      clearCursors()
+      onNotice?.('The live session was stopped.', 'info')
     })
     return () => {
       unsubscribePresence()
       unsubscribeStopped()
     }
-  }, [hosting, onNotice])
+  }, [onNotice, clearCursors])
 
   useEffect(() => {
     return () => {
-      closeSocket()
-  
+      void stop()
     }
-  }, [closeSocket])
+  }, [stop])
 
   const sendCursor = useCallback(
     (x: number, y: number) => {
       if (!session) return
       if (hosting) {
-        void window.electronAPI.collab.cursor({ x, y }).catch(() => undefined)
+        void window.electronAPI.collab
+          .cursor({ kind, documentId: session.documentId || documentId || undefined, x, y })
+          .catch(() => undefined)
         return
       }
       const socket = socketRef.current
@@ -328,10 +368,10 @@ export function useLiveSession({ kind, documentId, document, applyRemote, onNoti
       try {
         socket.send(JSON.stringify({ type: 'cursor', x, y }))
       } catch {
-        
+
       }
     },
-    [session, hosting]
+    [session, hosting, kind, documentId]
   )
 
   const participantsWithHost = useMemo(() => {

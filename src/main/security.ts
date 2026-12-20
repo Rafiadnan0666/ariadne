@@ -1,4 +1,4 @@
-import { session, Session, app, safeStorage, BrowserWindow } from 'electron'
+import { Session, app, BrowserWindow, WebContents, webContents } from 'electron'
 import * as path from 'path'
 import * as fs from 'fs'
 import * as crypto from 'crypto'
@@ -682,6 +682,32 @@ function isAllowlisted(host: string, referrer?: string): boolean {
   )
 }
 
+function requestDocumentHost(
+  details: Electron.OnBeforeRequestListenerDetails,
+  requestUrl: URL
+): string {
+  // `details.frame` and `referrer` are the most accurate initiator context.
+  // Fall back to the tab URL only when the request metadata has none.
+  try {
+    const frameUrl = (details as any).frame?.url
+    if (typeof frameUrl === 'string' && /^https?:/i.test(frameUrl)) {
+      return new URL(frameUrl).hostname.toLowerCase()
+    }
+  } catch {}
+  try {
+    if (typeof details.referrer === 'string' && /^https?:/i.test(details.referrer)) {
+      return new URL(details.referrer).hostname.toLowerCase()
+    }
+  } catch {}
+  try {
+    const id = (details as any).webContentsId
+    const contents = typeof id === 'number' ? webContents.fromId(id) : null
+    const pageUrl = contents && !contents.isDestroyed() ? contents.getURL() : ''
+    if (pageUrl && /^https?:/i.test(pageUrl)) return new URL(pageUrl).hostname.toLowerCase()
+  } catch {}
+  return requestUrl.hostname.toLowerCase()
+}
+
 function installNetworkHandlers(ses: Session): void {
   if (configuredNetworkSessions.has(ses)) return
   configuredNetworkSessions.add(ses)
@@ -693,17 +719,23 @@ function installNetworkHandlers(ses: Session): void {
   })
 
   ses.webRequest.onBeforeRequest((details, callback) => {
+    let settled = false
+    const finish = (response: { cancel?: boolean; redirectURL?: string }) => {
+      if (settled) return
+      settled = true
+      callback(response)
+    }
     try {
       const cfg = getSettings()
       let url: URL
       try {
         url = new URL(details.url)
       } catch {
-        callback({})
+        finish({})
         return
       }
       if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-        callback({})
+        finish({})
         return
       }
 
@@ -713,79 +745,75 @@ function installNetworkHandlers(ses: Session): void {
       // documents and frames are checked; subresources use the static lists.
       const isNavigation = details.resourceType === 'mainFrame' || details.resourceType === 'subFrame'
       if (cfg.safeBrowsing !== 'none' && isNavigation) {
-        checkUrlSafe(details.url, { online: details.resourceType === 'mainFrame' }).then(({ safe, threatType }) => {
+        // A slow or offline threat lookup must never hold a navigation
+        // hostage and leave the tab on a blank page.
+        const timeout = new Promise<{ safe: boolean; threatType?: string }>((resolve) => {
+          const timer = setTimeout(() => resolve({ safe: true }), 1500)
+          timer.unref?.()
+        })
+        Promise.race([
+          checkUrlSafe(details.url, { online: details.resourceType === 'mainFrame' }),
+          timeout,
+        ]).then(({ safe, threatType }) => {
           if (threatType) {
             log.warn(`[SafeBrowsing] ${safe ? 'Warning' : 'Blocked'} ${threatType}: ${details.url}`)
             broadcast('safe-browsing-warning', { url: details.url, threatType })
           }
           if (!safe) {
-            callback({ cancel: true })
+            finish({ cancel: true })
             return
           }
-          continueRequestChecks(details, cfg, callback)
-        }).catch(() => continueRequestChecks(details, cfg, callback))
+          continueRequestChecks(details, cfg, finish)
+        }).catch(() => continueRequestChecks(details, cfg, finish))
         return
       }
 
-      continueRequestChecks(details, cfg, callback)
+      continueRequestChecks(details, cfg, finish)
     } catch {
-      callback({})
+      finish({})
     }
   })
 
-  ses.webRequest.onHeadersReceived((details, callback) => {
-    try {
-      const cfg = getSettings()
-      if (cfg.warnInsecure && details.url.startsWith('http://')) {
-        const host = new URL(details.url).hostname
-        if (!isPrivateHostname(host)) log.warn('[Security] Insecure HTTP navigation:', details.url)
-      }
-    } catch {
-      /* ignore malformed URLs in the warning path */
-    }
-
-    const responseHeaders = { ...(details.responseHeaders || {}) }
-    // Header names are case-insensitive. Writing a second "Content-Security-
-    // Policy" key next to a site's lowercase `content-security-policy` made
-    // Chromium enforce BOTH policies, which blocked cross-origin images,
-    // fonts, frames and scripts on many sites. A browser must never invent a
-    // CSP for the open web: fill in only conservative headers that are absent.
-    const hasHeader = (name: string): boolean =>
-      Object.keys(responseHeaders).some((key) => key.toLowerCase() === name.toLowerCase())
-    if (!hasHeader('X-Content-Type-Options')) responseHeaders['X-Content-Type-Options'] = ['nosniff']
-    if (!hasHeader('Referrer-Policy')) responseHeaders['Referrer-Policy'] = ['strict-origin-when-cross-origin']
-    callback({ responseHeaders })
-  })
+  // Intentionally no response-header mutation. Injecting headers such as
+  // X-Content-Type-Options or Referrer-Policy into every response broke some
+  // sign-in/OAuth endpoints and strict content-type checks. Site headers are
+  // left exactly as Chromium received them.
 }
 
 function continueRequestChecks(details: Electron.OnBeforeRequestListenerDetails, cfg: SecurityConfig, callback: (response: { cancel?: boolean; redirectURL?: string }) => void): void {
-  let url: URL
   try {
-    url = new URL(details.url)
-  } catch {
-    callback({})
-    return
-  }
+    let url: URL
+    try {
+      url = new URL(details.url)
+    } catch {
+      callback({})
+      return
+    }
 
-  if (cfg.httpsOnly && url.protocol === 'http:' && !isPrivateHostname(url.hostname)) {
-    callback({ redirectURL: `https://${details.url.slice('http://'.length)}` })
-    return
-  }
+    if (cfg.httpsOnly && url.protocol === 'http:' && !isPrivateHostname(url.hostname)) {
+      callback({ redirectURL: `https://${details.url.slice('http://'.length)}` })
+      return
+    }
 
-  // Never block a top-level navigation with the ad/tracker fallback. If the
-  // user explicitly opens a domain, that is their decision; blocking here just
-  // produces a blank page with no explanation. Subresources still follow the
-  // configured lists.
-  const isMainFrame = details.resourceType === 'mainFrame'
-  if (!isMainFrame && (cfg.blockAds || cfg.blockTrackers)) {
-    const host = url.hostname.toLowerCase()
-    if (!isAllowlisted(host, details.referrer) && isBlockedHost(host, cfg)) {
+    const isMainFrame = details.resourceType === 'mainFrame'
+    if (isMainFrame) {
+      if (cfg.warnInsecure && url.protocol === 'http:' && !isPrivateHostname(url.hostname)) {
+        log.warn('[Security] Insecure HTTP navigation:', details.url)
+      }
+      // Never block a top-level navigation with ad/tracker rules. The user
+      // asked to open this site; blocking here produces a blank page.
+      callback({})
+      return
+    }
+
+    if ((cfg.blockAds || cfg.blockTrackers) && shouldBlockResourceRequest(details, url, cfg)) {
       callback({ cancel: true })
       return
     }
+    callback({})
+  } catch {
+    callback({})
   }
-
-  callback({})
 }
 
 // --- HTTPS-Only Mode ---
@@ -798,7 +826,10 @@ export function applyInsecureWarnings(ses: Session, _enabled?: boolean, _warnPri
   installNetworkHandlers(ses)
 }
 
-// --- Ad/Tracker Blocking (declarativeNetRequest) ---
+// --- Ad/Tracker Blocking (EasyList network + cosmetic filters) ---
+// Electron's Session has no declarativeNetRequest API on most platforms, so
+// downloaded filter lists are compiled into a compact matcher used directly by
+// webRequest.onBeforeRequest, with cosmetic rules injected as user CSS.
 const ADBLOCK_RULES_FILE = path.join(app.getPath('userData'), 'adblock-rules.json')
 type ListType = 'ads' | 'trackers' | 'annoyances'
 const ADBLOCK_LIST_URLS: Array<{ url: string; type: ListType }> = [
@@ -808,242 +839,818 @@ const ADBLOCK_LIST_URLS: Array<{ url: string; type: ListType }> = [
 ]
 
 const ADBLOCK_ALLOWLIST_FILE = path.join(app.getPath('userData'), 'adblock-allowlist.json')
+const ADBLOCK_CACHE_VERSION = 2
 
-let adblockRules: any[] = []
-let ruleIdCounter = 1
+interface StoredNetworkRule {
+  exception: boolean
+  category: ListType
+  pattern: string
+  types?: string[]
+  notTypes?: string[]
+  thirdParty?: boolean
+  includeDomains?: string[]
+  excludeDomains?: string[]
+  matchCase?: boolean
+}
+
+interface StoredCosmeticRule {
+  selector: string
+  hide: string[]
+  exclude: string[]
+  exception: boolean
+}
+
+interface CompiledNetworkRule extends StoredNetworkRule {
+  regex: RegExp | null
+  host?: string
+  literal?: string
+}
+
+interface RuleBuckets {
+  host: Map<string, CompiledNetworkRule[]>
+  generic: CompiledNetworkRule[]
+}
+
+interface CosmeticBucket {
+  hide: Set<string>
+  allow: Set<string>
+  exclude: Set<string>
+}
+
+interface CompiledCosmetic {
+  genericHides: Set<string>
+  genericExceptions: Set<string>
+  domains: Map<string, CosmeticBucket>
+}
+
+const EMPTY_BUCKETS = (): RuleBuckets => ({ host: new Map(), generic: [] })
+const EMPTY_COSMETIC = (): CompiledCosmetic => ({
+  genericHides: new Set(),
+  genericExceptions: new Set(),
+  domains: new Map(),
+})
+
+let storedNetworkRules: StoredNetworkRule[] = []
+let storedCosmeticRules: StoredCosmeticRule[] = []
+let blockBuckets: RuleBuckets = EMPTY_BUCKETS()
+let exceptionBuckets: RuleBuckets = EMPTY_BUCKETS()
+let compiledCosmetic: CompiledCosmetic = EMPTY_COSMETIC()
+let filterListsLoaded = false
+let filterLoadPromise: Promise<void> | null = null
+let downloadPromise: Promise<void> | null = null
+let adblockDownloadAttempted = false
+
 let allowlist: string[] = []
+let allowlistLoaded = false
 
-export async function initAdBlocker(ses: Session): Promise<void> {
-  // Always install and load the rules: the request handler checks the live
-  // blockAds/blockTrackers settings, so turning either toggle back on must not
-  // require an app restart.
-  installNetworkHandlers(ses)
-  await loadAllowlist()
-  if (adblockRules.length === 0) await loadAdBlockRules()
-  await applyAdBlockRules(ses)
+function normalizeAllowlistDomain(domain: string): string {
+  return String(domain || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .split('/')[0]
+    .replace(/^www\./, '')
+    .replace(/\.$/, '')
+}
+
+function ensureAllowlistLoaded(): void {
+  if (allowlistLoaded) return
+  allowlistLoaded = true
+  if (!fs.existsSync(ADBLOCK_ALLOWLIST_FILE)) return
+  try {
+    const data = JSON.parse(fs.readFileSync(ADBLOCK_ALLOWLIST_FILE, 'utf-8'))
+    if (Array.isArray(data?.sites)) {
+      allowlist = Array.from(
+        new Set(data.sites.map((site: unknown) => normalizeAllowlistDomain(String(site || ''))).filter(Boolean))
+      )
+      log.log(`[AdBlock] Loaded ${allowlist.length} sites from allowlist`)
+    }
+  } catch {
+    allowlist = []
+  }
 }
 
 async function loadAllowlist(): Promise<void> {
-  if (fs.existsSync(ADBLOCK_ALLOWLIST_FILE)) {
-    try {
-      const data = JSON.parse(fs.readFileSync(ADBLOCK_ALLOWLIST_FILE, 'utf-8'))
-      allowlist = data.sites || []
-      log.log(`[AdBlock] Loaded ${allowlist.length} sites from allowlist`)
-    } catch {}
-  }
+  ensureAllowlistLoaded()
 }
 
 async function saveAllowlist(): Promise<void> {
   fs.writeFileSync(ADBLOCK_ALLOWLIST_FILE, JSON.stringify({ sites: allowlist }, null, 2))
 }
 
+function compilePatternRegex(pattern: string, matchCase: boolean): RegExp | null {
+  let source = ''
+  let body = pattern
+  try {
+    if (body.startsWith('/') && body.lastIndexOf('/') > 0) {
+      const last = body.lastIndexOf('/')
+      const inner = body.slice(1, last)
+      if (!inner || inner.length > 1200) return null
+      return new RegExp(inner, matchCase ? '' : 'i')
+    }
+    if (body.startsWith('||')) {
+      body = body.slice(2)
+      source += '^[a-z][a-z0-9+.-]*:\\/\\/(?:[^\\/?#]*\\.)?'
+    } else if (body.startsWith('|')) {
+      body = body.slice(1)
+      source += '^'
+    }
+    let endAnchored = false
+    if (body.endsWith('|')) {
+      endAnchored = true
+      body = body.slice(0, -1)
+    }
+    for (const char of body) {
+      if (char === '*') source += '.*'
+      else if (char === '^') source += '(?:[^a-zA-Z0-9_.%-]|$)'
+      else source += char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    }
+    if (endAnchored) source += '$'
+    if (!source || source.length > 6000) return null
+    return new RegExp(source, matchCase ? '' : 'i')
+  } catch {
+    return null
+  }
+}
+
+const RESOURCE_OPTION_MAP: Record<string, string> = {
+  script: 'script',
+  image: 'image',
+  stylesheet: 'stylesheet',
+  css: 'stylesheet',
+  xmlhttprequest: 'xhr',
+  xhr: 'xhr',
+  subdocument: 'subFrame',
+  frame: 'subFrame',
+  document: 'mainFrame',
+  doc: 'mainFrame',
+  main_frame: 'mainFrame',
+  font: 'font',
+  media: 'media',
+  object: 'object',
+  'object-subrequest': 'object',
+  websocket: 'webSocket',
+  ping: 'ping',
+  beacon: 'ping',
+  other: 'other',
+  csp_report: 'cspReport',
+}
+
+const UNSUPPORTED_OPTION_PREFIXES = [
+  'csp=',
+  'redirect',
+  'removeparam',
+  'rewrite',
+  'denyallow=',
+  'to=',
+  'method=',
+  'header=',
+  'permissions=',
+]
+
+function parseDomainOption(value: string): { include: string[]; exclude: string[]; valid: boolean } {
+  const include: string[] = []
+  const exclude: string[] = []
+  for (const raw of String(value || '').split('|')) {
+    const entry = raw.trim().toLowerCase()
+    if (!entry) continue
+    const negated = entry.startsWith('~')
+    const domain = negated ? entry.slice(1) : entry
+    if (!domain || !/^[a-z0-9.-]+$/.test(domain)) return { include, exclude, valid: false }
+    if (negated) exclude.push(domain)
+    else include.push(domain)
+  }
+  return { include, exclude, valid: true }
+}
+
+function parseNetworkRule(line: string, category: ListType): StoredNetworkRule | null {
+  let working = line.trim()
+  if (!working) return null
+  let exception = false
+  if (working.startsWith('@@')) {
+    exception = true
+    working = working.slice(2)
+  }
+  if (!working) return null
+
+  let pattern = working
+  let optionText = ''
+  if (working.startsWith('/')) {
+    const close = working.lastIndexOf('/')
+    if (close > 0) {
+      pattern = working.slice(0, close + 1)
+      if (working[close + 1] === '$') optionText = working.slice(close + 2)
+    }
+  } else {
+    let escaped = false
+    for (let index = 0; index < working.length; index += 1) {
+      const char = working[index]
+      if (char === '\\') {
+        escaped = !escaped
+        continue
+      }
+      if (char === '$' && !escaped) {
+        pattern = working.slice(0, index)
+        optionText = working.slice(index + 1)
+        break
+      }
+      escaped = false
+    }
+  }
+  if (!pattern || pattern.length < 2 || pattern.length > 3000) return null
+
+  const rule: StoredNetworkRule = {
+    exception,
+    category,
+    pattern,
+    types: [],
+    notTypes: [],
+    includeDomains: [],
+    excludeDomains: [],
+  }
+
+  if (optionText) {
+    for (const rawOption of optionText.split(',')) {
+      const option = rawOption.trim().toLowerCase()
+      if (!option) continue
+      if (option === 'third-party' || option === '3p') {
+        rule.thirdParty = true
+        continue
+      }
+      if (option === '~third-party' || option === 'first-party' || option === '1p') {
+        rule.thirdParty = false
+        continue
+      }
+      if (option === '~first-party' || option === 'strict3p') {
+        rule.thirdParty = true
+        continue
+      }
+      if (option === 'match-case') {
+        rule.matchCase = true
+        continue
+      }
+      if (option === 'important') continue
+      if (
+        option === 'badfilter' ||
+        option === 'generichide' ||
+        option === 'elemhide' ||
+        option === 'specifichide' ||
+        option === 'popup' ||
+        option === 'all' ||
+        option === 'empty' ||
+        option === 'mp4' ||
+        option === 'inline-script' ||
+        option === 'inline-font' ||
+        option === 'webrtc' ||
+        option === 'strict1p' ||
+        option === 'strict3p' ||
+        UNSUPPORTED_OPTION_PREFIXES.some((prefix) => option.startsWith(prefix))
+      ) {
+        return null
+      }
+      if (option.startsWith('domain=') || option.startsWith('from=')) {
+        const parsed = parseDomainOption(option.slice(option.indexOf('=') + 1))
+        if (!parsed.valid) return null
+        rule.includeDomains!.push(...parsed.include)
+        rule.excludeDomains!.push(...parsed.exclude)
+        continue
+      }
+      const negated = option.startsWith('~')
+      const base = negated ? option.slice(1) : option
+      const mapped = RESOURCE_OPTION_MAP[base]
+      if (mapped) {
+        if (negated) rule.notTypes!.push(mapped)
+        else rule.types!.push(mapped)
+        continue
+      }
+      // Unknown modifier/type: skip the filter instead of risking an
+      // over-broad rule that breaks a site or sign-in flow.
+      return null
+    }
+  }
+
+  // Top-level document loads are never blocked by ad/tracker filters.
+  if (rule.types!.length > 0 && rule.types!.every((type) => type === 'mainFrame')) return null
+  if (rule.notTypes!.includes('mainFrame') && rule.types!.length === 0) {
+    // Applies to everything except documents; documents are skipped anyway.
+  }
+  return rule
+}
+
+function compileNetworkRule(rule: StoredNetworkRule): CompiledNetworkRule | null {
+  const regex = compilePatternRegex(rule.pattern, Boolean(rule.matchCase))
+  if (!regex) return null
+  const compiled: CompiledNetworkRule = { ...rule, regex }
+  if (!rule.pattern.startsWith('/')) {
+    if (rule.pattern.startsWith('||')) {
+      const rest = rule.pattern.slice(2)
+      const boundary = rest.search(/[\/^*|^?:]/)
+      const candidate = (boundary >= 0 ? rest.slice(0, boundary) : rest).toLowerCase()
+      if (candidate && candidate.includes('.') && /^[a-z0-9.-]+$/.test(candidate)) {
+        compiled.host = candidate.replace(/\.$/, '')
+      }
+    }
+    if (!compiled.host) {
+      const body = rule.pattern.replace(/^(\|\||\|)/, '').replace(/\|$/, '')
+      const parts = body.split(/[*^|]+/).filter((part) => part.length >= 3)
+      parts.sort((a, b) => b.length - a.length)
+      const literal = parts[0]
+      if (literal) compiled.literal = (rule.matchCase ? literal : literal.toLowerCase())
+    }
+  }
+  return compiled
+}
+
+function pushRule(buckets: RuleBuckets, rule: CompiledNetworkRule): void {
+  if (rule.host) {
+    const list = buckets.host.get(rule.host) || []
+    list.push(rule)
+    buckets.host.set(rule.host, list)
+  } else {
+    buckets.generic.push(rule)
+  }
+}
+
+function compileCosmeticRules(rules: StoredCosmeticRule[]): CompiledCosmetic {
+  const compiled: CompiledCosmetic = EMPTY_COSMETIC()
+  const bucketFor = (domain: string): CosmeticBucket => {
+    let bucket = compiled.domains.get(domain)
+    if (!bucket) {
+      bucket = { hide: new Set(), allow: new Set(), exclude: new Set() }
+      compiled.domains.set(domain, bucket)
+    }
+    return bucket
+  }
+  for (const rule of rules) {
+    if (!rule || typeof rule.selector !== 'string' || !rule.selector) continue
+    const hide = Array.isArray(rule.hide) ? rule.hide : []
+    const exclude = Array.isArray(rule.exclude) ? rule.exclude : []
+    if (hide.length === 0) {
+      if (rule.exception) compiled.genericExceptions.add(rule.selector)
+      else {
+        compiled.genericHides.add(rule.selector)
+        for (const domain of exclude) bucketFor(domain).exclude.add(rule.selector)
+      }
+      continue
+    }
+    for (const domain of hide) {
+      const bucket = bucketFor(domain)
+      if (rule.exception) bucket.allow.add(rule.selector)
+      else bucket.hide.add(rule.selector)
+    }
+    for (const domain of exclude) bucketFor(domain).exclude.add(rule.selector)
+  }
+  return compiled
+}
+
+function applyStoredFilterLists(network: StoredNetworkRule[], cosmetic: StoredCosmeticRule[]): void {
+  storedNetworkRules = Array.isArray(network) ? network : []
+  storedCosmeticRules = Array.isArray(cosmetic) ? cosmetic : []
+  const blocks = EMPTY_BUCKETS()
+  const exceptions = EMPTY_BUCKETS()
+  for (const stored of storedNetworkRules) {
+    if (!stored || typeof stored.pattern !== 'string') continue
+    const compiled = compileNetworkRule(stored)
+    if (!compiled) continue
+    pushRule(compiled.exception ? exceptions : blocks, compiled)
+  }
+  blockBuckets = blocks
+  exceptionBuckets = exceptions
+  compiledCosmetic = compileCosmeticRules(storedCosmeticRules)
+  log.log(
+    `[AdBlock] Compiled ${storedNetworkRules.length} network rules (${blocks.generic.length + blocks.host.size} entries) and ${storedCosmeticRules.length} cosmetic rules`
+  )
+}
+
+function domainMatches(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`)
+}
+
+function domainListMatches(host: string, domains: string[] | undefined): boolean {
+  if (!host || !domains || domains.length === 0) return false
+  return domains.some((domain) => domainMatches(host, domain))
+}
+
+function registrableSite(host: string): string {
+  const clean = host.toLowerCase().replace(/\.$/, '')
+  const parts = clean.split('.')
+  if (parts.length <= 2) return clean
+  return parts.slice(-2).join('.')
+}
+
+function isThirdPartyRequest(requestHost: string, documentHost: string): boolean {
+  if (!requestHost || !documentHost) return false
+  if (requestHost === documentHost) return false
+  return registrableSite(requestHost) !== registrableSite(documentHost)
+}
+
+function networkRuleMatches(
+  rule: CompiledNetworkRule,
+  url: string,
+  urlLower: string,
+  resourceType: string,
+  documentHost: string,
+  requestHost: string
+): boolean {
+  if (rule.types && rule.types.length > 0 && !rule.types.includes(resourceType)) return false
+  if (rule.notTypes && rule.notTypes.includes(resourceType)) return false
+  if (rule.thirdParty === true) {
+    if (!documentHost || !isThirdPartyRequest(requestHost, documentHost)) return false
+  } else if (rule.thirdParty === false) {
+    if (!documentHost || isThirdPartyRequest(requestHost, documentHost)) return false
+  }
+  if (rule.includeDomains && rule.includeDomains.length > 0) {
+    if (!domainListMatches(documentHost, rule.includeDomains)) return false
+  }
+  if (domainListMatches(documentHost, rule.excludeDomains)) return false
+  if (rule.host && !domainMatches(requestHost, rule.host)) return false
+  if (rule.literal) {
+    const haystack = rule.matchCase ? url : urlLower
+    if (!haystack.includes(rule.literal)) return false
+  }
+  try {
+    return Boolean(rule.regex && rule.regex.test(url))
+  } catch {
+    return false
+  }
+}
+
+function suffixHosts(host: string): string[] {
+  const suffixes: string[] = []
+  let current = host.toLowerCase().replace(/\.$/, '')
+  while (current) {
+    suffixes.push(current)
+    const dot = current.indexOf('.')
+    if (dot < 0) break
+    current = current.slice(dot + 1)
+  }
+  return suffixes
+}
+
+function hasMatchingException(
+  url: string,
+  urlLower: string,
+  resourceType: string,
+  documentHost: string,
+  requestHost: string
+): boolean {
+  const suffixes = suffixHosts(requestHost)
+  for (const suffix of suffixes) {
+    const rules = exceptionBuckets.host.get(suffix)
+    if (!rules) continue
+    for (const rule of rules) {
+      if (networkRuleMatches(rule, url, urlLower, resourceType, documentHost, requestHost)) return true
+    }
+  }
+  for (const rule of exceptionBuckets.generic) {
+    if (rule.literal) {
+      const haystack = rule.matchCase ? url : urlLower
+      if (!haystack.includes(rule.literal)) continue
+    }
+    if (networkRuleMatches(rule, url, urlLower, resourceType, documentHost, requestHost)) return true
+  }
+  return false
+}
+
+function shouldBlockResourceRequest(
+  details: Electron.OnBeforeRequestListenerDetails,
+  url: URL,
+  cfg: SecurityConfig
+): boolean {
+  ensureAllowlistLoaded()
+  const requestHost = url.hostname.toLowerCase()
+  const documentHost = requestDocumentHost(details, url)
+  if (
+    allowlist.some(
+      (site) => domainMatches(requestHost, site) || (documentHost !== '' && domainMatches(documentHost, site))
+    )
+  ) {
+    return false
+  }
+
+  // Built-in fallback host set keeps blocking working before/without a
+  // downloaded EasyList cache.
+  const resourceType = String(details.resourceType || 'other')
+  const urlString = url.href
+  const urlLower = urlString.toLowerCase()
+  const suffixes = suffixHosts(requestHost)
+  if (isBlockedHost(requestHost, cfg)) {
+    // Explicit filter exceptions (for example a site's sign-in SDK script)
+    // always win over the built-in fallback host list.
+    return !hasMatchingException(urlString, urlLower, resourceType, documentHost, requestHost)
+  }
+  if (storedNetworkRules.length === 0) return false
+
+  const tryRule = (rule: CompiledNetworkRule): boolean => {
+    if (rule.category === 'trackers') {
+      if (!cfg.blockTrackers) return false
+    } else if (!cfg.blockAds) {
+      return false
+    }
+    if (!networkRuleMatches(rule, urlString, urlLower, resourceType, documentHost, requestHost)) return false
+    return !hasMatchingException(urlString, urlLower, resourceType, documentHost, requestHost)
+  }
+
+  for (const suffix of suffixes) {
+    const rules = blockBuckets.host.get(suffix)
+    if (!rules) continue
+    for (const rule of rules) {
+      if (tryRule(rule)) return true
+    }
+  }
+  for (const rule of blockBuckets.generic) {
+    if (tryRule(rule)) return true
+  }
+  return false
+}
+
+function parseCosmeticLine(line: string): StoredCosmeticRule | null {
+  const marker = line.includes('#@#') ? '#@#' : '##'
+  const index = line.indexOf(marker)
+  if (index < 0) return null
+  const domainPart = line.slice(0, index).trim()
+  const selector = line.slice(index + marker.length).trim()
+  if (!selector || selector.length > 420 || /[\r\n{}]/.test(selector)) return null
+  if (
+    selector.startsWith('+js(') ||
+    selector.startsWith('^') ||
+    /:(?:style|remove|upward|xpath|matches-css|matches-css-before|matches-css-after|contains|has-text|watch-attr|remove-attr|others|not\(:has-text|min-text-length|spath|nth-ancestor|upward)\(/.test(
+      selector
+    ) ||
+    selector.includes(':-abp-') ||
+    selector.includes(':has-text(') ||
+    selector.includes(':contains(')
+  ) {
+    return null
+  }
+
+  const hide: string[] = []
+  const exclude: string[] = []
+  if (domainPart) {
+    for (const raw of domainPart.split(',')) {
+      const entry = raw.trim().toLowerCase()
+      if (!entry) continue
+      const negated = entry.startsWith('~')
+      const domain = negated ? entry.slice(1) : entry
+      if (!domain || domain.includes('*') || domain.includes('/') || !/^[a-z0-9.-]+$/.test(domain)) return null
+      if (negated) exclude.push(domain)
+      else hide.push(domain)
+    }
+  }
+  return { selector, hide, exclude, exception: marker === '#@#' }
+}
+
+function parseFilterList(
+  text: string,
+  category: ListType
+): { network: StoredNetworkRule[]; cosmetic: StoredCosmeticRule[] } {
+  const network: StoredNetworkRule[] = []
+  const cosmetic: StoredCosmeticRule[] = []
+  const seenNetwork = new Set<string>()
+  const seenCosmetic = new Set<string>()
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('!') || line.startsWith('[')) continue
+    if (line.includes('##') || line.includes('#@#')) {
+      const parsed = parseCosmeticLine(line)
+      if (parsed) {
+        const key = `${parsed.exception ? '!' : ''}${parsed.hide.join(',')}~${parsed.exclude.join(',')}##${parsed.selector}`
+        if (!seenCosmetic.has(key)) {
+          seenCosmetic.add(key)
+          cosmetic.push(parsed)
+        }
+      }
+      continue
+    }
+    if (/#[?$%]#|#@[?$%]#/.test(line)) continue
+    try {
+      const parsed = parseNetworkRule(line, category)
+      if (parsed) {
+        const key = `${parsed.exception ? '@@' : ''}${parsed.pattern}$${(parsed.types || []).join(',')}|${(parsed.notTypes || []).join(',')}|${parsed.thirdParty ?? ''}|${(parsed.includeDomains || []).join(',')}|${(parsed.excludeDomains || []).join(',')}|${parsed.matchCase ? 'c' : ''}`
+        if (!seenNetwork.has(key)) {
+          seenNetwork.add(key)
+          network.push(parsed)
+        }
+      }
+    } catch {
+      // A malformed third-party filter must never break the download loop.
+    }
+  }
+  return { network, cosmetic }
+}
+
+export async function initAdBlocker(ses: Session): Promise<void> {
+  // Always install the request handler: it reads the live blockAds /
+  // blockTrackers settings on every request, so toggles take effect at once.
+  installNetworkHandlers(ses)
+  await loadAllowlist()
+  if (!filterListsLoaded) {
+    if (!filterLoadPromise) {
+      filterLoadPromise = loadAdBlockRules().finally(() => {
+        filterLoadPromise = null
+      })
+    }
+    await filterLoadPromise
+  }
+}
+
 export function getAdBlockAllowlist(): string[] {
+  ensureAllowlistLoaded()
   return [...allowlist]
 }
 
 export async function addAdBlockAllowlistSite(domain: string): Promise<void> {
-  const normalized = domain.toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '')
-  if (!allowlist.includes(normalized)) {
+  ensureAllowlistLoaded()
+  const normalized = normalizeAllowlistDomain(domain)
+  if (normalized && !allowlist.includes(normalized)) {
     allowlist.push(normalized)
     await saveAllowlist()
-    await refreshAdBlockLists()
+    await reapplyCosmeticFilters()
   }
 }
 
 export async function removeAdBlockAllowlistSite(domain: string): Promise<void> {
-  const normalized = domain.toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '')
-  allowlist = allowlist.filter(s => s !== normalized)
+  ensureAllowlistLoaded()
+  const normalized = normalizeAllowlistDomain(domain)
+  allowlist = allowlist.filter((site) => site !== normalized)
   await saveAllowlist()
-  await refreshAdBlockLists()
+  await reapplyCosmeticFilters()
+}
+
+function readFilterCache(): boolean {
+  if (!fs.existsSync(ADBLOCK_RULES_FILE)) return false
+  try {
+    const data = JSON.parse(fs.readFileSync(ADBLOCK_RULES_FILE, 'utf-8'))
+    if (!data || data.version !== ADBLOCK_CACHE_VERSION || !Array.isArray(data.network)) return false
+    applyStoredFilterLists(data.network, Array.isArray(data.cosmetic) ? data.cosmetic : [])
+    filterListsLoaded = true
+    log.log(`[AdBlock] Loaded ${storedNetworkRules.length} network rules from cache`)
+    const age = Date.now() - Number(data.updatedAt || 0)
+    if (!adblockDownloadAttempted && age > 3 * 24 * 60 * 60 * 1000) {
+      adblockDownloadAttempted = true
+      void downloadAndParseLists().catch((error) => log.warn('[AdBlock] Background refresh failed:', error))
+    }
+    return true
+  } catch (error) {
+    log.warn('[AdBlock] Ignoring unreadable filter cache:', error)
+    return false
+  }
 }
 
 async function loadAdBlockRules(): Promise<void> {
-  if (fs.existsSync(ADBLOCK_RULES_FILE)) {
+  ensureAllowlistLoaded()
+  if (filterListsLoaded) return
+  if (readFilterCache()) return
+  // Built-in fallback host lists are active immediately; download EasyList in
+  // the background so the first run gets real rules without blocking startup.
+  applyStoredFilterLists([], [])
+  filterListsLoaded = true
+  if (!adblockDownloadAttempted) {
+    adblockDownloadAttempted = true
+    void downloadAndParseLists().catch((error) => log.warn('[AdBlock] Initial list download failed:', error))
+  }
+}
+
+function buildCosmeticCss(host: string): string {
+  const selected = new Set(compiledCosmetic.genericHides)
+  const excludes = new Set<string>()
+  const allows = new Set<string>()
+  for (const suffix of suffixHosts(host)) {
+    const bucket = compiledCosmetic.domains.get(suffix)
+    if (!bucket) continue
+    for (const selector of bucket.hide) selected.add(selector)
+    for (const selector of bucket.exclude) excludes.add(selector)
+    for (const selector of bucket.allow) allows.add(selector)
+  }
+  for (const selector of excludes) selected.delete(selector)
+  for (const selector of allows) selected.delete(selector)
+  for (const selector of compiledCosmetic.genericExceptions) selected.delete(selector)
+  if (selected.size === 0) return ''
+  const selectors = Array.from(selected).slice(0, 3500)
+  return selectors.map((selector) => `${selector}{display:none!important}`).join('\n')
+}
+
+const cosmeticKeys = new WeakMap<WebContents, string>()
+const cosmeticGeneration = new WeakMap<WebContents, number>()
+
+export async function applyCosmeticFiltering(contents: WebContents): Promise<void> {
+  if (!contents || contents.isDestroyed()) return
+  const generation = (cosmeticGeneration.get(contents) || 0) + 1
+  cosmeticGeneration.set(contents, generation)
+  const previousKey = cosmeticKeys.get(contents)
+  cosmeticKeys.delete(contents)
+  if (previousKey) {
     try {
-      const data = JSON.parse(fs.readFileSync(ADBLOCK_RULES_FILE, 'utf-8'))
-      adblockRules = data.rules || []
-      ruleIdCounter = data.nextId || 1
-      log.log(`[AdBlock] Loaded ${adblockRules.length} rules from cache`)
+      await contents.removeInsertedCSS(previousKey)
+    } catch {
+      // Navigation can invalidate the old key automatically.
+    }
+  }
+  if (contents.isDestroyed() || cosmeticGeneration.get(contents) !== generation) return
+  const cfg = getSettings()
+  if (!cfg.blockAds && !cfg.blockTrackers) return
+  ensureAllowlistLoaded()
+  let host = ''
+  try {
+    const pageUrl = new URL(contents.getURL())
+    if (pageUrl.protocol !== 'http:' && pageUrl.protocol !== 'https:') return
+    host = pageUrl.hostname.toLowerCase()
+  } catch {
+    return
+  }
+  if (allowlist.some((site) => domainMatches(host, site))) return
+  const css = buildCosmeticCss(host)
+  if (!css) return
+  try {
+    const key = await contents.insertCSS(css, { cssOrigin: 'user' })
+    if (contents.isDestroyed() || cosmeticGeneration.get(contents) !== generation) {
+      try {
+        await contents.removeInsertedCSS(key)
+      } catch {}
       return
-    } catch {}
+    }
+    cosmeticKeys.set(contents, key)
+  } catch {
+    // The page can navigate while the CSS is being inserted.
   }
-
-  adblockRules = generateBuiltinRules()
-  await saveAdBlockRules()
 }
 
-function generateBuiltinRules(): any[] {
-  const rules: any[] = []
-  let id = 1
-
-  const blockDomains = [
-    'doubleclick.net',
-    'google-analytics.com',
-    'googlesyndication.com',
-    'facebook.net/tr',
-    'adservice.google.com',
-    'pagead2.googlesyndication.com',
-    'analytics.google.com',
-    'connect.facebook.net',
-    'pixel.facebook.com',
-    'bat.bing.com',
-    'ads.yahoo.com',
-  ]
-
-  for (const domain of blockDomains) {
-    rules.push({
-      id: id++,
-      priority: 1,
-      action: { type: 'block' },
-      condition: { urlFilter: `||${domain}^`, resourceTypes: ['script', 'image', 'xmlhttprequest', 'sub_frame'] },
-    })
+export async function reapplyCosmeticFilters(): Promise<void> {
+  for (const contents of webContents.getAllWebContents()) {
+    if (contents.isDestroyed()) continue
+    const url = contents.getURL()
+    if (!/^https?:/i.test(url)) continue
+    void applyCosmeticFiltering(contents)
   }
-
-  ruleIdCounter = id
-  return rules
 }
 
-function parseEasyList(text: string, listType: 'ads' | 'trackers' | 'annoyances'): any[] {
-  const rules: any[] = []
-  const lines = text.split('\n')
-  
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith('!') || trimmed.startsWith('[')) continue
-    
-    // Skip exception rules (@@) for now
-    if (trimmed.startsWith('@@')) continue
-    
-    // Convert Adblock Plus filter to declarativeNetRequest rule
-    let urlFilter = trimmed
-    
-    // Handle domain restrictions (e.g., "||example.com^$domain=example.org")
-    const domainMatch = trimmed.match(/\$domain=([^,\s]+)/)
-    const domains = domainMatch ? domainMatch[1].split('|') : undefined
-    
-    // Clean up the filter
-    urlFilter = trimmed
-      .replace(/\$.*$/, '') // Remove options
-      .replace(/^\|\|/, '||') // Keep domain anchor
-      .replace(/\^$/, '') // Remove separator anchor
-      .replace(/^\|/, '') // Remove start anchor
-      .replace(/\|$/, '') // Remove end anchor
-    
-    if (!urlFilter || urlFilter.length < 3) continue
-    
-    // Determine resource types based on list type
-    const resourceTypes = listType === 'trackers' 
-      ? ['script', 'xmlhttprequest', 'image', 'sub_frame']
-      : ['script', 'image', 'xmlhttprequest', 'sub_frame', 'stylesheet']
-    
-    rules.push({
-      id: ruleIdCounter++,
-      priority: 1,
-      action: { type: 'block' },
-      condition: {
-        urlFilter,
-        resourceTypes,
-        ...(domains ? { domains } : {}),
-        ...(domains ? { excludedDomains: domains.filter(d => d.startsWith('~')).map(d => d.substring(1)) } : {}),
-      },
+async function performListDownload(): Promise<void> {
+  log.log('[AdBlock] Downloading filter lists...')
+  const network: StoredNetworkRule[] = []
+  const cosmetic: StoredCosmeticRule[] = []
+  let succeeded = 0
+  await Promise.all(
+    ADBLOCK_LIST_URLS.map(async (list) => {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 25_000)
+      try {
+        const response = await fetch(list.url, {
+          signal: controller.signal,
+          headers: { 'User-Agent': 'Ariadne/0.5 (+https://github.com/ariadne-browser)', Accept: 'text/plain,*/*' },
+        })
+        if (!response.ok) {
+          log.warn(`[AdBlock] Failed to download ${list.url}: ${response.status}`)
+          return
+        }
+        const text = await response.text()
+        const parsed = parseFilterList(text, list.type)
+        network.push(...parsed.network)
+        cosmetic.push(...parsed.cosmetic)
+        succeeded += 1
+        log.log(`[AdBlock] Parsed ${list.type}: ${parsed.network.length} network, ${parsed.cosmetic.length} cosmetic`)
+      } catch (error) {
+        log.warn(`[AdBlock] Error downloading ${list.url}:`, error)
+      } finally {
+        clearTimeout(timer)
+      }
     })
+  )
+  if (succeeded === 0) {
+    log.warn('[AdBlock] Could not download any filter list; keeping existing/built-in rules')
+    return
   }
-  
-  return rules
+  applyStoredFilterLists(network, cosmetic)
+  filterListsLoaded = true
+  try {
+    fs.writeFileSync(
+      ADBLOCK_RULES_FILE,
+      JSON.stringify({
+        version: ADBLOCK_CACHE_VERSION,
+        updatedAt: Date.now(),
+        network,
+        cosmetic,
+      })
+    )
+  } catch (error) {
+    log.warn('[AdBlock] Could not save compiled filter cache:', error)
+  }
+  log.log(`[AdBlock] Saved ${network.length} network and ${cosmetic.length} cosmetic rules`)
+  await reapplyCosmeticFilters()
 }
 
 export async function downloadAndParseLists(): Promise<void> {
-  log.log('[AdBlock] Downloading filter lists...')
-  let newRules = generateBuiltinRules()
-  ruleIdCounter = newRules.length + 1
-  
-  for (const list of ADBLOCK_LIST_URLS) {
-    try {
-      const response = await fetch(list.url)
-      if (!response.ok) {
-        log.warn(`[AdBlock] Failed to download ${list.url}: ${response.status}`)
-        continue
-      }
-      const text = await response.text()
-      const parsed = parseEasyList(text, list.type)
-      log.log(`[AdBlock] Parsed ${parsed.length} rules from ${list.type}`)
-      newRules = newRules.concat(parsed)
-    } catch (e) {
-      log.error(`[AdBlock] Error downloading ${list.url}:`, e)
-    }
-  }
-  
-  // Apply allowlist exceptions
-  newRules = applyAllowlistExceptions(newRules)
-  
-  adblockRules = newRules
-  await saveAdBlockRules()
-  log.log(`[AdBlock] Total rules: ${adblockRules.length}`)
-}
-
-function applyAllowlistExceptions(rules: any[]): any[] {
-  if (allowlist.length === 0) return rules
-  
-  // For each rule, add excludedDomains for allowlisted sites
-  return rules.map(rule => {
-    if (rule.condition && rule.condition.urlFilter) {
-      return {
-        ...rule,
-        condition: {
-          ...rule.condition,
-          excludedDomains: [...(rule.condition.excludedDomains || []), ...allowlist],
-        },
-      }
-    }
-    return rule
+  if (downloadPromise) return downloadPromise
+  downloadPromise = performListDownload().finally(() => {
+    downloadPromise = null
   })
+  return downloadPromise
 }
 
 export async function refreshAdBlockLists(): Promise<void> {
   await downloadAndParseLists()
-  await saveAdBlockRules()
-
-  // Re-apply declarative rules to every session we have configured.
-  for (const ses of liveSessions) {
-    try {
-      await applyAdBlockRules(ses)
-    } catch {
-      // Session may have been destroyed while the app was shutting down.
-    }
-  }
+  await reapplyCosmeticFilters()
 }
 
-async function saveAdBlockRules(): Promise<void> {
-  fs.writeFileSync(ADBLOCK_RULES_FILE, JSON.stringify({ rules: adblockRules, nextId: ruleIdCounter }))
-}
-
-async function applyAdBlockRules(ses: Session): Promise<void> {
-  if (adblockRules.length === 0) return
-
-  try {
-    // Try declarativeNetRequest first (works on defaultSession)
-    let dnr = (ses as any).declarativeNetRequest
-    if (!dnr) {
-      try { dnr = (session as any).defaultSession?.declarativeNetRequest } catch {}
-    }
-    if (!dnr && (ses as any).webContents) {
-      dnr = (ses as any).webContents.session?.declarativeNetRequest
-    }
-    
-    if (dnr && typeof dnr.getDynamicRules === 'function') {
-      const existing = await dnr.getDynamicRules()
-      await dnr.updateDynamicRules({
-        removeRuleIds: existing.map((r: any) => r.id),
-        addRules: adblockRules,
-      })
-      log.log(`[AdBlock] Applied ${adblockRules.length} declarative rules`)
-    } else {
-      log.warn('[AdBlock] declarativeNetRequest not available, using webRequest fallback')
-    }
-  } catch (e) {
-    log.error('[AdBlock] Failed to apply rules:', e)
-  }
-}
 
 // --- Download Scanning ---
 export function initDownloadScanner(): void {

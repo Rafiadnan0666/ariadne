@@ -265,6 +265,8 @@ const ai = {
   deleteChatSession: (sessionId: string) => invoke<any>('ai:chat:session:delete', sessionId),
   setActiveChatSession: (sessionId: string | null) => invoke<any>('ai:chat:session:set-active', sessionId),
   renameChatSession: (sessionId: string, title: string) => invoke<any>('ai:chat:session:rename', sessionId, title),
+  linkChatSession: (payload: { chatSessionId: string; kind: 'research' | 'design' | 'docs'; artifactId: string }) =>
+    invoke<any>('ai:chat:session:link', payload),
   saveAttachment: (payload: { name?: string; type?: string; dataBase64: string }) =>
     invoke<{ path: string; size: number }>('ai:chat:attachment:save', payload),
 }
@@ -342,7 +344,8 @@ const design = {
   state: () => invoke<any>('design:state'),
   get: (documentId?: string) => invoke<any>('design:get', documentId),
   create: (input?: Record<string, unknown>) => invoke<any>('design:create', input),
-  createTemplate: (prompt: string, title?: string) => invoke<any>('design:create-template', prompt, title),
+  createTemplate: (prompt: string, title?: string, linkInput?: Record<string, unknown>) =>
+    invoke<any>('design:create-template', prompt, title, linkInput),
   fromHtml: (payload: { html: string; title?: string; width?: number; height?: number; replaceId?: string }) =>
     invoke<any>('design:from-html', payload),
   apply: (documentId: string, operations: unknown[]) => invoke<any>('design:apply', documentId, operations),
@@ -370,6 +373,7 @@ const design = {
   }) => invoke<any>('design:revise', payload),
   breakdown: (payload: { documentId: string; nodeId: string }) => invoke<any>('design:breakdown', payload),
   saveImage: (payload: { dataUrl: string; title?: string }) => invoke<any>('design:save-image', payload),
+  exportPptx: (documentId: string) => invoke<any>('design:export-pptx', documentId),
   imageGenerate: (payload: {
     prompt: string
     width?: number
@@ -405,16 +409,19 @@ const docs = {
   improveBlock: (payload: { documentId: string; blockId: string; instruction: string }) =>
     invoke<any>('docs:improve-block', payload),
   saveOriginal: (documentId: string) => invoke<any>('docs:save-original', documentId),
+  exportPptx: (documentId: string) => invoke<any>('docs:export-pptx', documentId),
   onUpdated: (callback: (state: any) => void) => on('docs:updated', callback),
 }
 
 const collab = {
   host: (payload: { kind: 'design' | 'docs'; documentId: string }) => invoke<any>('collab:host', payload),
-  invite: () => invoke<any>('collab:invite'),
-  stop: () => invoke<any>('collab:stop'),
-  cursor: (payload: { x: number; y: number }) => invoke<any>('collab:cursor', payload),
-  onPresence: (callback: (participants: any[]) => void) => on('collab:presence', callback),
-  onStopped: (callback: () => void) => on('collab:stopped', callback),
+  invite: (payload?: { roomId?: string }) => invoke<any>('collab:invite', payload),
+  stop: (payload?: { roomId?: string; kind?: 'design' | 'docs'; documentId?: string }) =>
+    invoke<any>('collab:stop', payload),
+  cursor: (payload: { kind?: 'design' | 'docs'; documentId?: string; x: number; y: number }) =>
+    invoke<any>('collab:cursor', payload),
+  onPresence: (callback: (event: any) => void) => on('collab:presence', callback),
+  onStopped: (callback: (event?: any) => void) => on('collab:stopped', callback),
 }
 
 const personality = {
@@ -430,8 +437,11 @@ const personality = {
 const research = {
   state: () => invoke<any>('research:state'),
   get: (sessionId?: string) => invoke<any>('research:get', sessionId),
-  createSession: (title: string, topic?: string) => invoke<any>('research:create-session', title, topic),
+  createSession: (title: string, topic?: string, chatSessionId?: string | null) =>
+    invoke<any>('research:create-session', title, topic, chatSessionId),
   setActiveSession: (sessionId: string) => invoke<any>('research:set-active-session', sessionId),
+  setChatSession: (sessionId: string, chatSessionId: string | null) =>
+    invoke<any>('research:set-chat-session', sessionId, chatSessionId),
   deleteSession: (sessionId: string) => invoke<any>('research:delete-session', sessionId),
   updateSession: (
     sessionId: string | undefined,
@@ -462,6 +472,8 @@ const research = {
   exportPdf: (payload: { sessionId?: string; target?: 'summary' | 'paper'; paperId?: string }) =>
     invoke<{ canceled: boolean; path?: string }>('research:export:pdf', payload),
   copyLink: (sessionId?: string) => invoke<{ link: string; copied: boolean }>('research:copy-link', sessionId),
+  createDoc: (payload: { sessionId?: string; target?: 'summary' | 'paper'; paperId?: string; title?: string }) =>
+    invoke<any>('research:create-doc', payload),
   onUpdated: (callback: (state: any) => void) => on('research:updated', callback),
 }
 

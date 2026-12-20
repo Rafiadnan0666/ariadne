@@ -17,6 +17,7 @@ import {
   htmlToDesign,
   sanitizeDesignDocument,
 } from '../../shared/design'
+import { writePptxFromDesign } from '../docs/pptx-io'
 
 function deepClone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
@@ -138,11 +139,17 @@ class DesignStore {
     nodes?: Array<Partial<DesignNode>>
     background?: string
     source?: DesignDocument['source']
+    chatSessionId?: string
+    researchSessionId?: string
   } = {}): DesignDocument {
     this.ensureLoaded()
+    const linkOptions = {
+      chatSessionId: input.chatSessionId,
+      researchSessionId: input.researchSessionId,
+    }
     let document: DesignDocument
     if (input.template === 'html-import') {
-      document = createDesignDocument(input.title || 'HTML import')
+      document = createDesignDocument(input.title || 'HTML import', linkOptions)
     } else if (Array.isArray(input.nodes)) {
       document = createDesignDocument(input.title || 'Untitled design', {
         width: input.width,
@@ -150,6 +157,7 @@ class DesignStore {
         nodes: input.nodes,
         background: input.background,
         source: input.source || 'template',
+        ...linkOptions,
       })
     } else if (input.template) {
       const built = buildDesignTemplate(input.template, {
@@ -162,6 +170,7 @@ class DesignStore {
         nodes: built.nodes,
         background: input.background || '#0b0d12',
         source: 'template',
+        ...linkOptions,
       })
     } else {
       document = createDesignDocument(input.title || 'Untitled design', {
@@ -169,6 +178,7 @@ class DesignStore {
         height: input.height,
         background: input.background,
         source: input.source || 'blank',
+        ...linkOptions,
       })
     }
     this.state.documents.unshift(document)
@@ -177,7 +187,11 @@ class DesignStore {
     return deepClone(document)
   }
 
-  createFromTemplate(prompt: string, title?: string): DesignDocument {
+  createFromTemplate(
+    prompt: string,
+    title?: string,
+    links: { chatSessionId?: string; researchSessionId?: string } = {}
+  ): DesignDocument {
     const built = buildDesignTemplate(prompt)
     const document = createDesignDocument(title || prompt.slice(0, 70) || 'New design', {
       width: built.width,
@@ -185,6 +199,8 @@ class DesignStore {
       nodes: built.nodes,
       background: '#0b0d12',
       source: 'template',
+      chatSessionId: links.chatSessionId,
+      researchSessionId: links.researchSessionId,
     })
     this.ensureLoaded()
     this.state.documents.unshift(document)
@@ -193,7 +209,17 @@ class DesignStore {
     return deepClone(document)
   }
 
-  createFromHtml(html: string, title?: string, options: { width?: number; height?: number; replaceId?: string } = {}): DesignDocument {
+  createFromHtml(
+    html: string,
+    title?: string,
+    options: {
+      width?: number
+      height?: number
+      replaceId?: string
+      chatSessionId?: string
+      researchSessionId?: string
+    } = {}
+  ): DesignDocument {
     this.ensureLoaded()
     const converted = htmlToDesign(html, {
       width: options.width,
@@ -201,6 +227,8 @@ class DesignStore {
       title: title || 'HTML import',
     })
     const document = converted.document
+    document.chatSessionId = options.chatSessionId || undefined
+    document.researchSessionId = options.researchSessionId || undefined
     if (options.replaceId) {
       const index = this.state.documents.findIndex((entry) => entry.id === options.replaceId)
       if (index !== -1) {
@@ -208,6 +236,10 @@ class DesignStore {
         document.id = existing.id
         document.createdAt = existing.createdAt
         document.revision = existing.revision + 1
+        // A replacement keeps the original session ownership unless the caller
+        // explicitly supplied a new link.
+        document.chatSessionId = options.chatSessionId || existing.chatSessionId
+        document.researchSessionId = options.researchSessionId || existing.researchSessionId
         this.state.documents[index] = document
         this.state.activeDocumentId = document.id
         this.changed()
@@ -243,6 +275,8 @@ class DesignStore {
       // local revision counter used to ignore duplicate broadcasts.
       const local = this.state.documents[index]
       document.revision = Math.max(document.revision, local.revision)
+      document.chatSessionId = document.chatSessionId || local.chatSessionId
+      document.researchSessionId = document.researchSessionId || local.researchSessionId
       this.state.documents[index] = document
     }
     this.state.activeDocumentId = document.id
@@ -264,6 +298,65 @@ class DesignStore {
       this.changed()
     }
     return this.getState()
+  }
+
+  /** Attach (or clear with null) chat/research session links on a design. */
+  linkSession(
+    documentId: string,
+    links: { chatSessionId?: string | null; researchSessionId?: string | null }
+  ): DesignDocument | null {
+    this.ensureLoaded()
+    const document = this.state.documents.find((entry) => entry.id === documentId)
+    if (!document) return null
+    let mutated = false
+    if (links.chatSessionId !== undefined) {
+      const next = links.chatSessionId ? String(links.chatSessionId).trim().slice(0, 160) || undefined : undefined
+      if (document.chatSessionId !== next) {
+        if (next) document.chatSessionId = next
+        else delete document.chatSessionId
+        mutated = true
+      }
+    }
+    if (links.researchSessionId !== undefined) {
+      const next = links.researchSessionId
+        ? String(links.researchSessionId).trim().slice(0, 160) || undefined
+        : undefined
+      if (document.researchSessionId !== next) {
+        if (next) document.researchSessionId = next
+        else delete document.researchSessionId
+        mutated = true
+      }
+    }
+    if (!mutated) return deepClone(document)
+    document.updatedAt = Date.now()
+    this.changed()
+    return deepClone(document)
+  }
+
+  /** Clear links to a deleted chat session from every design. */
+  unlinkChatSession(chatSessionId: string): number {
+    this.ensureLoaded()
+    let count = 0
+    for (const document of this.state.documents) {
+      if (document.chatSessionId !== chatSessionId) continue
+      delete document.chatSessionId
+      count += 1
+    }
+    if (count > 0) this.changed()
+    return count
+  }
+
+  /** Clear links to a deleted research session from every design. */
+  unlinkResearchSession(researchSessionId: string): number {
+    this.ensureLoaded()
+    let count = 0
+    for (const document of this.state.documents) {
+      if (document.researchSessionId !== researchSessionId) continue
+      delete document.researchSessionId
+      count += 1
+    }
+    if (count > 0) this.changed()
+    return count
   }
 
   renameDocument(documentId: string, title: string): DesignDocument | null {
@@ -449,6 +542,20 @@ class DesignStore {
         // Ignore cleanup errors
       }
     }
+  }
+
+  /** Export a design document to PPTX via the OOXML writer. */
+  async exportPptx(documentId: string): Promise<{ path: string; format: 'pptx'; title: string }> {
+    const document = this.getDocument(documentId)
+    if (!document) throw new Error(`Design document ${documentId} not found`)
+
+    const downloads = app.getPath('downloads')
+    const uniqueSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    const baseName = `${document.title.replace(/[^a-z0-9]+/gi, '-').slice(0, 80)}-${uniqueSuffix}`
+    const filePath = path.join(downloads, `${baseName}.pptx`)
+
+    writePptxFromDesign(filePath, document)
+    return { path: filePath, format: 'pptx', title: document.title }
   }
 }
 

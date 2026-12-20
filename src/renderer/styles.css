@@ -954,6 +954,89 @@ kbd {
   color: var(--text-secondary);
 }
 
+.load-error-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 32px;
+  overflow-y: auto;
+  background:
+    radial-gradient(680px 340px at 50% 18%, color-mix(in srgb, var(--danger) 9%, transparent), transparent 70%),
+    var(--bg-darker);
+}
+
+.load-error-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: min(460px, 100%);
+  padding: 34px 32px 28px;
+  text-align: center;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: 0 24px 60px rgb(0 0 0 / 28%);
+}
+
+.load-error-icon {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 16px;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in srgb, var(--danger) 24%, transparent);
+  border-radius: 50%;
+}
+
+.load-error-eyebrow {
+  margin: 0 0 6px;
+  color: var(--text-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.load-error-card h2 {
+  margin: 0 0 10px;
+  color: var(--text-primary);
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.load-error-url {
+  max-width: 100%;
+  margin: 0 0 12px;
+  padding: 4px 10px;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--bg-input, rgb(255 255 255 / 4%));
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.load-error-detail {
+  margin: 0 0 22px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.load-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
+
 .empty-workspace p {
   margin: 0;
 }
@@ -9460,7 +9543,7 @@ body {
   white-space: nowrap;
   text-overflow: ellipsis;
   transform: translateY(-100%);
-  pointer-events: none;
+  /* pointer-events: none removed - allow frame selection via label clicks */
   transition: color 120ms var(--ease);
 }
 
@@ -9478,6 +9561,19 @@ body {
 
 .design-node-text {
   cursor: text;
+}
+
+.design-node.is-locked {
+  cursor: default;
+  pointer-events: none;
+}
+
+.design-node-pen {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: var(--stroke-width, 2);
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .design-node.is-locked {
