@@ -3,6 +3,14 @@ import * as path from 'path';
 import { app } from 'electron';
 import { log } from '../../safe-logger';
 import { rankTextChunks } from '../../../shared/retrieval';
+import {
+  embeddingChunkMatchesScope,
+  normalizeRetrievalScope,
+  scopeHasOwner,
+  type RetrievalScope,
+} from './rag-scope';
+
+export type { RetrievalScope } from './rag-scope';
 
 // Simple vector storage using cosine similarity
 // Note: For production, use a proper vector DB. This is a lightweight implementation.
@@ -18,6 +26,10 @@ export interface ContextChunk {
   tokenCount: number;
   timestamp: number;
   score?: number; // Similarity score (0-1)
+  /** Chat session that ingested this chunk; RAG retrieval is scoped to it. */
+  chatSessionId?: string;
+  /** Research workspace linked to the ingestion chat session. */
+  researchSessionId?: string;
 }
 
 export interface EmbeddingProviderConfig {
@@ -42,17 +54,23 @@ export class EmbeddingStore {
     try {
       if (fs.existsSync(this.dbPath)) {
         const data = JSON.parse(fs.readFileSync(this.dbPath, 'utf-8'));
-        this.chunks = new Map<number, ContextChunk>(
-          Object.entries(data.chunks || {}).map(([id, chunk]) => {
+        const entries = Object.entries(data.chunks || {}).map(([id, chunk]) => {
             const c = chunk as ContextChunk;
             // Older versions stored character length in tokenCount; normalize to ~chars/4.
             const maxExpectedTokens = Math.ceil((c.content?.length || 0) / 2) + 1;
             const tokenCount = c.tokenCount > maxExpectedTokens
               ? Math.ceil((c.content?.length || 0) / 4)
               : c.tokenCount;
-            return [Number(id), { ...c, tokenCount }];
-          })
-        );
+            return [Number(id), { ...c, tokenCount }] as [number, ContextChunk];
+          });
+        // Chunks written before RAG scoping had no chat/research owner and
+        // leaked unrelated pages into new chats. Drop them permanently.
+        const scoped = entries.filter(([, chunk]) => scopeHasOwner(chunk));
+        this.chunks = new Map<number, ContextChunk>(scoped);
+        if (scoped.length !== entries.length) {
+          log.log(`[EmbeddingStore] Purged ${entries.length - scoped.length} unscoped legacy chunk(s)`);
+          this.save();
+        }
         this.nextId = Math.max(...this.chunks.keys(), 0) + 1;
       }
     } catch (error) {
@@ -126,9 +144,20 @@ export class EmbeddingStore {
   // Retrieve most relevant chunks based on the query. Scores are normalized to
   // 0..1 so callers can apply a minScore threshold. This is a local BM25-style
   // ranker, not a network embedding call, so it works offline and instantly.
-  async retrieve(query: string, tabIds?: string[], maxChunks: number = 10): Promise<ContextChunk[]> {
+  async retrieve(
+    query: string,
+    tabIds?: string[],
+    maxChunks: number = 10,
+    scope?: RetrievalScope
+  ): Promise<ContextChunk[]> {
+    // Never retrieve across sessions: an unscoped query would expose pages
+    // from other chats/research workspaces.
+    const normalizedScope = normalizeRetrievalScope(scope);
+    if (!normalizedScope) return [];
     const candidates = Array.from(this.chunks.values()).filter(
-      (chunk) => !tabIds || tabIds.includes(chunk.tabId)
+      (chunk) =>
+        (!tabIds || tabIds.includes(chunk.tabId)) &&
+        embeddingChunkMatchesScope(chunk, normalizedScope)
     );
     return rankTextChunks(query, candidates, maxChunks).map(({ chunk, score }) => ({
       ...chunk,
@@ -204,14 +233,20 @@ export class EmbeddingStore {
     return Math.abs(hash);
   }
 
-  // Delete chunks for a tab
-  deleteByTabId(tabId: string): void {
+  // Delete chunks for a tab. When a scope is supplied, only chunks owned by
+  // that chat/research workspace are removed so another chat's cached copy of
+  // the same tab survives; closing a tab calls without a scope and clears all.
+  deleteByTabId(tabId: string, scope?: RetrievalScope): void {
+    const scoped = scope !== undefined;
+    const normalized = scoped ? normalizeRetrievalScope(scope) : null;
+    let changed = false;
     for (const [id, chunk] of this.chunks) {
-      if (chunk.tabId === tabId) {
-        this.chunks.delete(id);
-      }
+      if (chunk.tabId !== tabId) continue;
+      if (scoped && (!normalized || !embeddingChunkMatchesScope(chunk, normalized))) continue;
+      this.chunks.delete(id);
+      changed = true;
     }
-    this.save();
+    if (changed) this.save();
   }
 
   // Get all chunks for statistics

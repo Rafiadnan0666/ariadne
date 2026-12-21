@@ -8,6 +8,7 @@ import {
   ChatMessage,
 } from '../types';
 import { BaseProvider, StreamCallback } from '../provider';
+import { buildModelMetadata, markAuthoritativeModels } from './capabilities';
 
 export interface CustomAdapterConfig {
   chatCompletionsPath: string;
@@ -289,7 +290,8 @@ export class CustomProvider extends BaseProvider {
     const response = await this.fetchWithTimeout(url, { headers: this.getAuthHeaders() }, 10000);
 
     if (!response.ok) {
-      return this.getDefaultModels();
+      const detail = await response.text().catch(() => '');
+      throw new Error(`Custom models error: ${response.status} ${detail.slice(0, 200)}`.trim());
     }
 
     const data: any = await response.json();
@@ -297,26 +299,29 @@ export class CustomProvider extends BaseProvider {
 
     if (this.customConfig.ollamaNative) {
       // Ollama native: { models: [{ name, model, modified_at, size, ... }] }
-      models = data.models || [];
+      models = Array.isArray(data?.models) ? data.models : [];
     } else {
-      models = data.data || data.models || data;
+      const candidate = data?.data ?? data?.models ?? data;
+      models = Array.isArray(candidate) ? candidate : [];
     }
 
-    const result = models.map((m: any) => {
-      const caps = m.capabilities || {};
-      return {
-        id: String(m.id || m.name || m.model || ''),
-        name: String(m.name || m.id || m.model || ''),
-        provider: this.config.id,
-        capabilities: {
-          contextWindow: Number(m.context_window || m.contextWindow || 4096),
-          supportsVision: Boolean(caps.vision),
-          supportsTools: Boolean(caps.tools),
-          supportsStreaming: true,
-        },
-      };
-    });
-    return result.length > 0 ? result : this.getDefaultModels();
+    const seen = new Set<string>();
+    const result: ModelMetadata[] = [];
+    for (const entry of models) {
+      const id = String(entry?.id || entry?.name || entry?.model || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      result.push(
+        buildModelMetadata({
+          id,
+          name: String(entry?.name || entry?.id || entry?.model || id),
+          provider: this.config.id,
+          raw: entry,
+        })
+      );
+    }
+    if (result.length === 0) throw new Error('Custom provider returned no models');
+    return markAuthoritativeModels(result);
   }
 
   async healthCheck(): Promise<ProviderHealth> {

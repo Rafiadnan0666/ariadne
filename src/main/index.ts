@@ -58,7 +58,9 @@ import {
   type TabState,
 } from './tabs'
 import { aiSystem } from './ai'
+import { cleanUserAgent, getBrowserUserAgent } from './user-agent'
 import { chatSessionStore } from './ai/chat-sessions'
+import { RetrievalScope, ragScopeCacheKey } from './ai/context/rag-scope'
 import { getAgentRunTimeoutMs } from './ai/registry'
 import { type AgentTabInfo, type AgentToolContext } from './ai/agent-tools'
 import { initToolApprovals, isToolAllowed, setToolAllowed, getToolApprovalDecisions, clearToolApprovals } from './ai/tool-approvals'
@@ -143,6 +145,14 @@ import {
   upscaleDesignImage,
 } from './studio/images'
 import { collabHub } from './collab/hub'
+
+// Never expose Electron or the app product token to websites. Every tab,
+// popup, extractor and auxiliary window inherits this base UA.
+try {
+  app.userAgentFallback = cleanUserAgent(app.userAgentFallback)
+} catch {
+  // Applied per-session/per-contents below as well.
+}
 import { personalityVault } from './personality/vault'
 import { writeDocx, writeShareHtml, type DocumentExportInput } from './research/docx'
 import {
@@ -258,42 +268,78 @@ function abortAgentRun(run: ActiveAgentRun): void {
   releaseAgentApprovals(run.runId)
 }
 
-/** Last time each tab was ingested for retrieval-augmented chat. */
+/** Scope used to isolate RAG chunks per chat / research workspace. */
+type RagScope = RetrievalScope
+
+/** Last time each tab was ingested for retrieval-augmented chat, per scope. */
 const ragIngestedAt = new Map<string, number>()
-/** Tabs currently being re-ingested in the background. */
+/** Tabs currently being re-ingested in the background, per scope. */
 const ragIngesting = new Set<string>()
 
 const RAG_FRESH_MS = 60 * 1000
+
+/**
+ * Resolve the current chat (and its research workspace) for RAG. Without a
+ * chat we fall back to the active research workspace; with neither there is
+ * no scope, so retrieval returns nothing and ingestion is skipped.
+ */
+function resolveRagScope(chatSessionId?: string): RagScope | null {
+  const chatId = resolveRunChatSessionId(chatSessionId)
+  if (chatId) {
+    const linked = ensureResearchForChat(chatId)
+    return {
+      chatSessionId: chatId,
+      ...(linked?.researchSessionId ? { researchSessionId: linked.researchSessionId } : {}),
+    }
+  }
+  const researchId = researchStore.getState().activeSessionId || undefined
+  return researchId ? { researchSessionId: researchId } : null
+}
 
 /**
  * Extract a tab into the RAG store with a hard deadline. The agent calls
  * `retrieve` after reading tabs, and chat can request RAG while a page is still
  * loading; neither path should hang on a broken page.
  */
-async function ingestTabForRag(tabId: string, timeoutMs = 8000, force = false): Promise<void> {
-  if (ragIngesting.has(tabId)) return
-  if (!force && Date.now() - (ragIngestedAt.get(tabId) || 0) < RAG_FRESH_MS) return
-  ragIngesting.add(tabId)
+async function ingestTabForRag(
+  tabId: string,
+  timeoutMs = 8000,
+  force = false,
+  scope?: RagScope
+): Promise<void> {
+  const activeScope = scope ?? resolveRagScope()
+  if (!activeScope) return
+  const key = ragScopeCacheKey(activeScope, tabId)
+  if (ragIngesting.has(key)) return
+  if (!force && Date.now() - (ragIngestedAt.get(key) || 0) < RAG_FRESH_MS) return
+  ragIngesting.add(key)
   try {
     await Promise.race([
-      aiSystem.ingestTab(tabId),
+      aiSystem.ingestTab(tabId, activeScope),
       sleep(timeoutMs).then(() => {
         throw new Error(`RAG ingest timed out after ${timeoutMs}ms`)
       }),
     ])
-    ragIngestedAt.set(tabId, Date.now())
+    ragIngestedAt.set(key, Date.now())
   } catch (error) {
     log.warn(`[RAG] Could not ingest tab ${tabId}:`, error)
   } finally {
-    ragIngesting.delete(tabId)
+    ragIngesting.delete(key)
   }
 }
 
 /** Ingest several tabs in parallel, but never block the caller indefinitely. */
-async function ingestTabsForRag(tabIds: string[], timeoutMs = 8000, force = false): Promise<void> {
+async function ingestTabsForRag(
+  tabIds: string[],
+  timeoutMs = 8000,
+  force = false,
+  scope?: RagScope
+): Promise<void> {
   if (tabIds.length === 0) return
+  const activeScope = scope ?? resolveRagScope()
+  if (!activeScope) return
   await Promise.race([
-    Promise.allSettled(tabIds.map((tabId) => ingestTabForRag(tabId, timeoutMs, force))),
+    Promise.allSettled(tabIds.map((tabId) => ingestTabForRag(tabId, timeoutMs, force, activeScope))),
     sleep(timeoutMs + 250),
   ])
 }
@@ -784,6 +830,11 @@ function configureSession(ses: Session, isPrivate: boolean, partition: string): 
   const key = `${partition}|${isPrivate}`
   if (configuredSessions.has(key)) return
   configuredSessions.add(key)
+  try {
+    ses.setUserAgent(getBrowserUserAgent())
+  } catch (error) {
+    log.warn('[Session] Could not set user agent:', error)
+  }
   configureSessionPermissions(ses, (windowId) => windows.get(windowId)?.isPrivate === true)
   downloadManager.attach(ses, isPrivate)
 
@@ -1207,6 +1258,11 @@ function ensureTabView(tab: TabState): WebContentsView | null {
     },
   })
 
+  try {
+    view.webContents.setUserAgent(getBrowserUserAgent())
+  } catch {
+    // Session-level UA remains in effect.
+  }
   tabViews.set(tab.id, view)
   state.window.contentView.addChildView(view)
   view.setBounds(currentViewBounds(state.id))
@@ -1629,14 +1685,24 @@ const AUTH_POPUP_HOSTS = [
   'aws.amazon.com',
 ]
 
+function isBlankPopupUrl(raw: string): boolean {
+  const value = String(raw || '').trim()
+  return !value || value === 'about:blank' || value === 'about:srcdoc'
+}
+
 function isAuthPopupUrl(raw: string): boolean {
+  // GSI and most OAuth SDKs open an empty popup first and then navigate it
+  // to the identity provider. Blank popups are always treated as auth.
+  if (isBlankPopupUrl(raw)) return true
   try {
     const url = new URL(raw)
     if (url.protocol !== 'https:' && url.protocol !== 'http:') return false
     const host = url.hostname.toLowerCase()
     if (AUTH_POPUP_HOSTS.some((allowed) => host === allowed || host.endsWith('.' + allowed))) return true
-    // Google Identity Services uses several regional / gstatic helper hosts.
-    return /(^|\.)google\.com$/.test(host) && /\/(gsi|oauth|signin|servicelogin|accountchooser)/i.test(url.pathname)
+    // Google Identity Services uses regional and gstatic helper hosts.
+    const isGoogleCom = /(^|\.)google\.com$/.test(host)
+    const hasGsiPath = /\/(gsi|oauth|signin|servicelogin|accountchooser)/i.test(url.pathname)
+    return isGoogleCom && hasGsiPath
   } catch {
     return false
   }
@@ -1685,17 +1751,12 @@ function allowAuthPopup(
   url: string,
   disposition?: string
 ): PopupDecision | null {
-  const isAuth = isAuthPopupUrl(url)
-  // GSI and some OAuth SDKs open an empty popup first and then navigate it to
-  // the identity provider. Treat a user-gesture about:blank popup as auth too.
-  const isBlankPopup = !url || url === 'about:blank' || url === 'about:srcdoc'
-  if (!isAuth && !isBlankPopup) {
-    // window.open(url, name, 'width=...') with window features is almost
-    // always an OAuth / SSO popup that needs window.opener. target="_blank"
-    // links arrive as foreground-tab/background-tab and still open as tabs.
-    if (disposition !== 'new-window') return null
-  }
-  if (isBlankPopup && disposition === 'background-tab') return null
+  // Auth providers and GSI's blank bootstrap popup are allowed regardless of
+  // how the window was requested. Every other popup must look like a real
+  // window.open(..., 'width=...') flow and use an allowed guest URL;
+  // target="_blank" links arrive as foreground-tab and open as tabs instead.
+  const auth = isAuthPopupUrl(url)
+  if (!auth && (disposition !== 'new-window' || !isAllowedGuestUrl(url))) return null
   wirePopupOpener(sourceContents)
   return { action: 'allow', overrideBrowserWindowOptions: authPopupOptions(sourceContents) }
 }
@@ -1716,17 +1777,10 @@ function wirePopupOpener(sourceContents: Electron.WebContents): void {
         if (nested) return nested
         if (/^(mailto|tel):/i.test(url)) {
           void shell.openExternal(url)
-          return { action: 'deny' }
         }
         // OAuth flows sometimes open consent/help pages in another popup.
         // Keep them in the same popup window family rather than silently
         // dropping them.
-        if (isAllowedGuestUrl(url)) {
-          return {
-            action: 'allow',
-            overrideBrowserWindowOptions: authPopupOptions(child.webContents),
-          }
-        }
         return { action: 'deny' }
       })
       child.webContents.on('will-navigate', (event, url) => {
@@ -2089,6 +2143,13 @@ function createAgentToolContext(
   const chatSessionId = resolveRunChatSessionId(runOptions?.chatSessionId)
   const linked = chatSessionId ? ensureResearchForChat(chatSessionId) : null
   const researchSessionId = linked?.researchSessionId || researchStore.getState().activeSessionId || undefined
+  const ragScope: RagScope | null =
+    chatSessionId || researchSessionId
+      ? {
+          ...(chatSessionId ? { chatSessionId } : {}),
+          ...(researchSessionId ? { researchSessionId } : {}),
+        }
+      : null
   const context: AgentToolContext = {
     tabId: tab.id,
     webContentsId: tab.webContentsId || 0,
@@ -2115,32 +2176,34 @@ function createAgentToolContext(
     waitForTab: (tabId: string, timeoutMs: number) => waitForAgentTab(tabId, timeoutMs),
     ingestTab: async (tabId: string) => {
       const allowed = getTabs(winState.id).some((candidate) => candidate.id === tabId)
-      if (!allowed) return
-      await ingestTabForRag(tabId, 8000, true)
+      if (!allowed || !ragScope) return
+      await ingestTabForRag(tabId, 8000, true, ragScope)
     },
     ragContext: async (
       query: string,
       options?: { maxChunks?: number; tabIds?: string[]; minScore?: number; includePrivate?: boolean; ensurePerTab?: boolean }
     ) => {
+      if (!ragScope) return { context: '', sources: [], totalChunks: 0 }
       const allowedTabs = getTabs(winState.id).filter((candidate) => !candidate.isPrivate)
       const allowed = allowedTabs.map((candidate) => candidate.id)
       const scoped = options?.tabIds?.filter((id) => allowed.includes(id)) || allowed
       if (scoped.length === 0) return { context: '', sources: [], totalChunks: 0 }
+      const scopedOptions = { ...(options || {}), ...ragScope }
 
       // Cold cache: read the scoped pages now so the very first retrieve in
       // an agent run works. Warm cache: answer immediately and refresh stale
       // tabs in the background.
-      const cached = await aiSystem.getRagContext(query, scoped, options)
+      const cached = await aiSystem.getRagContext(query, scoped, scopedOptions)
       if (cached.totalChunks > 0) {
         for (const tabId of scoped) {
-          if (Date.now() - (ragIngestedAt.get(tabId) || 0) >= RAG_FRESH_MS) {
-            void ingestTabForRag(tabId)
+          if (Date.now() - (ragIngestedAt.get(ragScopeCacheKey(ragScope, tabId)) || 0) >= RAG_FRESH_MS) {
+            void ingestTabForRag(tabId, 8000, false, ragScope)
           }
         }
         return cached
       }
-      await ingestTabsForRag(scoped, 7000)
-      return aiSystem.getRagContext(query, scoped, options)
+      await ingestTabsForRag(scoped, 7000, false, ragScope)
+      return aiSystem.getRagContext(query, scoped, scopedOptions)
     },
     onHandoff: async (info) => {
       // Bring the exact tab that needs human attention to the front.
@@ -2334,6 +2397,11 @@ async function switchAgentTab(state: WindowState, tabId: string): Promise<boolea
 
 function registerSecurityHandlers(): void {
   app.on('web-contents-created', (_event, contents) => {
+    try {
+      contents.setUserAgent(getBrowserUserAgent())
+    } catch {
+      // Some internal contents are created before a session is ready.
+    }
     if (contents.getType() === 'webview') {
       contents.setWindowOpenHandler(({ url }) => {
         openUrlInNewTab(contents, url)
@@ -3550,8 +3618,10 @@ function registerIpc(): void {
   handle('ai:provider-types', async () => aiSystem.getProviderTypes())
   handle('ai:models:discover', async (_event, type: string, baseUrl: string, apiKey?: string) => aiSystem.discoverModels(type as any, baseUrl, apiKey))
   handle('ai:models:detect-capabilities', async () => {
-    await aiSystem.getRegistry().detectModelCapabilities();
-    return { success: true };
+    const registry = aiSystem.getRegistry();
+    await registry.detectModelCapabilities(true);
+    aiSystem.syncSlotsFromRegistry();
+    return { success: true, modelSlots: registry.getAllModelSlots() };
   })
   handle('ai:provider:add-auto', async (_event, { type, name, baseUrl, apiKey }: { type: string; name: string; baseUrl: string; apiKey?: string }) => {
     const id = `${type}-${Date.now()}`
@@ -3567,8 +3637,9 @@ function registerIpc(): void {
       defaultModel: models[0]?.id,
     }
     if (apiKey) {
-      await storeCredential(id, `${id}-key`, apiKey)
-      config.apiKeyRef = `${id}-key`
+      const keyRef = `${id}-key`
+      await storeCredential(id, keyRef, apiKey)
+      config.apiKeyRefs = [keyRef]
     }
     await aiSystem.addProvider(config)
     // Auto-assign first model to fastBrowsing if no model assigned
@@ -4526,20 +4597,26 @@ function registerIpc(): void {
     const allowed = new Set(getTabs(ownerWindow(event).id).map((tab) => tab.id))
     return aiSystem.getTabsContext(tabIds.filter((id) => allowed.has(id)))
   })
-  handle('ai:context:retrieve', async (event, query: string, tabIds?: string[]) => {
+  handle('ai:context:retrieve', async (event, query: string, tabIds?: string[], chatSessionId?: string) => {
     const allowed = getTabs(ownerWindow(event).id).map((tab) => tab.id)
-    return aiSystem.getContextForQuery(query, tabIds ? tabIds.filter((id) => allowed.includes(id)) : allowed)
+    const scope = resolveRagScope(chatSessionId)
+    if (!scope) return { chunks: [], query, totalChunks: 0 }
+    return aiSystem.getContextForQuery(query, tabIds ? tabIds.filter((id) => allowed.includes(id)) : allowed, scope)
   })
-  handle('ai:context:format', async (event, query: string, tabIds?: string[]) => {
+  handle('ai:context:format', async (event, query: string, tabIds?: string[], chatSessionId?: string) => {
     const allowed = getTabs(ownerWindow(event).id).map((tab) => tab.id)
-    return aiSystem.formatContextForLLM(query, tabIds ? tabIds.filter((id) => allowed.includes(id)) : allowed)
+    const scope = resolveRagScope(chatSessionId)
+    if (!scope) return ''
+    return aiSystem.formatContextForLLM(query, tabIds ? tabIds.filter((id) => allowed.includes(id)) : allowed, scope)
   })
-  handle('ai:context:ingest', async (event, tabId: string) => {
+  handle('ai:context:ingest', async (event, tabId: string, chatSessionId?: string) => {
     tabForEvent(event, tabId)
-    await aiSystem.ingestTab(tabId)
-    ragIngestedAt.set(tabId, Date.now())
+    const scope = resolveRagScope(chatSessionId)
+    if (!scope) return
+    await aiSystem.ingestTab(tabId, scope)
+    ragIngestedAt.set(ragScopeCacheKey(scope, tabId), Date.now())
   })
-  handle('ai:rag:context', async (event, query: string, tabIds?: string[]) => {
+  handle('ai:rag:context', async (event, query: string, tabIds?: string[], chatSessionId?: string) => {
     const tabs = getTabs(ownerWindow(event).id)
     const allowed = new Set(tabs.filter((tab) => !tab.isPrivate).map((tab) => tab.id))
     const requested =
@@ -4548,23 +4625,26 @@ function registerIpc(): void {
         : tabs.filter((tab) => !tab.isPrivate).map((tab) => tab.id)
     const scoped = requested.filter((id): id is string => typeof id === 'string' && allowed.has(id))
     if (scoped.length === 0) return { context: '', sources: [], totalChunks: 0 }
+    const scope = resolveRagScope(chatSessionId)
+    if (!scope) return { context: '', sources: [], totalChunks: 0 }
+    const scopedOptions = { ...scope }
 
     // Never block the chat on page extraction. If the store already has
     // passages, return them immediately and refresh stale tabs in the
     // background. On a cold cache, ingest in parallel with a hard deadline so
     // one slow page cannot leave the UI on "Retrieving…".
-    const cached = await aiSystem.getRagContext(String(query || ''), scoped)
+    const cached = await aiSystem.getRagContext(String(query || ''), scoped, scopedOptions)
     if (cached.totalChunks > 0) {
       for (const tabId of scoped) {
-        if (Date.now() - (ragIngestedAt.get(tabId) || 0) >= RAG_FRESH_MS) {
-          void ingestTabForRag(tabId)
+        if (Date.now() - (ragIngestedAt.get(ragScopeCacheKey(scope, tabId)) || 0) >= RAG_FRESH_MS) {
+          void ingestTabForRag(tabId, 8000, false, scope)
         }
       }
       return cached
     }
 
-    await ingestTabsForRag(scoped, 7000)
-    return aiSystem.getRagContext(String(query || ''), scoped)
+    await ingestTabsForRag(scoped, 7000, false, scope)
+    return aiSystem.getRagContext(String(query || ''), scoped, scopedOptions)
   })
 
   // Cross-tab context -----------------------------------------------------

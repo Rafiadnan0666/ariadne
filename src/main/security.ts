@@ -661,9 +661,8 @@ function isBlockedHost(host: string, cfg: SecurityConfig): boolean {
   const parts = host.split('.')
   for (let index = 0; index < parts.length - 1; index += 1) {
     const candidate = parts.slice(index).join('.')
-    if (TRACKER_HOSTS.has(candidate)) return cfg.blockTrackers
-    if (!cfg.blockAds) continue
-    if (FALLBACK_BLOCKED_SET.has(candidate)) return cfg.blockAds
+    if (cfg.blockAds && FALLBACK_BLOCKED_SET.has(candidate)) return true
+    if (cfg.blockTrackers && TRACKER_HOSTS.has(candidate)) return true
   }
   return false
 }

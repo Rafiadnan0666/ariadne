@@ -193,13 +193,14 @@ declare global {
         onStreamChunk: (callback: (payload: { requestId: string; chunk: StreamChunkDTO }) => void) => () => void
         extractPage: (tabId: string) => Promise<any>
         getTabsContext: (tabIds: string[]) => Promise<string>
-        contextRetrieve: (query: string, tabIds?: string[]) => Promise<any>
-        contextFormat: (query: string, tabIds?: string[]) => Promise<string>
+        contextRetrieve: (query: string, tabIds?: string[], chatSessionId?: string) => Promise<any>
+        contextFormat: (query: string, tabIds?: string[], chatSessionId?: string) => Promise<string>
         ragContext: (
           query: string,
-          tabIds?: string[]
+          tabIds?: string[],
+          chatSessionId?: string
         ) => Promise<{ context: string; sources: Array<{ tabId: string; title: string; url: string }>; totalChunks: number }>
-        contextIngest: (tabId: string) => Promise<void>
+        contextIngest: (tabId: string, chatSessionId?: string) => Promise<void>
         getUsage: (providerId?: string, since?: number) => Promise<any[]>
         getTotalUsage: (since?: number) => Promise<any>
         getAgentTools: () => Promise<any[]>

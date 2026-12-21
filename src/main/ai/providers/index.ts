@@ -5,6 +5,7 @@ import { AnthropicProvider } from './anthropic';
 import { NineRouterProvider } from './ninerouter';
 import { LMStudioProvider } from './lmstudio';
 import { CustomProvider, CustomAdapterConfig } from './custom';
+import { buildModelMetadata } from './capabilities';
 
 async function fetchJson<T>(url: string, timeout = 3000): Promise<T | null> {
   try {
@@ -117,10 +118,26 @@ export function getDefaultConfig(type: ProviderType): Partial<ProviderConfig> {
   return defaults[type];
 }
 
-export async function detectOllama(baseUrl = 'http://localhost:11434'): Promise<{ available: boolean; models?: string[] }> {
-  const tags = await fetchJson<{ models: Array<{ name: string }> }>(`${baseUrl}/api/tags`, 5000);
+export async function detectOllama(baseUrl = 'http://localhost:11434'): Promise<{
+  available: boolean
+  models?: string[]
+  metadata?: ModelMetadata[]
+}> {
+  const tags = await fetchJson<{ models: Array<Record<string, unknown>> }>(`${baseUrl}/api/tags`, 5000);
   if (tags?.models?.length) {
-    return { available: true, models: tags.models.map(m => m.name) };
+    const metadata = tags.models
+      .map((m) =>
+        buildModelMetadata({
+          id: String(m.name || m.model || m.id || ''),
+          name: String(m.name || m.model || m.id || ''),
+          provider: 'ollama-auto',
+          raw: m,
+        })
+      )
+      .filter((model) => model.id);
+    if (metadata.length > 0) {
+      return { available: true, models: metadata.map((model) => model.id), metadata };
+    }
   }
   return { available: false };
 }
@@ -131,15 +148,14 @@ export async function autoDetectProviders(): Promise<ProviderConfig[]> {
   // Probe Ollama and LM Studio concurrently instead of paying both timeouts serially.
   const [ollama, lmStudio] = await Promise.all([
     detectOllama(),
-    fetchJson<{ data: Array<{ id: string }> }>('http://localhost:1234/v1/models', 3000),
+    fetchJson<{ data: Array<Record<string, unknown>> }>('http://localhost:1234/v1/models', 3000),
   ]);
   if (ollama.available) {
-    const models: ModelMetadata[] = (ollama.models || []).map(name => ({
-      id: name,
-      name,
-      provider: 'ollama-auto',
-      capabilities: { contextWindow: 4096, supportsVision: false, supportsTools: false, supportsStreaming: true },
-    }));
+    const models: ModelMetadata[] =
+      ollama.metadata ||
+      (ollama.models || []).map((name) =>
+        buildModelMetadata({ id: name, name, provider: 'ollama-auto', raw: {} })
+      );
     configs.push({
       id: 'ollama-auto',
       name: 'Ollama (auto-detected)',
@@ -159,12 +175,17 @@ export async function autoDetectProviders(): Promise<ProviderConfig[]> {
 
   // Check LM Studio (probed above, concurrently with Ollama)
   if (lmStudio?.data?.length) {
-    const models: ModelMetadata[] = lmStudio.data.map(m => ({
-      id: m.id,
-      name: m.id,
-      provider: 'lmstudio-auto',
-      capabilities: { contextWindow: 4096, supportsVision: false, supportsTools: false, supportsStreaming: true },
-    }));
+    const models: ModelMetadata[] = lmStudio.data
+      .map((m) =>
+        buildModelMetadata({
+          id: String(m.id || m.name || ''),
+          name: String(m.id || m.name || ''),
+          provider: 'lmstudio-auto',
+          raw: m,
+        })
+      )
+      .filter((model) => model.id);
+    if (models.length === 0) return configs;
     configs.push({
       id: 'lmstudio-auto',
       name: 'LM Studio (auto-detected)',
@@ -172,7 +193,7 @@ export async function autoDetectProviders(): Promise<ProviderConfig[]> {
       baseUrl: 'http://localhost:1234/v1',
       enabled: true,
       models,
-      defaultModel: lmStudio.data[0].id,
+      defaultModel: models[0].id,
       timeout: 120000,
       apiKeyRefs: [],
       allowedFallback: false,

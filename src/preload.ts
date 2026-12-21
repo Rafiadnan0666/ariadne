@@ -215,15 +215,16 @@ const ai = {
   onStreamChunk: (callback: (payload: { requestId: string; chunk: any }) => void) => on('ai:stream-chunk', callback),
   extractPage: (tabId: string) => invoke<any>('ai:extract-page', tabId),
   getTabsContext: (tabIds: string[]) => invoke<string>('ai:get-tabs-context', tabIds),
-  contextRetrieve: (query: string, tabIds?: string[]) => invoke<any>('ai:context:retrieve', query, tabIds),
-  contextFormat: (query: string, tabIds?: string[]) => invoke<string>('ai:context:format', query, tabIds),
-  ragContext: (query: string, tabIds?: string[]) =>
+  contextRetrieve: (query: string, tabIds?: string[], chatSessionId?: string) => invoke<any>('ai:context:retrieve', query, tabIds, chatSessionId),
+  contextFormat: (query: string, tabIds?: string[], chatSessionId?: string) => invoke<string>('ai:context:format', query, tabIds, chatSessionId),
+  ragContext: (query: string, tabIds?: string[], chatSessionId?: string) =>
     invoke<{ context: string; sources: Array<{ tabId: string; title: string; url: string }>; totalChunks: number }>(
       'ai:rag:context',
       query,
-      tabIds
+      tabIds,
+      chatSessionId
     ),
-  contextIngest: (tabId: string) => invoke<void>('ai:context:ingest', tabId),
+  contextIngest: (tabId: string, chatSessionId?: string) => invoke<void>('ai:context:ingest', tabId, chatSessionId),
   getUsage: (providerId?: string, since?: number) => invoke<any[]>('ai:usage', providerId, since),
   getTotalUsage: (since?: number) => invoke<any>('ai:usage-total', since),
   // Agent

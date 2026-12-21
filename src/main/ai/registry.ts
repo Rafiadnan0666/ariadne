@@ -23,6 +23,15 @@ import {
   trimRepetition,
 } from './output-guard';
 import { createProvider, PROVIDER_TYPES, getDefaultConfig } from './providers';
+import {
+  capabilitiesNeedRefresh,
+  clampRequestMaxTokens,
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  isAuthoritativeModelList,
+  mergeDetectedCapabilities,
+  resolveModelTokenLimits,
+} from './providers/capabilities';
 import { storeCredential, getCredential, deleteCredential, listCredentials, maskApiKey } from './credentials';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -153,6 +162,27 @@ function errorCode(error: unknown): string | undefined {
   return typeof nested === 'string' ? nested : undefined;
 }
 
+const MODEL_SLOTS: ModelSlot[] = ['fastBrowsing', 'research', 'reasoning', 'coding', 'verification'];
+const NON_CHAT_MODEL_RE = /(embedding|whisper|tts|dall-e|moderation|audio|realtime|rerank|transcribe|speech)/i;
+
+/**
+ * Legacy provider configs stored a single `apiKeyRef`. Treat it as one entry
+ * of `apiKeyRefs` so an empty `apiKeyRefs: []` never hides the stored key.
+ */
+export function getProviderKeyRefs(
+  config: Pick<ProviderConfig, 'apiKeyRefs' | 'apiKeyRef'> | null | undefined
+): string[] {
+  const refs: string[] = [];
+  const add = (ref: unknown) => {
+    if (typeof ref === 'string' && ref.trim() && !refs.includes(ref)) refs.push(ref);
+  };
+  if (Array.isArray(config?.apiKeyRefs)) {
+    for (const ref of config.apiKeyRefs) add(ref);
+  }
+  add(config?.apiKeyRef);
+  return refs;
+}
+
 export class ProviderRegistry {
   private providers = new Map<string, ProviderAdapter>();
   private configs = new Map<string, ProviderConfig>();
@@ -168,6 +198,7 @@ export class ProviderRegistry {
   private initialized = false;
   private initPromise: Promise<void> | null = null;
   private capabilityProbe: Promise<void> | null = null;
+  private capabilityProbeForced = false;
   private activeRequestContext: ActiveRequestContext | null = null;
   private keyRotationIndex = new Map<string, number>(); // providerId -> current key index
 
@@ -184,6 +215,7 @@ export class ProviderRegistry {
             .filter((config) => config.enabled)
             .map((config) => this.startProvider(config))
         );
+        await this.repairModelSlots();
         this.initialized = true;
       })().finally(() => {
         this.initPromise = null;
@@ -206,10 +238,21 @@ export class ProviderRegistry {
 
     try {
       const data = JSON.parse(fs.readFileSync(registryPath, 'utf-8'));
+      let migrated = false;
       for (const config of data.providers || []) {
+        const keyRefs = getProviderKeyRefs(config);
+        if (config.apiKeyRef && (!Array.isArray(config.apiKeyRefs) || config.apiKeyRefs.length === 0)) {
+          migrated = true;
+        }
+        if (keyRefs.length > 0) config.apiKeyRefs = keyRefs;
+        if ('apiKeyRef' in config) {
+          delete config.apiKeyRef;
+          migrated = true;
+        }
         this.configs.set(config.id, config);
       }
       this.modelSlots = { ...this.modelSlots, ...(data.modelSlots || {}) };
+      if (migrated) await this.saveConfigs();
     } catch (error) {
       log.error('Failed to load provider configs:', error);
     }
@@ -249,29 +292,32 @@ export class ProviderRegistry {
       throw new Error(`Provider ${config.id} already exists`);
     }
 
-    const keyRefs: string[] = [];
+    // Legacy configs may carry a single apiKeyRef instead of apiKeyRefs.
+    let keyRefs: string[] = [];
     if (apiKeys && apiKeys.length > 0) {
       for (let i = 0; i < apiKeys.length; i++) {
         const keyName = `key-${i + 1}`;
         await storeCredential(config.id, keyName, apiKeys[i]);
         keyRefs.push(keyName);
       }
-    } else if (config.apiKeyRefs && config.apiKeyRefs.length > 0) {
-      // Keys already stored
+    } else {
+      keyRefs = getProviderKeyRefs(config);
     }
 
     const mergedConfig = { 
       ...getDefaultConfig(config.type), 
       ...config,
-      apiKeyRefs: keyRefs.length > 0 ? keyRefs : config.apiKeyRefs,
+      apiKeyRefs: keyRefs,
       fallbackPriority: config.fallbackPriority ?? 10,
       maxRetries: config.maxRetries ?? 2,
       healthCheckInterval: config.healthCheckInterval ?? 300000,
     } as ProviderConfig;
+    delete mergedConfig.apiKeyRef;
     this.configs.set(config.id, mergedConfig);
 
     if (mergedConfig.enabled) {
       await this.startProvider(mergedConfig);
+      await this.repairModelSlots(false);
     }
 
     await this.saveConfigs();
@@ -281,7 +327,7 @@ export class ProviderRegistry {
     const existing = this.configs.get(config.id);
     if (!existing) throw new Error(`Provider ${config.id} not found`);
 
-    const keyRefs = existing.apiKeyRefs || [];
+    const keyRefs = getProviderKeyRefs(existing);
     if (apiKeys && apiKeys.length > 0) {
       // Add new keys
       for (let i = 0; i < apiKeys.length; i++) {
@@ -298,6 +344,7 @@ export class ProviderRegistry {
       ...config, 
       apiKeyRefs: keyRefs,
     } as ProviderConfig;
+    delete mergedConfig.apiKeyRef;
     this.configs.set(config.id, mergedConfig);
 
     if (wasEnabled && !mergedConfig.enabled) {
@@ -307,6 +354,7 @@ export class ProviderRegistry {
     } else if (wasEnabled && mergedConfig.enabled) {
       await this.restartProvider(mergedConfig);
     }
+    if (mergedConfig.enabled) await this.repairModelSlots(false);
 
     await this.saveConfigs();
   }
@@ -314,13 +362,10 @@ export class ProviderRegistry {
   async removeProvider(id: string): Promise<void> {
     await this.stopProvider(id);
     const config = this.configs.get(id);
-    if (config?.apiKeyRefs) {
-      for (const keyRef of config.apiKeyRefs) {
+    if (config) {
+      for (const keyRef of getProviderKeyRefs(config)) {
         await deleteCredential(id, keyRef);
       }
-    } else if (config?.apiKeyRef) {
-      // Legacy single key
-      await deleteCredential(id, config.apiKeyRef);
     }
     this.configs.delete(id);
     this.healthCache.delete(id);
@@ -344,13 +389,9 @@ export class ProviderRegistry {
     const config = this.configs.get(providerId);
     if (!config) throw new Error(`Provider ${providerId} not found`);
 
-    // Clear old keys
-    if (config.apiKeyRefs) {
-      for (const keyRef of config.apiKeyRefs) {
-        await deleteCredential(providerId, keyRef);
-      }
-    } else if (config.apiKeyRef) {
-      await deleteCredential(providerId, config.apiKeyRef);
+    // Clear old keys (including a legacy single apiKeyRef)
+    for (const keyRef of getProviderKeyRefs(config)) {
+      await deleteCredential(providerId, keyRef);
     }
 
     // Store new keys
@@ -362,6 +403,7 @@ export class ProviderRegistry {
     }
 
     config.apiKeyRefs = keyRefs;
+    delete config.apiKeyRef;
     this.keyRotationIndex.set(providerId, 0);
     await this.saveConfigs();
 
@@ -374,12 +416,13 @@ export class ProviderRegistry {
     const config = this.configs.get(providerId);
     if (!config) throw new Error(`Provider ${providerId} not found`);
 
-    const keyRefs = config.apiKeyRefs || [];
+    const keyRefs = getProviderKeyRefs(config);
     const keyName = `key-${keyRefs.length + 1}`;
     await storeCredential(providerId, keyName, apiKey);
     keyRefs.push(keyName);
 
     config.apiKeyRefs = keyRefs;
+    delete config.apiKeyRef;
     await this.saveConfigs();
 
     if (config.enabled) {
@@ -389,13 +432,17 @@ export class ProviderRegistry {
 
   async removeApiKey(providerId: string, keyIndex: number): Promise<void> {
     const config = this.configs.get(providerId);
-    if (!config || !config.apiKeyRefs || keyIndex >= config.apiKeyRefs.length) {
+    if (!config) throw new Error(`Provider ${providerId} not found`);
+    const keyRefs = getProviderKeyRefs(config);
+    if (!Number.isInteger(keyIndex) || keyIndex < 0 || keyIndex >= keyRefs.length) {
       throw new Error(`Invalid key index`);
     }
 
-    const keyRef = config.apiKeyRefs[keyIndex];
+    const keyRef = keyRefs[keyIndex];
     await deleteCredential(providerId, keyRef);
-    config.apiKeyRefs.splice(keyIndex, 1);
+    keyRefs.splice(keyIndex, 1);
+    config.apiKeyRefs = keyRefs;
+    delete config.apiKeyRef;
     
     // Adjust rotation index
     const currentIndex = this.keyRotationIndex.get(providerId) || 0;
@@ -412,7 +459,7 @@ export class ProviderRegistry {
 
   getApiKeyCount(providerId: string): number {
     const config = this.configs.get(providerId);
-    return config?.apiKeyRefs?.length || 0;
+    return getProviderKeyRefs(config).length;
   }
 
   async testProvider(config: ProviderConfig, apiKey?: string): Promise<ProviderHealth> {
@@ -516,6 +563,94 @@ export class ProviderRegistry {
   getModelsForProvider(providerId: string): ModelMetadata[] {
     const config = this.configs.get(providerId);
     return config?.models || [];
+  }
+
+  private findConfiguredModel(modelId: string): { config: ProviderConfig; model: ModelMetadata } | null {
+    if (!modelId) return null;
+    for (const config of this.configs.values()) {
+      const model = (config.models || []).find((entry) => entry.id === modelId);
+      if (model) return { config, model };
+    }
+    return null;
+  }
+
+  private scoreModel(entry: { config: ProviderConfig; model: ModelMetadata }): number {
+    const caps = entry.model.capabilities || ({} as ModelCapability);
+    let score = 0;
+    if (caps.supportsTools === true) score += 1_000_000;
+    if (caps.supportsVision === true) score += 100_000;
+    const limits = resolveModelTokenLimits(caps);
+    score += Math.min(20_000, Math.round(Math.log2(Math.max(1024, limits.contextWindow)) * 1000));
+    score += Math.min(10_000, Math.round(Math.log2(Math.max(1, limits.maxOutputTokens)) * 500));
+    if (entry.config.type === '9router') score += 500;
+    score -= Math.min(500, Math.max(0, entry.config.fallbackPriority ?? 10));
+    if (/:free$/i.test(entry.model.id)) score -= 50;
+    return score;
+  }
+
+  private rankedModels(options: {
+    requireTools?: boolean;
+    requireVision?: boolean;
+    providerId?: string;
+  } = {}): Array<{ config: ProviderConfig; model: ModelMetadata }> {
+    const running: Array<{ config: ProviderConfig; model: ModelMetadata }> = [];
+    const configured: Array<{ config: ProviderConfig; model: ModelMetadata }> = [];
+    for (const config of this.configs.values()) {
+      if (!config.enabled) continue;
+      if (options.providerId && config.id !== options.providerId) continue;
+      for (const model of config.models || []) {
+        if (!model?.id || NON_CHAT_MODEL_RE.test(model.id)) continue;
+        const caps = model.capabilities || ({} as ModelCapability);
+        if (options.requireTools === true && caps.supportsTools !== true) continue;
+        if (options.requireVision === true && caps.supportsVision !== true) continue;
+        const entry = { config, model };
+        configured.push(entry);
+        if (this.providers.has(config.id)) running.push(entry);
+      }
+    }
+    const pool = running.length > 0 ? running : configured;
+    return pool.sort((a, b) => this.scoreModel(b) - this.scoreModel(a) || a.model.id.localeCompare(b.model.id));
+  }
+
+  /** Best enabled model, preferring native tool calling and image understanding. */
+  pickBestModel(options: {
+    requireTools?: boolean;
+    requireVision?: boolean;
+    providerId?: string;
+  } = {}): ModelMetadata | null {
+    const top = this.rankedModels(options)[0];
+    if (!top) return null;
+    return { ...top.model, provider: top.config.id };
+  }
+
+  /**
+   * Repair empty, missing or legacy no-tools slots. A slot explicitly set to
+   * a live tools-capable model is left untouched; everything else is pointed
+   * at the strongest tools + vision model so agent/studio requests do not get
+   * stuck on a text-protocol-only legacy entry.
+   */
+  repairModelSlots(save = true): boolean {
+    const replacement =
+      this.pickBestModel({ requireTools: true, requireVision: true }) ||
+      this.pickBestModel({ requireTools: true }) ||
+      this.pickBestModel();
+    let changed = false;
+    for (const slot of MODEL_SLOTS) {
+      const currentId = this.modelSlots[slot];
+      const current = currentId ? this.findConfiguredModel(currentId) : null;
+      const valid = Boolean(
+        current &&
+          current.config.enabled &&
+          current.model.capabilities?.supportsTools === true
+      );
+      if (valid) continue;
+      if (replacement && replacement.id !== currentId) {
+        this.modelSlots[slot] = replacement.id;
+        changed = true;
+      }
+    }
+    if (changed && save) void this.saveConfigs();
+    return changed;
   }
 
   async getModelById(modelId: string): Promise<{ provider: ProviderAdapter; model: ModelMetadata } | null> {
@@ -634,10 +769,16 @@ export class ProviderRegistry {
     attempt: number = 0
   ): Promise<ChatCompletionResponse> {
     const maxRetries = config.maxRetries ?? 2;
+    // Clamp per-request output to the model's advertised ceiling; providers
+    // reject a max_tokens larger than max_completion_tokens or the context.
+    const safeRequest: ChatCompletionRequest =
+      request.maxTokens !== undefined
+        ? { ...request, maxTokens: clampRequestMaxTokens(request.maxTokens, model.capabilities) }
+        : request;
     
     try {
-      const response = await provider.chatCompletion(request);
-      this.recordUsage(provider.config.id, request.model, response.usage, model, Date.now() - startTime);
+      const response = await provider.chatCompletion(safeRequest);
+      this.recordUsage(provider.config.id, safeRequest.model, response.usage, model, Date.now() - startTime);
       return response;
     } catch (error) {
       // A user-initiated Stop (or the agent run deadline) is final. Without
@@ -654,7 +795,7 @@ export class ProviderRegistry {
         const rotated = await provider.rotateApiKey();
         if (rotated) {
           log.log(`Rotated API key for ${provider.config.id}, retrying...`);
-          return this.executeWithRetry(provider, request, config, model, startTime, attempt);
+          return this.executeWithRetry(provider, safeRequest, config, model, startTime, attempt);
         }
       }
       
@@ -665,7 +806,7 @@ export class ProviderRegistry {
         await this.sleep(backoffMs);
         // Stop pressed during the backoff must not start another request.
         if (request.signal?.aborted) throw new Error('CANCELLED');
-        return this.executeWithRetry(provider, request, config, model, startTime, attempt + 1);
+        return this.executeWithRetry(provider, safeRequest, config, model, startTime, attempt + 1);
       }
       
       throw error;
@@ -729,6 +870,10 @@ export class ProviderRegistry {
 
     const { provider, model } = result;
     const startTime = Date.now();
+    const safeRequest: ChatCompletionRequest =
+      request.maxTokens !== undefined
+        ? { ...request, maxTokens: clampRequestMaxTokens(request.maxTokens, model.capabilities) }
+        : request;
     let accumulatedUsage: TokenUsage | undefined;
     let finishReason = 'stop';
 
@@ -742,7 +887,7 @@ export class ProviderRegistry {
 
     const guard = createStreamGuard();
     try {
-      await provider.chatCompletionStream(request, (chunk) => {
+      await provider.chatCompletionStream(safeRequest, (chunk) => {
         if (chunk.usage) accumulatedUsage = chunk.usage;
         if (chunk.choices[0]?.finishReason) finishReason = chunk.choices[0].finishReason;
         // Strip repetition loops from streamed content. Non-content deltas
@@ -1912,19 +2057,31 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
       const fallbackProvider = this.providers.get(fallbackConfig.id);
       if (!fallbackProvider) continue;
 
-      const fallbackModel = fallbackConfig.models[0] || fallbackConfig.defaultModel;
+      const fallbackModel = fallbackConfig.models?.[0]?.id || fallbackConfig.defaultModel;
       if (!fallbackModel) continue;
 
-      const fallbackModelId = typeof fallbackModel === 'string' ? fallbackModel : fallbackModel.id;
+      const fallbackModelId = fallbackModel;
       if (!fallbackModelId) continue;
 
       try {
-        const modelMeta = typeof fallbackModel === 'string' ? fallbackConfig.models[0] : fallbackModel;
+        const modelMeta: ModelMetadata =
+          fallbackConfig.models?.find((entry) => entry.id === fallbackModelId) || {
+            id: fallbackModelId,
+            name: fallbackModelId,
+            provider: fallbackConfig.id,
+            capabilities: {
+              contextWindow: DEFAULT_CONTEXT_WINDOW,
+              maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+              supportsVision: false,
+              supportsTools: false,
+              supportsStreaming: true,
+            },
+          };
         const response = await this.executeWithRetry(
           fallbackProvider, 
           { ...fallbackRequest, model: fallbackModelId }, 
           fallbackConfig, 
-          modelMeta as ModelMetadata, 
+          modelMeta, 
           startTime
         );
         log.warn(`Fell back from ${originalProviderId} to ${fallbackConfig.id} (model: ${fallbackModelId}):`, error);
@@ -2007,29 +2164,80 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
    * Unreachable endpoints log one quiet line instead of an AggregateError dump.
    */
   async detectModelCapabilities(force = false): Promise<void> {
-    if (this.capabilityProbe) return this.capabilityProbe;
+    if (this.capabilityProbe && (!force || this.capabilityProbeForced)) return this.capabilityProbe;
+    if (this.capabilityProbe) {
+      await this.capabilityProbe.catch(() => undefined);
+      if (this.capabilityProbe) return this.capabilityProbe;
+    }
     const SUCCESS_TTL_MS = 5 * 60_000;
     const FAIL_TTL_MS = 30 * 60_000;
+    this.capabilityProbeForced = force;
     this.capabilityProbe = (async () => {
       const now = Date.now();
       let dirty = false;
       await Promise.all([...this.providers].map(async ([providerId, provider]) => {
         const config = this.configs.get(providerId);
         if (!config?.enabled) return;
-        if (!force && config.capabilityFailedAt && now - config.capabilityFailedAt < FAIL_TTL_MS) return;
-        if (!force && config.capabilityCheckedAt && now - config.capabilityCheckedAt < SUCCESS_TTL_MS) return;
+        const stale =
+          !config.models ||
+          config.models.length === 0 ||
+          config.models.some((model) => capabilitiesNeedRefresh(model.capabilities));
+        // Persisted capabilities from before the normalized parser are not
+        // trusted for TTL purposes: probe once even if a failure/success was
+        // recently cached so old bogus 4096/no-tools metadata gets repaired.
+        if (!force && !stale) {
+          if (config.capabilityFailedAt && now - config.capabilityFailedAt < FAIL_TTL_MS) return;
+          if (config.capabilityCheckedAt && now - config.capabilityCheckedAt < SUCCESS_TTL_MS) return;
+        }
 
         try {
-          const models = await provider.listModels();
-          for (const model of models) {
-            const existing = config.models.find((entry) => entry.id === model.id);
-            if (existing) existing.capabilities = { ...existing.capabilities, ...model.capabilities };
-            else config.models.push({ ...model, provider: providerId });
+          const liveModels = await provider.listModels();
+          if (!Array.isArray(liveModels) || liveModels.length === 0) {
+            throw new Error('Provider returned no models');
+          }
+          const authoritative = isAuthoritativeModelList(liveModels);
+          const existingById = new Map((config.models || []).map((entry) => [entry.id, entry]));
+          if (authoritative) {
+            // A complete live list is authoritative: drop models that no
+            // longer exist and merge fresh metadata over persisted entries.
+            const seen = new Set<string>();
+            const nextModels: ModelMetadata[] = [];
+            for (const live of liveModels) {
+              if (!live?.id || seen.has(live.id)) continue;
+              seen.add(live.id);
+              const prior = existingById.get(live.id);
+              nextModels.push({
+                ...(prior || {}),
+                ...live,
+                provider: providerId,
+                name: live.name || prior?.name || live.id,
+                description: live.description ?? prior?.description,
+                capabilities: mergeDetectedCapabilities(prior?.capabilities, live.capabilities),
+              });
+            }
+            if (nextModels.length === 0) throw new Error('Provider returned no usable models');
+            config.models = nextModels;
+          } else {
+            for (const live of liveModels) {
+              if (!live?.id) continue;
+              const existing = existingById.get(live.id);
+              if (existing) {
+                existing.capabilities = mergeDetectedCapabilities(existing.capabilities, live.capabilities);
+              } else {
+                const added: ModelMetadata = {
+                  ...live,
+                  provider: providerId,
+                  capabilities: mergeDetectedCapabilities(undefined, live.capabilities),
+                };
+                config.models.push(added);
+                existingById.set(added.id, added);
+              }
+            }
           }
           config.capabilityFailedAt = undefined;
           config.capabilityCheckedAt = Date.now();
           dirty = true;
-          log.log(`[Registry] Detected capabilities for ${providerId}: ${models.length} models`);
+          log.log(`[Registry] Detected capabilities for ${providerId}: ${config.models.length} models`);
         } catch (error) {
           config.capabilityFailedAt = Date.now();
           config.capabilityCheckedAt = undefined;
@@ -2042,9 +2250,11 @@ ${personalityContext ? `PERSONALITY VAULT (local Markdown; no passwords or crede
           }
         }
       }));
+      if (this.repairModelSlots(false)) dirty = true;
       if (dirty) await this.saveConfigs();
     })().finally(() => {
       this.capabilityProbe = null;
+      this.capabilityProbeForced = false;
     });
     return this.capabilityProbe;
   }

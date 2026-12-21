@@ -56,7 +56,16 @@ export abstract class BaseProvider implements ProviderAdapter {
   }
 
   async initialize(): Promise<void> {
-    const keyRefs = this.config.apiKeyRefs || (this.config.apiKeyRef ? [this.config.apiKeyRef] : []);
+    const keyRefs: string[] = [];
+    const addRef = (ref: unknown) => {
+      if (typeof ref === 'string' && ref.trim() && !keyRefs.includes(ref)) keyRefs.push(ref);
+    };
+    if (Array.isArray(this.config.apiKeyRefs)) {
+      for (const ref of this.config.apiKeyRefs) addRef(ref);
+    }
+    // Legacy configs stored a single apiKeyRef; an empty apiKeyRefs array must
+    // not hide it.
+    addRef(this.config.apiKeyRef);
     for (const keyRef of keyRefs) {
       const key = await getCredential(this.config.id, keyRef);
       if (key) this.apiKeys.push(key);

@@ -7,6 +7,7 @@ import {
   ProviderHealth,
 } from '../types';
 import { BaseProvider, StreamCallback } from '../provider';
+import { buildModelMetadata, markAuthoritativeModels } from './capabilities';
 
 export class LMStudioProvider extends BaseProvider {
   readonly config: ProviderConfig;
@@ -174,25 +175,51 @@ export class LMStudioProvider extends BaseProvider {
   }
 
   async listModels(): Promise<ModelMetadata[]> {
-    const url = `${this.getBaseUrl()}/models`;
-    const response = await this.fetchWithTimeout(url, { headers: this.getAuthHeaders() }, 5000);
+    const base = this.getBaseUrl().replace(/\/+$/, '');
+    // LM Studio's native endpoint reports real context lengths and vision
+    // models (type: "vlm"); /v1/models often only has ids.
+    const nativeRoot = base.replace(/\/v1$/i, '');
+    try {
+      const native = await this.fetchWithTimeout(`${nativeRoot}/api/v0/models`, { headers: this.getAuthHeaders() }, 3000);
+      if (native.ok) {
+        const data: any = await native.json();
+        const items: any[] = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
+        const models = items
+          .map((entry: any) =>
+            buildModelMetadata({
+              id: String(entry?.id || entry?.name || '').trim(),
+              name: String(entry?.id || entry?.name || '').trim(),
+              provider: this.config.id,
+              raw: entry,
+              fallback: { supportsVision: String(entry?.type || '').toLowerCase() === 'vlm' },
+            })
+          )
+          .filter((model) => model.id);
+        if (models.length > 0) return markAuthoritativeModels(models);
+      }
+    } catch {
+      // Older LM Studio builds only expose the OpenAI-compatible endpoint.
+    }
 
+    const response = await this.fetchWithTimeout(`${base}/models`, { headers: this.getAuthHeaders() }, 5000);
     if (!response.ok) {
-      return this.getDefaultModels();
+      throw new Error(`LM Studio models error: ${response.status}`);
     }
 
     const data: any = await response.json();
-    return (data.data as any[]).map((m) => ({
-      id: m.id,
-      name: m.id,
-      provider: this.config.id,
-      capabilities: {
-        contextWindow: m.context_window || 4096,
-        supportsVision: false,
-        supportsTools: false,
-        supportsStreaming: true,
-      },
-    }));
+    const items: any[] = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
+    const models = items
+      .map((entry: any) =>
+        buildModelMetadata({
+          id: String(entry?.id || entry?.name || '').trim(),
+          name: String(entry?.id || entry?.name || '').trim(),
+          provider: this.config.id,
+          raw: entry,
+        })
+      )
+      .filter((model) => model.id);
+    if (models.length === 0) throw new Error('LM Studio returned no models');
+    return markAuthoritativeModels(models);
   }
 
   async healthCheck(): Promise<ProviderHealth> {

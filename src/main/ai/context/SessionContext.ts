@@ -1,7 +1,8 @@
 import { PageExtractor, ExtractedPage } from './PageExtractor';
-import { EmbeddingStore, ContextChunk } from './EmbeddingStore';
+import { ContextChunk, EmbeddingStore } from './EmbeddingStore';
+import { normalizeRetrievalScope, type RetrievalScope } from './rag-scope';
 
-export interface RetrievalOptions {
+export interface RetrievalOptions extends RetrievalScope {
   tabIds?: string[];
   maxChunks?: number;
   minScore?: number;
@@ -57,8 +58,11 @@ export class SessionContext {
     }
   }
 
-  // Extract page and store in embedding store
-  async ingestTab(tabId: string): Promise<void> {
+  // Extract page and store in embedding store. Every chunk belongs to a chat
+  // or research workspace; unscoped ingestion is skipped rather than stored.
+  async ingestTab(tabId: string, scope?: RetrievalScope): Promise<void> {
+    const normalizedScope = normalizeRetrievalScope(scope);
+    if (!normalizedScope) return;
     const page = await this.pageExtractor.extractPage(tabId);
     if (!page) return;
 
@@ -67,13 +71,15 @@ export class SessionContext {
     const chunks = await this.embeddingStore.chunkContent(page.readableText, chunkTokens);
     if (chunks.length === 0) return;
 
-    // Re-ingesting a tab should replace its previous chunks instead of
-    // accumulating duplicates on every navigation or refresh.
-    this.embeddingStore.deleteByTabId(page.tabId);
+    // Re-ingesting a tab for the same chat/research replaces only that
+    // scope's previous chunks instead of wiping other sessions' or
+    // accumulating duplicates.
+    this.embeddingStore.deleteByTabId(page.tabId, normalizedScope);
 
     const records = await Promise.all(
       chunks.map(async (chunk) => ({
         ...chunk,
+        ...normalizedScope,
         tabId: page.tabId,
         url: page.url,
         title: page.title,
@@ -83,14 +89,17 @@ export class SessionContext {
     await this.embeddingStore.addChunks(records);
   }
 
-  // Retrieve relevant context for a query
+  // Retrieve relevant context for a query (scoped to one chat/research session)
   async retrieve(query: string, options: RetrievalOptions = {}): Promise<RetrievalResult> {
     const maxChunks = options.maxChunks ?? this.config.maxChunks;
     const tabIds = options.tabIds;
     const minScore = options.minScore;
     const ensurePerTab = options.ensurePerTab ?? false;
 
-    const chunks = await this.embeddingStore.retrieve(query, tabIds, maxChunks);
+    const chunks = await this.embeddingStore.retrieve(query, tabIds, maxChunks, {
+      chatSessionId: options.chatSessionId,
+      researchSessionId: options.researchSessionId,
+    });
 
     // Filter by minScore if specified
     let scoredChunks = chunks;

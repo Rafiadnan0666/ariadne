@@ -9,6 +9,7 @@ import {
   ChatMessage,
 } from '../types';
 import { BaseProvider, StreamCallback } from '../provider';
+import { buildModelMetadata, markAuthoritativeModels } from './capabilities';
 
 export class OpenAIProvider extends BaseProvider {
   readonly config: ProviderConfig;
@@ -217,26 +218,32 @@ export class OpenAIProvider extends BaseProvider {
     const response = await this.fetchWithTimeout(url, { headers: this.getAuthHeaders() }, 10000);
 
     if (!response.ok) {
-      return this.getDefaultModels();
+      const detail = await response.text().catch(() => '');
+      throw new Error(`Models error: ${response.status} ${detail.slice(0, 200)}`.trim());
     }
 
     const data: any = await response.json();
     const items = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
-    return items
-      .filter((m: any) => m && (m.id || m.name))
-      .filter((m: any) => {
-        const id = String(m.id || m.name || '').toLowerCase();
-        return !/(embedding|whisper|tts|dall-e|moderation|audio|realtime|omni-moderation)/.test(id);
-      })
-      .map((m: any) => {
-        const id = String(m.id || m.name || m.model || '');
-        return {
+    const seen = new Set<string>();
+    const models: ModelMetadata[] = [];
+    for (const entry of items) {
+      if (!entry || !(entry.id || entry.name)) continue;
+      const id = String(entry.id || entry.name || '').trim();
+      if (!id || seen.has(id)) continue
+      if (/(embedding|whisper|tts|dall-e|moderation|audio|realtime|omni-moderation)/i.test(id)) continue
+      seen.add(id);
+      models.push(
+        buildModelMetadata({
           id,
-          name: String(m.name || m.id || id),
+          name: String(entry.name || id),
           provider: this.config.id,
-          capabilities: this.getCapabilitiesForModel(id),
-        };
-      });
+          raw: entry,
+          fallback: this.getCapabilitiesForModel(id),
+        })
+      );
+    }
+    if (models.length === 0) throw new Error('Provider returned no models');
+    return markAuthoritativeModels(models);
   }
 
   async healthCheck(): Promise<ProviderHealth> {

@@ -7,6 +7,7 @@ import {
   ProviderHealth,
 } from '../types';
 import { BaseProvider, StreamCallback } from '../provider';
+import { buildModelMetadata, markAuthoritativeModels } from './capabilities';
 
 export class NineRouterProvider extends BaseProvider {
   readonly config: ProviderConfig;
@@ -191,24 +192,29 @@ export class NineRouterProvider extends BaseProvider {
     const response = await this.fetchWithTimeout(url, { headers: this.getAuthHeaders() }, 10000);
 
     if (!response.ok) {
-      return this.getDefaultModels();
+      const detail = await response.text().catch(() => '');
+      throw new Error(`9Router models error: ${response.status} ${detail.slice(0, 200)}`.trim());
     }
 
     const data: any = await response.json();
-    return (data.data as any[]).map((m) => {
-      const caps = m.capabilities || {};
-      return {
-        id: String(m.id || ''),
-        name: String(m.id || ''),
-        provider: this.config.id,
-        capabilities: {
-          contextWindow: Number(m.context_window || 4096),
-          supportsVision: Boolean(caps.vision),
-          supportsTools: Boolean(caps.tools),
-          supportsStreaming: true,
-        },
-      };
-    });
+    const items: any[] = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
+    const seen = new Set<string>();
+    const models: ModelMetadata[] = [];
+    for (const entry of items) {
+      const id = String(entry?.id || entry?.name || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      models.push(
+        buildModelMetadata({
+          id,
+          name: String(entry?.name || id),
+          provider: this.config.id,
+          raw: entry,
+        })
+      );
+    }
+    if (models.length === 0) throw new Error('9Router returned no models');
+    return markAuthoritativeModels(models);
   }
 
   async healthCheck(): Promise<ProviderHealth> {

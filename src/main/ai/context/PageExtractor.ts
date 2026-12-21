@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { log } from '../../safe-logger';
+import { getBrowserUserAgent } from '../../user-agent';
 
 function isExtractableUrl(raw: string): boolean {
   try {
@@ -479,11 +480,7 @@ export class PageExtractor {
       this.hiddenWindows.add(win);
 
       const contents = win.webContents;
-      const userAgent = contents
-        .getUserAgent()
-        .replace(/\sElectron\/[\d.]+/g, '')
-        .replace(/\sAriadne Browser\/[\d.]+/g, '');
-      contents.setUserAgent(userAgent);
+      contents.setUserAgent(getBrowserUserAgent());
       contents.setWindowOpenHandler(() => ({ action: 'deny' }));
       contents.on('will-attach-webview', (event) => event.preventDefault());
       contents.on('will-navigate', (event, target) => {

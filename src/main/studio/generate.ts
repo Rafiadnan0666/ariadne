@@ -23,16 +23,45 @@ import {
   markdownToDocBlocks,
 } from '../../shared/docs'
 
+const STUDIO_SLOT_ORDER = ['fastBrowsing', 'research', 'coding', 'reasoning', 'verification'] as const
+
 function modelForStudio(): string | null {
   const registry = aiSystem.getRegistry()
-  const slot = registry.getModelSlot('fastBrowsing') || registry.getModelSlot('research') || registry.getModelSlot('coding')
-  if (slot) return slot
-  return registry.getAllModels()[0]?.id || null
+  const modelsById = new Map(registry.getAllModels().map((model) => [model.id, model]))
+  const slots = registry.getAllModelSlots()
+  const slotIds = Array.from(
+    new Set(
+      STUDIO_SLOT_ORDER.map((slot) => slots[slot]).filter((id): id is string => Boolean(id))
+    )
+  )
+
+  // Prefer an explicitly assigned slot that can call tools and see images.
+  for (const id of slotIds) {
+    const model = modelsById.get(id)
+    if (model?.capabilities?.supportsTools === true && model.capabilities?.supportsVision === true) return id
+  }
+  const bestVisionTools = registry.pickBestModel({ requireTools: true, requireVision: true })
+  if (bestVisionTools) return bestVisionTools.id
+  // Otherwise any tools-capable slot, then the strongest tools model overall.
+  for (const id of slotIds) {
+    if (modelsById.get(id)?.capabilities?.supportsTools === true) return id
+  }
+  const bestTools = registry.pickBestModel({ requireTools: true })
+  if (bestTools) return bestTools.id
+  return slotIds[0] || registry.pickBestModel()?.id || registry.getAllModels()[0]?.id || null
 }
 
 function modelSupportsVision(modelId: string): boolean {
   const registry = aiSystem.getRegistry()
-  return Boolean(registry.getAllModels().find((model) => model.id === modelId)?.capabilities?.supportsVision)
+  return registry.getAllModels().find((model) => model.id === modelId)?.capabilities?.supportsVision === true
+}
+
+function visionModelForStudio() {
+  const registry = aiSystem.getRegistry()
+  return (
+    registry.pickBestModel({ requireTools: true, requireVision: true }) ||
+    registry.pickBestModel({ requireVision: true })
+  )
 }
 
 function cleanReferenceImages(input: unknown): string[] {
@@ -598,9 +627,8 @@ export async function breakdownDesignImage(
     throw new Error('Break down needs an embedded or web image — this layer has no readable source.')
   }
   const registry = aiSystem.getRegistry()
-  const visionModel =
-    registry.getAllModels().find((model) => model.capabilities?.supportsVision)?.id || null
-  const modelId = visionModel || modelForStudio()
+  const visionModel = visionModelForStudio()
+  const modelId = visionModel?.id || modelForStudio()
   if (!modelId) throw new Error(`No AI model is configured. ${NO_MODEL_HINT}`)
   if (!visionModel) {
     throw new Error('Break down needs a vision-capable model (one that supports image input). Enable one in Settings → AI.')

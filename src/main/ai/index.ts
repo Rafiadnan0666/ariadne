@@ -1,6 +1,6 @@
 import { app } from 'electron';
 import Store from 'electron-store';
-import { ProviderRegistry, providerRegistry, ProviderConfig, ProviderType, ModelSlot, ModelMetadata } from './registry';
+import { ProviderRegistry, providerRegistry, ProviderConfig, ProviderType, ModelSlot, ModelMetadata, getProviderKeyRefs } from './registry';
 import { log } from '../safe-logger';
 import { storeCredential, getCredential, maskApiKey } from './credentials';
 import { pageExtractor, PageExtractor } from './context/PageExtractor';
@@ -74,6 +74,7 @@ export class AISystem {
     // Tabs are registered on the shared extractor; the context service must use
     // the same instance or ingestion silently finds no live tab to read.
     this.sessionContext.setPageExtractor(this.pageExtractor);
+    this.sessionContext.setEmbeddingStore(this.embeddingStore);
     this.config = this.loadConfig();
     this.initializeProviders();
     this.initializeContext();
@@ -126,16 +127,31 @@ export class AISystem {
           log.error(`[AI] Failed to register ${providerConfig.id}:`, e);
         }
       }));
-    // Sync model slots
+    // The registry is authoritative for model slots: it repairs empty or
+    // legacy no-tools slots during initialize(). Only seed a registry slot the
+    // repair could not fill, then mirror the final registry values back.
     for (const [slot, modelId] of Object.entries(this.config.modelSlots)) {
-      if (modelId) {
+      if (modelId && !this.registry.getModelSlot(slot as ModelSlot)) {
         this.registry.setModelSlot(slot as ModelSlot, modelId);
       }
     }
+    this.syncSlotsFromRegistry();
     // Detect model capabilities (context window, vision, tools, etc.) in the
     // background — persisted models are usable immediately, and a dead
-    // endpoint must not stall startup.
-    void this.registry.detectModelCapabilities().catch(() => undefined);
+    // endpoint must not stall startup. Stale legacy metadata bypasses TTL.
+    void this.registry
+      .detectModelCapabilities()
+      .then(() => this.syncSlotsFromRegistry())
+      .catch(() => undefined);
+  }
+
+  /** Mirror registry model-slot repairs into the persisted AI config. */
+  syncSlotsFromRegistry(): void {
+    this.config.modelSlots = {
+      ...this.config.modelSlots,
+      ...this.registry.getAllModelSlots(),
+    };
+    this.saveConfig(this.config);
   }
 
   private initializeContext(): void {
@@ -223,17 +239,9 @@ export class AISystem {
     if (config.enabled) {
       await this.registry.addProvider(config, apiKeys);
     }
-    // First usable provider becomes the default for quick tasks, so the
-    // user can chat immediately instead of hunting for the slot picker.
-    const slots = this.registry.getAllModelSlots();
-    const modelId = config.defaultModel || config.models?.[0]?.id;
-    if (config.enabled && modelId && !slots.fastBrowsing) {
-      this.registry.setModelSlot('fastBrowsing', modelId);
-      if (!slots.research) this.registry.setModelSlot('research', modelId);
-      this.config.modelSlots.fastBrowsing = modelId;
-      if (!this.config.modelSlots.research) this.config.modelSlots.research = modelId;
-      this.saveConfig(this.config);
-    }
+    // The registry fills empty/invalid slots with the best tools + vision
+    // model when the provider starts; mirror that so chat is usable at once.
+    this.syncSlotsFromRegistry();
   }
 
   async removeProvider(id: string): Promise<void> {
@@ -304,8 +312,9 @@ export class AISystem {
 
   getMaskedApiKeys(providerId: string): Promise<string[]> {
     const config = this.registry.getConfig(providerId);
-    if (!config?.apiKeyRefs) return Promise.resolve([]);
-    return Promise.all(config.apiKeyRefs.map(ref => 
+    const keyRefs = getProviderKeyRefs(config);
+    if (keyRefs.length === 0) return Promise.resolve([]);
+    return Promise.all(keyRefs.map(ref => 
       getCredential(providerId, ref).then(key => key ? maskApiKey(key) : '********')
     ));
   }
@@ -361,12 +370,24 @@ export class AISystem {
   }
 
   // Context retrieval
-  async getContextForQuery(query: string, tabIds?: string[]): Promise<RetrievalResult> {
-    return this.sessionContext.retrieve(query, { tabIds });
+  async getContextForQuery(
+    query: string,
+    tabIds?: string[],
+    scope?: { chatSessionId?: string; researchSessionId?: string }
+  ): Promise<RetrievalResult> {
+    return this.sessionContext.retrieve(query, {
+      tabIds,
+      chatSessionId: scope?.chatSessionId,
+      researchSessionId: scope?.researchSessionId,
+    });
   }
 
-  async formatContextForLLM(query: string, tabIds?: string[]): Promise<string> {
-    const result = await this.sessionContext.retrieve(query, { tabIds });
+  async formatContextForLLM(
+    query: string,
+    tabIds?: string[],
+    scope?: { chatSessionId?: string; researchSessionId?: string }
+  ): Promise<string> {
+    const result = await this.getContextForQuery(query, tabIds, scope);
     return this.sessionContext.formatForLLM(result);
   }
 
@@ -377,7 +398,14 @@ export class AISystem {
   async getRagContext(
     query: string,
     tabIds?: string[],
-    options?: { maxChunks?: number; minScore?: number; includePrivate?: boolean; ensurePerTab?: boolean }
+    options?: {
+      maxChunks?: number;
+      minScore?: number;
+      includePrivate?: boolean;
+      ensurePerTab?: boolean;
+      chatSessionId?: string;
+      researchSessionId?: string;
+    }
   ): Promise<{
     context: string;
     sources: Array<{ tabId: string; title: string; url: string }>;
@@ -402,9 +430,12 @@ export class AISystem {
     return this.sessionContext.getTabsContext(tabIds);
   }
 
-  // Ingest tab content into embedding store
-  async ingestTab(tabId: string): Promise<void> {
-    return this.sessionContext.ingestTab(tabId);
+  // Ingest tab content into embedding store for a specific chat/research scope
+  async ingestTab(
+    tabId: string,
+    scope?: { chatSessionId?: string; researchSessionId?: string }
+  ): Promise<void> {
+    return this.sessionContext.ingestTab(tabId, scope);
   }
 
   async shutdown(): Promise<void> {

@@ -834,7 +834,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   )
 
   const retrieveRag = useCallback(
-    async (query: string): Promise<RagResult | null> => {
+    async (query: string, chatSessionId?: string | null): Promise<RagResult | null> => {
       if (ragMode === 'off') {
         setRagInfo(null)
         return null
@@ -848,7 +848,8 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
       try {
         const result = await window.electronAPI.ai.ragContext(
           query,
-          ragMode === 'active' && activeTab ? [activeTab.id] : undefined
+          ragMode === 'active' && activeTab ? [activeTab.id] : undefined,
+          chatSessionId || undefined
         )
         if (!result.context) {
           setRagInfo(null)
@@ -1251,7 +1252,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         size: att.size,
         data: att.type.startsWith('image/') ? att.data : '',
       }))
-      const rag = await retrieveRag(trimmed)
+      // Every exchange belongs to a chat session before RAG/tool calls so
+      // retrieval and artifacts stay scoped to this conversation.
+      const chatSessionId = await ensureActiveChatSession(trimmed)
+      const rag = await retrieveRag(trimmed, chatSessionId)
       const request = await buildRequest(trimmed, baseMessages, rag?.context || undefined)
       if (!request) return
 
@@ -1319,6 +1323,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
               const toolContext = {
                 tabId: activeTab.id,
                 windowId: (await window.electronAPI.window.getInfo?.())?.id || 0,
+                chatSessionId: chatSessionId || undefined,
               }
               const toolCalls = parsed.toolCalls.map((tc) => ({
                 id: tc.id,
@@ -1392,7 +1397,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         }
       }
     },
-    [loading, ragBusy, currentModel, buildRequest, retrieveRag, includePage, pageContext, attachments, notify]
+    [loading, ragBusy, currentModel, buildRequest, retrieveRag, includePage, pageContext, attachments, notify, ensureActiveChatSession]
   )
 
   const stopGeneration = useCallback(async () => {
@@ -1482,7 +1487,8 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         size: att.size,
         data: att.type.startsWith('image/') ? att.data : '',
       }))
-      const rag = await retrieveRag(trimmed)
+      const chatSessionId = await ensureActiveChatSession(trimmed)
+      const rag = await retrieveRag(trimmed, chatSessionId)
       const request = await buildRequest(trimmed, baseMessages, rag?.context || undefined)
       if (!request) return
 
@@ -1527,6 +1533,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         const result = await window.electronAPI.ai.runAgent(request, {
           tabId: activeTab.id,
           windowId: (await window.electronAPI.window.getInfo?.())?.id || 0,
+          chatSessionId: chatSessionId || undefined,
         })
 
         const finalToolCalls = agentCallsRef.current
@@ -1589,7 +1596,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
         setAgentRunning(false)
       }
     },
-    [loading, ragBusy, currentModel, buildRequest, retrieveRag, activeTab, isPrivate, attachments, notify]
+    [loading, ragBusy, currentModel, buildRequest, retrieveRag, activeTab, isPrivate, attachments, notify, ensureActiveChatSession]
   )
 
   // Agent: handle tool approval
